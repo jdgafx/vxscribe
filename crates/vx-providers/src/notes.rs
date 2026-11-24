@@ -69,7 +69,7 @@ pub(crate) fn notes_request(
             "model_id": transcript.model_id,
             "language": transcript.language,
             "duration_sec": transcript.duration_sec,
-            "full_text": transcript.full_text,
+            // Segments carry every word; adding full_text would send the transcript twice.
             "segments": transcript.segments.iter().map(|s| json!({
                 "start_sec":s.start_sec,
                 "end_sec":s.end_sec,
@@ -97,7 +97,8 @@ pub(crate) fn notes_request(
             },
         ],
         temperature: Some(0.2),
-        max_tokens: Some(3000),
+        // Room for an hour-long meeting's JSON; a cut-off response fails the whole notes step.
+        max_tokens: Some(8000),
         expect_json: true,
     }
 }
@@ -574,6 +575,19 @@ mod tests {
                 {"raw_speaker_id":"Speaker 1","resolved_name":"Sarah Lee","role_or_org":"Account lead","confidence":"high"}
             ]
         })
+    }
+
+    #[test]
+    fn notes_request_sends_the_transcript_once_with_room_for_long_meetings() {
+        let request = notes_request(&transcript(), None, None);
+        let user = &request.messages[1].content;
+        assert_eq!(
+            user.matches("We can launch on Friday.").count(),
+            1,
+            "transcript text must not be sent twice"
+        );
+        // Notes for an hour-long meeting overflow 3000 tokens and the JSON gets cut off.
+        assert!(request.max_tokens.unwrap() >= 8000);
     }
 
     #[test]

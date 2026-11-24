@@ -33,7 +33,7 @@ impl SttRouter {
         Self {
             vendor,
             default_model: default_model.into(),
-            client: Client::new(),
+            client: common::http_client(),
         }
     }
 
@@ -457,8 +457,12 @@ fn parse_deepgram_response(
             if text.is_empty() {
                 continue;
             }
-            let channel = number_at(utterance, "channel_index")
-                .or_else(|| number_at(utterance, "channel"))
+            let channel = (layout == ChannelLayout::StereoMicLeftMonitorRight)
+                .then(|| {
+                    number_at(utterance, "channel_index")
+                        .or_else(|| number_at(utterance, "channel"))
+                })
+                .flatten()
                 .map(|n| n as u8);
             let speaker = number_at(utterance, "speaker");
             segments.push(TranscriptSegment {
@@ -466,10 +470,7 @@ fn parse_deepgram_response(
                 start_sec: number_at(utterance, "start").unwrap_or(0.0),
                 end_sec: number_at(utterance, "end").unwrap_or(0.0),
                 channel,
-                speaker_id: speaker
-                    .map(|n| format!("Speaker {n}"))
-                    .or_else(|| channel.map(|n| format!("Channel {n}")))
-                    .unwrap_or_else(|| "Speaker 0".to_owned()),
+                speaker_id: deepgram_speaker_id(channel, speaker),
                 speaker_name: None,
                 text,
                 confidence: number_at(utterance, "confidence").map(|n| n as f32),
@@ -543,6 +544,18 @@ fn parse_deepgram_response(
     })
 }
 
+/// With multichannel + diarize Deepgram numbers speakers per channel from 0, so in stereo the
+/// channel decides: the mic (0) is Chris, remote voices are told apart within channel 1.
+fn deepgram_speaker_id(channel: Option<u8>, speaker: Option<f64>) -> String {
+    match (channel, speaker) {
+        (Some(0), _) => "Channel 0".to_owned(),
+        (Some(c), Some(n)) => format!("Channel {c} Speaker {n}"),
+        (Some(c), None) => format!("Channel {c}"),
+        (None, Some(n)) => format!("Speaker {n}"),
+        (None, None) => "Speaker 0".to_owned(),
+    }
+}
+
 fn deepgram_word_segments(results: &Value, layout: ChannelLayout) -> Vec<TranscriptSegment> {
     let Some(channels) = results.get("channels").and_then(Value::as_array) else {
         return vec![];
@@ -565,10 +578,7 @@ fn deepgram_word_segments(results: &Value, layout: ChannelLayout) -> Vec<Transcr
             let speaker = number_at(word, "speaker");
             let channel_no =
                 (layout == ChannelLayout::StereoMicLeftMonitorRight).then_some(channel_idx as u8);
-            let speaker_id = speaker
-                .map(|n| format!("Speaker {n}"))
-                .or_else(|| channel_no.map(|n| format!("Channel {n}")))
-                .unwrap_or_else(|| "Speaker 0".to_owned());
+            let speaker_id = deepgram_speaker_id(channel_no, speaker);
             let start = number_at(word, "start").unwrap_or(0.0);
             let end = number_at(word, "end").unwrap_or(start);
             let can_append = segments.last().is_some_and(|last| {
@@ -1019,9 +1029,42 @@ mod tests {
         assert_eq!(t.language.as_deref(), Some("en-US"));
         assert_eq!(t.duration_sec, 3.2);
         assert_eq!(t.segments.len(), 2);
-        assert_eq!(t.segments[0].speaker_id, "Speaker 0");
+        assert_eq!(t.segments[0].speaker_id, "Channel 0");
+        assert_eq!(t.segments[1].speaker_id, "Channel 1 Speaker 1");
         assert_eq!(t.segments[1].channel, Some(1));
         assert_eq!(t.segments[1].text, "Hi, Chris.");
+    }
+
+    #[test]
+    fn stereo_speakers_stay_apart_when_deepgram_numbers_each_channel_from_zero() {
+        // Multichannel + diarize: Deepgram restarts speaker numbering per channel.
+        let utterances = json!({"results": {"channels": [{}, {}], "utterances": [
+            {"start": 0.1, "end": 1.0, "channel": 0, "speaker": 0, "transcript": "Morning, team."},
+            {"start": 1.2, "end": 2.0, "channel": 1, "speaker": 0, "transcript": "Hi Chris."},
+            {"start": 2.2, "end": 3.0, "channel": 1, "speaker": 1, "transcript": "Hello from me too."}
+        ]}});
+        let words = json!({"results": {"channels": [
+            {"alternatives": [{"transcript": "Morning", "words": [{"word": "morning", "start": 0.1, "end": 0.5, "speaker": 0}]}]},
+            {"alternatives": [{"transcript": "Hi", "words": [{"word": "hi", "start": 1.2, "end": 1.5, "speaker": 0}]}]}
+        ]}});
+        for payload in [utterances, words] {
+            let t = parse_deepgram_response(
+                payload,
+                ProviderVendor::Deepgram,
+                "nova-3",
+                ChannelLayout::StereoMicLeftMonitorRight,
+            )
+            .unwrap();
+            let ids: Vec<_> = t.segments.iter().map(|s| s.speaker_id.as_str()).collect();
+            assert_eq!(ids[0], "Channel 0", "the mic channel is Chris: {ids:?}");
+            assert_ne!(
+                ids[0], ids[1],
+                "mic and remote must not share a label: {ids:?}"
+            );
+            if let Some(third) = ids.get(2) {
+                assert_ne!(ids[1], *third, "remote speakers stay distinct: {ids:?}");
+            }
+        }
     }
 
     #[test]

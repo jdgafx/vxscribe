@@ -4,6 +4,22 @@ use reqwest::{Response, StatusCode};
 use serde::de::DeserializeOwned;
 use vx_core::{ProviderVendor, SecretStore, VxError, VxResult, XdgPaths};
 
+/// Shared client for every provider call: a stalled connection must fail (and the job retry)
+/// instead of hanging the pipeline forever.
+pub(crate) fn http_client() -> reqwest::Client {
+    client_with_read_timeout(std::time::Duration::from_secs(300))
+}
+
+// Per-read, not total: Deepgram can think for a minute on a long file and a long notes reply
+// streams nothing until done, but a dead connection stops delivering bytes entirely.
+fn client_with_read_timeout(read: std::time::Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(read)
+        .build()
+        .unwrap_or_default()
+}
+
 pub(crate) fn api_key(vendor: ProviderVendor) -> VxResult<String> {
     api_key_with(vendor, XdgPaths::resolve().ok().as_ref())
 }
@@ -118,6 +134,26 @@ pub(crate) fn parse_json_content(content: &str) -> VxResult<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_server_that_never_answers_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (_held, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+        let client = client_with_read_timeout(std::time::Duration::from_millis(300));
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.get(format!("http://{addr}/")).send(),
+        )
+        .await;
+        assert!(
+            matches!(outcome, Ok(Err(_))),
+            "request must fail on its own read timeout, not hang"
+        );
+    }
 
     #[test]
     fn provider_key_comes_from_the_app_secret_store() {

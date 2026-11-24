@@ -192,12 +192,9 @@ impl FlacEncoder {
             ));
         }
         let frame_samples = pcm.len() / self.channels;
-        let mut i32_samples: Vec<i32> = pcm.iter().map(|sample| i32::from(*sample)).collect();
-        if frame_samples < 16 {
-            i32_samples.resize(16 * self.channels, 0);
-        }
+        let i32_samples: Vec<i32> = pcm.iter().map(|sample| i32::from(*sample)).collect();
         self.context
-            .fill_interleaved(&i32_samples[..pcm.len()])
+            .fill_interleaved(&i32_samples)
             .map_err(|e| VxError::Encode(format!("FLAC checksum update failed: {e:?}")))?;
         self.frame_buffer
             .fill_interleaved(&i32_samples)
@@ -215,6 +212,7 @@ impl FlacEncoder {
             .write(&mut sink)
             .map_err(|e| VxError::Encode(format!("FLAC frame serialization failed: {e:?}")))?;
         self.file.write_all(sink.as_slice())?;
+        // STREAMINFO min block excludes the last frame, which FLAC lets be shorter.
         self.min_block = self.min_block.min(frame_samples.max(16));
         self.max_block = self.max_block.max(frame_samples.max(16));
         self.min_frame_bytes = self.min_frame_bytes.min(sink.as_slice().len());
@@ -620,6 +618,30 @@ mod tests {
             assert_eq!(total_samples, 5_000);
             let _ = fs::remove_file(path);
         }
+    }
+
+    #[test]
+    fn flac_short_final_block_is_not_padded_past_the_declared_length() {
+        // 4096 + 5 samples: the final frame must hold exactly 5, or decoders emit extra zeros
+        // and the STREAMINFO MD5 (computed over 4101 samples) no longer verifies.
+        let path = temp_path("flac");
+        let pcm = synthetic(1, 4_101);
+        encode_interleaved_i16(&path, AudioFormat::Flac, 16_000, 1, &pcm).unwrap();
+        let encoded = fs::read(&path).unwrap();
+        // Last frame header: sync FFF8, blocksize code 0b0110 (8-bit size-1 after the
+        // one-byte frame number 1), mono/16-bit.
+        let last = (42..encoded.len() - 6)
+            .rev()
+            .find(|&i| {
+                encoded[i] == 0xFF
+                    && encoded[i + 1] == 0xF8
+                    && encoded[i + 2] >> 4 == 0b0110
+                    && encoded[i + 4] == 0x01
+            })
+            .expect("final frame header");
+        let block = usize::from(encoded[last + 5]) + 1;
+        assert_eq!(block, 5, "final frame must not be zero-padded");
+        let _ = fs::remove_file(path);
     }
 
     #[test]

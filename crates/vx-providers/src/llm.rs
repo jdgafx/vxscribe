@@ -26,7 +26,7 @@ impl LlmRouter {
         Self {
             vendor,
             default_model: default_model.into(),
-            client: Client::new(),
+            client: common::http_client(),
         }
     }
 

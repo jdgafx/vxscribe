@@ -39,7 +39,7 @@ pub struct ProviderCatalogManager {
 impl ProviderCatalogManager {
     pub fn new() -> Self {
         Self {
-            client: Client::new(),
+            client: common::http_client(),
         }
     }
 
@@ -123,7 +123,7 @@ pub struct VendorCatalogRefresher {
 
 impl VendorCatalogRefresher {
     pub fn new(vendor: ProviderVendor, api_key: impl Into<String>) -> Self {
-        Self::with_client(vendor, api_key, Client::new())
+        Self::with_client(vendor, api_key, common::http_client())
     }
 
     fn with_client(vendor: ProviderVendor, api_key: impl Into<String>, client: Client) -> Self {
