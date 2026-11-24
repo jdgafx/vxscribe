@@ -2547,6 +2547,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
  "vx-audio",
  "vx-cloud",

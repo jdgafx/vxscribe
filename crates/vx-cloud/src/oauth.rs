@@ -15,6 +15,8 @@ const GOOGLE_AUTH: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN: &str = "https://oauth2.googleapis.com/token";
 const MS_AUTH: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize";
 const MS_TOKEN: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/token";
+const GOOGLE_USERINFO: &str = "https://openidconnect.googleapis.com/v1/userinfo";
+const MS_USERINFO: &str = "https://graph.microsoft.com/v1.0/me";
 
 /// OAuth 2.0 + PKCE endpoints, scopes and provider quirks for one native cloud integration.
 #[derive(Clone)]
@@ -26,6 +28,8 @@ pub struct OAuthProviderConfig {
     pub client_secret: Option<String>,
     pub auth_endpoint: String,
     pub token_endpoint: String,
+    /// Returns the signed-in login's email (OIDC userinfo / Graph `/me`).
+    pub userinfo_endpoint: String,
     pub scopes: Vec<String>,
     /// Provider-specific authorize params (Google: `access_type=offline`, `prompt=consent`).
     pub extra_auth_params: Vec<(String, String)>,
@@ -61,6 +65,7 @@ impl OAuthProviderConfig {
             client_secret,
             auth_endpoint: GOOGLE_AUTH.into(),
             token_endpoint: GOOGLE_TOKEN.into(),
+            userinfo_endpoint: GOOGLE_USERINFO.into(),
             scopes: [
                 "openid",
                 "email",
@@ -85,6 +90,7 @@ impl OAuthProviderConfig {
             client_secret: None,
             auth_endpoint: MS_AUTH.into(),
             token_endpoint: MS_TOKEN.into(),
+            userinfo_endpoint: MS_USERINFO.into(),
             scopes: [
                 "openid",
                 "email",
@@ -435,6 +441,41 @@ impl OAuthPkceFlow {
         Ok(to_record(config, tok, Some(refresh_token)))
     }
 
+    /// Email of the login that just signed in (Google `email`, Graph `mail` or UPN).
+    pub async fn account_email(
+        &self,
+        config: &OAuthProviderConfig,
+        access_token: &str,
+    ) -> VxResult<String> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Me {
+            email: Option<String>,
+            mail: Option<String>,
+            user_principal_name: Option<String>,
+        }
+        let resp = self
+            .client
+            .get(&config.userinfo_endpoint)
+            .bearer_auth(access_token)
+            .send()
+            .await
+            .map_err(|e| config.auth_err(e.without_url().to_string()))?;
+        if !resp.status().is_success() {
+            return Err(config.auth_err(format!("userinfo HTTP {}", resp.status())));
+        }
+        let me: Me = resp
+            .json()
+            .await
+            .map_err(|_| config.auth_err("userinfo returned malformed JSON"))?;
+        me.email
+            .or(me.mail)
+            .or(me.user_principal_name)
+            .map(|e| e.trim().to_ascii_lowercase())
+            .filter(|e| e.contains('@'))
+            .ok_or_else(|| config.auth_err("userinfo returned no email"))
+    }
+
     async fn post_token(
         &self,
         config: &OAuthProviderConfig,
@@ -648,6 +689,39 @@ mod tests {
         assert_eq!(get(&f, "code_verifier"), Some("verif"));
         assert_eq!(get(&f, "client_secret"), Some("gs"));
         assert!(!format!("{rec:?}").contains("at\""));
+    }
+
+    #[tokio::test]
+    async fn account_email_reads_google_email_and_graph_upn() {
+        let server = MockServer::start(|_| {
+            vec![
+                json(200, r#"{"sub":"1","email":"Chris@Example.com"}"#),
+                json(200, r#"{"mail":null,"userPrincipalName":"chris@ndai.dev"}"#),
+                json(200, r#"{"sub":"1"}"#),
+            ]
+        })
+        .await;
+        let flow = OAuthPkceFlow::new();
+        let mut g = OAuthProviderConfig::google(CloudAccountKind::GooglePersonal, "gid", None);
+        g.userinfo_endpoint = format!("{}/userinfo", server.base);
+        assert_eq!(
+            flow.account_email(&g, "at").await.unwrap(),
+            "chris@example.com"
+        );
+        let mut m = OAuthProviderConfig::microsoft365("mid");
+        m.userinfo_endpoint = format!("{}/me", server.base);
+        assert_eq!(
+            flow.account_email(&m, "at").await.unwrap(),
+            "chris@ndai.dev"
+        );
+        assert!(
+            flow.account_email(&g, "at").await.is_err(),
+            "no email -> error"
+        );
+        assert_eq!(
+            server.requests()[0].header("authorization"),
+            Some("Bearer at")
+        );
     }
 
     #[tokio::test]

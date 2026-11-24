@@ -118,6 +118,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/models/refresh", post(refresh_models_handler))
         .route("/api/pairing/qr", post(create_pairing_qr_handler))
         .route("/api/devices", get(list_devices_handler))
+        .route("/api/accounts", get(list_accounts_handler))
+        .route("/api/accounts/connect", post(connect_account_handler))
         .route(
             "/api/upload",
             post(upload_handler).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
@@ -235,6 +237,31 @@ async fn list_devices_handler(
         })
         .collect();
     Ok(Json(devices).into_response())
+}
+
+async fn list_accounts_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+) -> ApiResult<Json<Vec<vx_core::ConnectedAccount>>> {
+    require_local_owner(&caller)?;
+    Ok(Json(state.db.list_accounts()?)) // account metadata only; tokens live in secrets.json
+}
+
+#[derive(serde::Deserialize)]
+struct ConnectRequest {
+    provider: String,
+}
+
+/// Starts a PKCE loopback sign-in and returns the provider's consent URL for the UI to open.
+async fn connect_account_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Json(req): Json<ConnectRequest>,
+) -> ApiResult<Response> {
+    require_local_owner(&caller)?;
+    let config = crate::accounts::provider_config(&req.provider, &state.paths)?;
+    let auth_url = crate::accounts::begin_connect(state, config).await?;
+    Ok(Json(json!({ "auth_url": auth_url })).into_response())
 }
 
 /// Multipart `file` field from the Android watcher/recorder (or desktop drag-drop). The stored
@@ -564,6 +591,30 @@ mod tests {
         let (status, body) = send(addr, "GET", "/api/health", &auth, b"").await;
         assert_eq!(status, 200);
         assert!(body.contains("\"caller\":\"device\""));
+        // Signing in cloud accounts is desktop-only; a phone cannot start it or list accounts.
+        let google = br#"{"provider":"google"}"#;
+        let json_ct = "Content-Type: application/json\r\n";
+        for (method, path) in [("POST", "/api/accounts/connect"), ("GET", "/api/accounts")] {
+            let (status, _) = send(addr, method, path, &format!("{auth}{json_ct}"), google).await;
+            assert_eq!(status, 403, "{path}");
+        }
+        let local = format!("{LOCAL}{json_ct}");
+        let (status, _) = send(
+            addr,
+            "POST",
+            "/api/accounts/connect",
+            &local,
+            br#"{"provider":"yahoo"}"#,
+        )
+        .await;
+        assert_eq!(status, 400);
+        if std::env::var_os("GOOGLE_CLIENT_ID").is_none() {
+            let (status, body) = send(addr, "POST", "/api/accounts/connect", &local, google).await;
+            assert_eq!(status, 412, "no OAuth client configured: {body}");
+        }
+        let (status, body) = send(addr, "GET", "/api/accounts", LOCAL, b"").await;
+        assert_eq!(status, 200);
+        assert!(body.ends_with("[]"), "{body}");
         assert_eq!(
             send(addr, "POST", "/api/pairing/qr", &auth, b"").await.0,
             403

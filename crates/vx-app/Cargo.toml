@@ -35,3 +35,4 @@ vx-providers.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+url.workspace = true

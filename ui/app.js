@@ -115,9 +115,62 @@ $("btn-pair-qr").addEventListener("click", async () => {
   }
 });
 
+async function loadAccounts() {
+  const list = $("accounts-list");
+  try {
+    const items = await api("/api/accounts");
+    list.replaceChildren(
+      ...items.map((a) => {
+        const li = document.createElement("li");
+        li.textContent = `${a.email} · ${a.kind} · ${a.profile}`;
+        return li;
+      })
+    );
+  } catch (err) {
+    list.replaceChildren();
+  }
+}
+
+// Consent pages we are willing to open; anything else from the API is shown, not followed.
+const CONSENT_HOSTS = ["accounts.google.com", "login.microsoftonline.com"];
+
+for (const id of ["btn-connect-google", "btn-connect-microsoft"]) {
+  $(id).addEventListener("click", async (event) => {
+    const status = $("accounts-status");
+    // Open the tab inside the click so popup blockers allow it; point it at consent below.
+    const tab = window.open("about:blank", "_blank");
+    status.textContent = "Starting sign-in…";
+    try {
+      const { auth_url } = await api("/api/accounts/connect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: event.currentTarget.dataset.provider }),
+      });
+      if (!CONSENT_HOSTS.includes(new URL(auth_url).hostname)) throw new Error("unexpected sign-in URL");
+      if (tab) {
+        tab.opener = null;
+        tab.location.href = auth_url;
+        status.textContent = "Finish signing in in the new tab, then come back here.";
+      } else {
+        status.replaceChildren("Popup blocked: ");
+        const link = document.createElement("a");
+        link.href = auth_url;
+        link.target = "_blank";
+        link.rel = "noopener";
+        link.textContent = "open the sign-in page";
+        status.append(link);
+      }
+    } catch (err) {
+      tab?.close();
+      status.textContent = err.message;
+    }
+  });
+}
+
 if (android) {
-  // A phone cannot mint pairing codes; it records natively instead.
+  // A phone cannot mint pairing codes or sign in cloud accounts; it records natively instead.
   $("pairing-panel").hidden = true;
+  $("accounts-panel").hidden = true;
   $("phone-panel").hidden = false;
   $("btn-phone-record").addEventListener("click", () => android.startRecording());
   $("btn-phone-stop").addEventListener("click", () => android.stopRecording());
@@ -129,4 +182,8 @@ if ("serviceWorker" in navigator) {
 
 loadHealth();
 loadMeetings();
+if (!android) {
+  loadAccounts();
+  setInterval(loadAccounts, 5000);
+}
 connectMeters();

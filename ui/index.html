@@ -45,6 +45,17 @@
         <pre id="models-output" class="output"></pre>
       </section>
 
+      <section class="card" id="accounts-panel">
+        <h2>Calendar &amp; Drive Accounts</h2>
+        <p class="muted">Sign in once; tokens stay in this computer's secret store.</p>
+        <div class="controls">
+          <button id="btn-connect-google" class="btn" data-provider="google">Connect Google</button>
+          <button id="btn-connect-microsoft" class="btn" data-provider="microsoft">Connect Microsoft</button>
+        </div>
+        <p id="accounts-status" class="muted" role="status"></p>
+        <ul id="accounts-list" class="list"></ul>
+      </section>
+
       <section class="card" id="pairing-panel">
         <h2>Android Companion (QR Pair Once)</h2>
         <p class="muted">Permanent 256-bit device token over Tailscale/LAN. Zero Play Store, zero re-sign-in.</p>
