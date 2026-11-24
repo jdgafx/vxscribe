@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#0f172a" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="stylesheet" href="/styles.css" />
+    <title>Universal VXScribe</title>
+  </head>
+  <body>
+    <header class="topbar">
+      <h1>Universal VXScribe</h1>
+      <span id="status-badge" class="badge">Connecting…</span>
+    </header>
+    <main class="grid">
+      <section class="card" id="recorder-panel">
+        <h2>Passive Recorder</h2>
+        <p class="muted">Zero-bot capture (L=Mic, R=Speaker Monitor). Compatible with audio-guard.</p>
+        <div class="controls">
+          <button id="btn-record" class="btn primary">Start Recording</button>
+          <button id="btn-stop" class="btn danger" disabled>Stop</button>
+        </div>
+        <div class="meters">
+          <label>L · Mic <progress id="meter-left" max="1" value="0"></progress></label>
+          <label>R · Monitor <progress id="meter-right" max="1" value="0"></progress></label>
+        </div>
+      </section>
+
+      <section class="card" id="providers-panel">
+        <h2>AI Providers &amp; Live Models</h2>
+        <p class="muted">Default: Deepgram Nova-3 + OpenRouter. Refresh pulls live /models APIs.</p>
+        <button id="btn-refresh-models" class="btn">Refresh to Newest</button>
+        <pre id="models-output" class="output"></pre>
+      </section>
+
+      <section class="card" id="pairing-panel">
+        <h2>Android Companion (QR Pair Once)</h2>
+        <p class="muted">Permanent 256-bit device token over Tailscale/LAN. Zero Play Store, zero re-sign-in.</p>
+        <div class="controls">
+          <button id="btn-pair-qr" class="btn">Generate Pairing QR</button>
+          <a class="btn" href="/download/vxscribe.apk">Download APK</a>
+        </div>
+        <div id="qr-container"></div>
+      </section>
+
+      <section class="card" id="meetings-panel">
+        <h2>Meeting Library</h2>
+        <ul id="meetings-list" class="list"></ul>
+      </section>
+    </main>
+    <script src="/app.js" defer></script>
+  </body>
+</html>

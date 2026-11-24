@@ -1,0 +1,8 @@
+//! Main `vxscribe` desktop daemon, embedded PWA/SPA server (`axum` + `rust-embed`),
+//! 256-bit QR companion pairing, pure-D-Bus KDE StatusNotifierItem tray (`ksni`),
+//! systemd user service installer, and private Android APK distribution (`/download/vxscribe.apk`).
+
+pub mod pairing;
+pub mod server;
+pub mod systemd;
+pub mod tray;

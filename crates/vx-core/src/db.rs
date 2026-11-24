@@ -1,0 +1,694 @@
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OptionalExtension, params};
+use uuid::Uuid;
+
+use crate::error::{VxError, VxResult};
+use crate::types::{
+    AccountProfile, AudioFormat, CloudAccountKind, ConnectedAccount, JobKind, JobStatus,
+    MeetingRecord, MeetingStatus, ModelCapability, ModelCatalogEntry, PairedDevice, PipelineJob,
+    ProviderVendor,
+};
+
+const SCHEMA_SQL: &str = r#"
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+
+CREATE TABLE IF NOT EXISTS meetings (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    folder_name TEXT,
+    status TEXT NOT NULL,
+    source TEXT NOT NULL,
+    profile TEXT NOT NULL,
+    target_account_id TEXT,
+    audio_path TEXT,
+    audio_format TEXT,
+    duration_ms INTEGER,
+    calendar_event_id TEXT,
+    drive_folder_id TEXT,
+    drive_folder_url TEXT,
+    summary_md TEXT,
+    transcript_json TEXT,
+    error_message TEXT,
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_meetings_started_at ON meetings(started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_meetings_status ON meetings(status);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY,
+    meeting_id TEXT,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    payload_json TEXT NOT NULL,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(meeting_id) REFERENCES meetings(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs(status, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS model_catalog (
+    vendor TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    capability TEXT NOT NULL,
+    context_length INTEGER,
+    supports_diarization INTEGER NOT NULL DEFAULT 0,
+    supports_multichannel INTEGER NOT NULL DEFAULT 0,
+    is_recommended_newest INTEGER NOT NULL DEFAULT 0,
+    released_at TEXT,
+    fetched_at TEXT NOT NULL,
+    raw_metadata_json TEXT,
+    PRIMARY KEY (vendor, model_id, capability)
+);
+
+CREATE TABLE IF NOT EXISTS connected_accounts (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    email TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    profile TEXT NOT NULL,
+    drive_root_folder_id TEXT,
+    drive_root_folder_name TEXT,
+    calendar_enabled INTEGER NOT NULL DEFAULT 1,
+    drive_enabled INTEGER NOT NULL DEFAULT 1,
+    mail_invite_lookup_enabled INTEGER NOT NULL DEFAULT 1,
+    connected_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS paired_devices (
+    id TEXT PRIMARY KEY,
+    device_name TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    token_sha256 TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    last_seen_at TEXT,
+    revoked_at TEXT
+);
+"#;
+
+/// Thread-safe handle to the embedded SQLite database (WAL mode + crash-safe job queue).
+#[derive(Clone)]
+pub struct Database {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Database {
+    pub fn open(path: &Path) -> VxResult<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub fn open_in_memory() -> VxResult<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    fn lock_conn(&self) -> VxResult<std::sync::MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|_| VxError::InvalidInput("database mutex poisoned".into()))
+    }
+
+    /// Requeue any jobs left in `running` state after a crash or power loss.
+    pub fn recover_interrupted_jobs(&self) -> VxResult<usize> {
+        let conn = self.lock_conn()?;
+        let now = Utc::now().to_rfc3339();
+        let changed = conn.execute(
+            "UPDATE jobs SET status = 'queued', updated_at = ?1 WHERE status = 'running'",
+            params![now],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn upsert_meeting(&self, m: &MeetingRecord) -> VxResult<()> {
+        let conn = self.lock_conn()?;
+        let audio_path = m.audio_path.as_ref().map(|p| p.to_string_lossy().into_owned());
+        let audio_format = m.audio_format.map(|f| f.extension().to_string());
+        conn.execute(
+            r#"
+            INSERT INTO meetings (
+                id, title, folder_name, status, source, profile, target_account_id,
+                audio_path, audio_format, duration_ms, calendar_event_id,
+                drive_folder_id, drive_folder_url, summary_md, transcript_json,
+                error_message, started_at, ended_at, updated_at
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                ?8, ?9, ?10, ?11,
+                ?12, ?13, ?14, ?15,
+                ?16, ?17, ?18, ?19
+            )
+            ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                folder_name = excluded.folder_name,
+                status = excluded.status,
+                source = excluded.source,
+                profile = excluded.profile,
+                target_account_id = excluded.target_account_id,
+                audio_path = excluded.audio_path,
+                audio_format = excluded.audio_format,
+                duration_ms = excluded.duration_ms,
+                calendar_event_id = excluded.calendar_event_id,
+                drive_folder_id = excluded.drive_folder_id,
+                drive_folder_url = excluded.drive_folder_url,
+                summary_md = excluded.summary_md,
+                transcript_json = excluded.transcript_json,
+                error_message = excluded.error_message,
+                ended_at = excluded.ended_at,
+                updated_at = excluded.updated_at
+            "#,
+            params![
+                m.id.to_string(),
+                m.title,
+                m.folder_name,
+                m.status.as_str(),
+                m.source,
+                m.profile.as_str(),
+                m.target_account_id.map(|u| u.to_string()),
+                audio_path,
+                audio_format,
+                m.duration_ms.map(|v| v as i64),
+                m.calendar_event_id,
+                m.drive_folder_id,
+                m.drive_folder_url,
+                m.summary_md,
+                m.transcript_json,
+                m.error_message,
+                m.started_at.to_rfc3339(),
+                m.ended_at.map(|t| t.to_rfc3339()),
+                m.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_meetings(&self, limit: usize) -> VxResult<Vec<MeetingRecord>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, title, folder_name, status, source, profile, target_account_id,
+                   audio_path, audio_format, duration_ms, calendar_event_id,
+                   drive_folder_id, drive_folder_url, summary_md, transcript_json,
+                   error_message, started_at, ended_at, updated_at
+            FROM meetings
+            ORDER BY started_at DESC
+            LIMIT ?1
+            "#,
+        )?;
+        let rows = stmt.query_map(params![limit as i64], row_to_meeting)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_meeting(&self, id: Uuid) -> VxResult<Option<MeetingRecord>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, title, folder_name, status, source, profile, target_account_id,
+                   audio_path, audio_format, duration_ms, calendar_event_id,
+                   drive_folder_id, drive_folder_url, summary_md, transcript_json,
+                   error_message, started_at, ended_at, updated_at
+            FROM meetings
+            WHERE id = ?1
+            "#,
+        )?;
+        stmt.query_row(params![id.to_string()], row_to_meeting)
+            .optional()
+            .map_err(VxError::from)
+    }
+
+    pub fn enqueue_job(&self, job: &PipelineJob) -> VxResult<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            r#"
+            INSERT INTO jobs (
+                id, meeting_id, kind, status, attempts, max_attempts,
+                payload_json, last_error, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "#,
+            params![
+                job.id.to_string(),
+                job.meeting_id.map(|u| u.to_string()),
+                job.kind.as_str(),
+                job.status.as_str(),
+                job.attempts,
+                job.max_attempts,
+                job.payload_json,
+                job.last_error,
+                job.created_at.to_rfc3339(),
+                job.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn claim_next_job(&self) -> VxResult<Option<PipelineJob>> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let next: Option<PipelineJob> = tx
+            .query_row(
+                r#"
+                SELECT id, meeting_id, kind, status, attempts, max_attempts,
+                       payload_json, last_error, created_at, updated_at
+                FROM jobs
+                WHERE status = 'queued' AND attempts < max_attempts
+                ORDER BY created_at ASC
+                LIMIT 1
+                "#,
+                [],
+                row_to_job,
+            )
+            .optional()?;
+
+        let Some(mut job) = next else {
+            tx.commit()?;
+            return Ok(None);
+        };
+
+        let now = Utc::now();
+        job.status = JobStatus::Running;
+        job.attempts += 1;
+        job.updated_at = now;
+
+        tx.execute(
+            "UPDATE jobs SET status = 'running', attempts = ?1, updated_at = ?2 WHERE id = ?3",
+            params![job.attempts, now.to_rfc3339(), job.id.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(Some(job))
+    }
+
+    pub fn complete_job(&self, job_id: Uuid, error: Option<&str>) -> VxResult<()> {
+        let conn = self.lock_conn()?;
+        let now = Utc::now().to_rfc3339();
+        let status = if error.is_some() {
+            JobStatus::Failed.as_str()
+        } else {
+            JobStatus::Succeeded.as_str()
+        };
+        conn.execute(
+            "UPDATE jobs SET status = ?1, last_error = ?2, updated_at = ?3 WHERE id = ?4",
+            params![status, error, now, job_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn replace_vendor_models(
+        &self,
+        vendor: ProviderVendor,
+        entries: &[ModelCatalogEntry],
+    ) -> VxResult<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM model_catalog WHERE vendor = ?1",
+            params![vendor.as_str()],
+        )?;
+        for entry in entries {
+            tx.execute(
+                r#"
+                INSERT INTO model_catalog (
+                    vendor, model_id, display_name, capability, context_length,
+                    supports_diarization, supports_multichannel, is_recommended_newest,
+                    released_at, fetched_at, raw_metadata_json
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                "#,
+                params![
+                    entry.vendor.as_str(),
+                    entry.model_id,
+                    entry.display_name,
+                    entry.capability.as_str(),
+                    entry.context_length.map(|v| v as i64),
+                    entry.supports_diarization as i32,
+                    entry.supports_multichannel as i32,
+                    entry.is_recommended_newest as i32,
+                    entry.released_at.map(|t| t.to_rfc3339()),
+                    entry.fetched_at.to_rfc3339(),
+                    entry.raw_metadata_json,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_cached_models(
+        &self,
+        capability: Option<ModelCapability>,
+    ) -> VxResult<Vec<ModelCatalogEntry>> {
+        let conn = self.lock_conn()?;
+        let mut out = Vec::new();
+        if let Some(cap) = capability {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT vendor, model_id, display_name, capability, context_length,
+                       supports_diarization, supports_multichannel, is_recommended_newest,
+                       released_at, fetched_at, raw_metadata_json
+                FROM model_catalog
+                WHERE capability = ?1
+                ORDER BY is_recommended_newest DESC, vendor ASC, model_id ASC
+                "#,
+            )?;
+            let rows = stmt.query_map(params![cap.as_str()], row_to_model)?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT vendor, model_id, display_name, capability, context_length,
+                       supports_diarization, supports_multichannel, is_recommended_newest,
+                       released_at, fetched_at, raw_metadata_json
+                FROM model_catalog
+                ORDER BY capability ASC, is_recommended_newest DESC, vendor ASC, model_id ASC
+                "#,
+            )?;
+            let rows = stmt.query_map([], row_to_model)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_account(&self, acct: &ConnectedAccount) -> VxResult<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            r#"
+            INSERT INTO connected_accounts (
+                id, label, email, kind, profile, drive_root_folder_id,
+                drive_root_folder_name, calendar_enabled, drive_enabled,
+                mail_invite_lookup_enabled, connected_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            ON CONFLICT(id) DO UPDATE SET
+                label = excluded.label,
+                email = excluded.email,
+                kind = excluded.kind,
+                profile = excluded.profile,
+                drive_root_folder_id = excluded.drive_root_folder_id,
+                drive_root_folder_name = excluded.drive_root_folder_name,
+                calendar_enabled = excluded.calendar_enabled,
+                drive_enabled = excluded.drive_enabled,
+                mail_invite_lookup_enabled = excluded.mail_invite_lookup_enabled
+            "#,
+            params![
+                acct.id.to_string(),
+                acct.label,
+                acct.email,
+                acct.kind.as_str(),
+                acct.profile.as_str(),
+                acct.drive_root_folder_id,
+                acct.drive_root_folder_name,
+                acct.calendar_enabled as i32,
+                acct.drive_enabled as i32,
+                acct.mail_invite_lookup_enabled as i32,
+                acct.connected_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_accounts(&self) -> VxResult<Vec<ConnectedAccount>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, label, email, kind, profile, drive_root_folder_id,
+                   drive_root_folder_name, calendar_enabled, drive_enabled,
+                   mail_invite_lookup_enabled, connected_at
+            FROM connected_accounts
+            ORDER BY connected_at ASC
+            "#,
+        )?;
+        let rows = stmt.query_map([], row_to_account)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn insert_paired_device(&self, device: &PairedDevice) -> VxResult<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            r#"
+            INSERT INTO paired_devices (
+                id, device_name, platform, token_sha256, created_at, last_seen_at, revoked_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "#,
+            params![
+                device.id.to_string(),
+                device.device_name,
+                device.platform,
+                device.token_sha256,
+                device.created_at.to_rfc3339(),
+                device.last_seen_at.map(|t| t.to_rfc3339()),
+                device.revoked_at.map(|t| t.to_rfc3339()),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn find_active_device_by_token_hash(
+        &self,
+        token_sha256: &str,
+    ) -> VxResult<Option<PairedDevice>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, device_name, platform, token_sha256, created_at, last_seen_at, revoked_at
+            FROM paired_devices
+            WHERE token_sha256 = ?1 AND revoked_at IS NULL
+            "#,
+        )?;
+        stmt.query_row(params![token_sha256], row_to_device)
+            .optional()
+            .map_err(VxError::from)
+    }
+
+    pub fn touch_paired_device(&self, id: Uuid) -> VxResult<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE paired_devices SET last_seen_at = ?1 WHERE id = ?2",
+            params![Utc::now().to_rfc3339(), id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_paired_devices(&self) -> VxResult<Vec<PairedDevice>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, device_name, platform, token_sha256, created_at, last_seen_at, revoked_at
+            FROM paired_devices
+            ORDER BY created_at DESC
+            "#,
+        )?;
+        let rows = stmt.query_map([], row_to_device)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+}
+
+fn parse_dt(s: String) -> rusqlite::Result<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(&s)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e)))
+}
+
+fn parse_uuid(s: String) -> rusqlite::Result<Uuid> {
+    Uuid::parse_str(&s)
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e)))
+}
+
+fn parse_profile(s: &str) -> AccountProfile {
+    match s {
+        "work_pme" => AccountProfile::WorkPme,
+        "personal" => AccountProfile::Personal,
+        _ => AccountProfile::Custom,
+    }
+}
+
+fn parse_vendor(s: &str) -> ProviderVendor {
+    match s {
+        "deepgram" => ProviderVendor::Deepgram,
+        "openrouter" => ProviderVendor::OpenRouter,
+        "openai" => ProviderVendor::OpenAi,
+        "anthropic" => ProviderVendor::Anthropic,
+        "groq" => ProviderVendor::Groq,
+        "assemblyai" => ProviderVendor::AssemblyAi,
+        "gemini" => ProviderVendor::Gemini,
+        "elevenlabs" => ProviderVendor::ElevenLabs,
+        "local_whisper" => ProviderVendor::LocalWhisper,
+        _ => ProviderVendor::LocalCli,
+    }
+}
+
+fn parse_capability(s: &str) -> ModelCapability {
+    match s {
+        "stt" => ModelCapability::Stt,
+        "tts" => ModelCapability::Tts,
+        _ => ModelCapability::Llm,
+    }
+}
+
+fn parse_account_kind(s: &str) -> CloudAccountKind {
+    match s {
+        "google_workspace" => CloudAccountKind::GoogleWorkspace,
+        "google_personal" => CloudAccountKind::GooglePersonal,
+        "microsoft_365" => CloudAccountKind::Microsoft365,
+        "apple_icloud_caldav" => CloudAccountKind::AppleIcloudCaldav,
+        _ => CloudAccountKind::GenericIcsFeed,
+    }
+}
+
+fn row_to_meeting(row: &rusqlite::Row<'_>) -> rusqlite::Result<MeetingRecord> {
+    let id = parse_uuid(row.get(0)?)?;
+    let status_s: String = row.get(3)?;
+    let profile_s: String = row.get(5)?;
+    let target_account_id: Option<String> = row.get(6)?;
+    let audio_path: Option<String> = row.get(7)?;
+    let audio_format_s: Option<String> = row.get(8)?;
+    let duration_ms: Option<i64> = row.get(9)?;
+    let started_at = parse_dt(row.get(16)?)?;
+    let ended_at: Option<String> = row.get(17)?;
+    let updated_at = parse_dt(row.get(18)?)?;
+
+    let audio_format = audio_format_s.as_deref().map(|ext| match ext {
+        "wav" => AudioFormat::Wav,
+        "ogg" | "opus" => AudioFormat::OggOpus,
+        _ => AudioFormat::Flac,
+    });
+
+    Ok(MeetingRecord {
+        id,
+        title: row.get(1)?,
+        folder_name: row.get(2)?,
+        status: MeetingStatus::from_db(&status_s),
+        source: row.get(4)?,
+        profile: parse_profile(&profile_s),
+        target_account_id: target_account_id.map(parse_uuid).transpose()?,
+        audio_path: audio_path.map(std::path::PathBuf::from),
+        audio_format,
+        duration_ms: duration_ms.map(|v| v as u64),
+        calendar_event_id: row.get(10)?,
+        drive_folder_id: row.get(11)?,
+        drive_folder_url: row.get(12)?,
+        summary_md: row.get(13)?,
+        transcript_json: row.get(14)?,
+        error_message: row.get(15)?,
+        started_at,
+        ended_at: ended_at.map(parse_dt).transpose()?,
+        updated_at,
+    })
+}
+
+fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<PipelineJob> {
+    let id = parse_uuid(row.get(0)?)?;
+    let meeting_id: Option<String> = row.get(1)?;
+    let kind_s: String = row.get(2)?;
+    let status_s: String = row.get(3)?;
+    let kind = match kind_s.as_str() {
+        "transcribe" => JobKind::Transcribe,
+        "summarize" => JobKind::Summarize,
+        "publish_drive" => JobKind::PublishDrive,
+        "ingest_inbox" => JobKind::IngestInbox,
+        "refresh_models" => JobKind::RefreshModels,
+        _ => JobKind::SyncCalendars,
+    };
+    let status = match status_s.as_str() {
+        "queued" => JobStatus::Queued,
+        "running" => JobStatus::Running,
+        "succeeded" => JobStatus::Succeeded,
+        _ => JobStatus::Failed,
+    };
+    Ok(PipelineJob {
+        id,
+        meeting_id: meeting_id.map(parse_uuid).transpose()?,
+        kind,
+        status,
+        attempts: row.get(4)?,
+        max_attempts: row.get(5)?,
+        payload_json: row.get(6)?,
+        last_error: row.get(7)?,
+        created_at: parse_dt(row.get(8)?)?,
+        updated_at: parse_dt(row.get(9)?)?,
+    })
+}
+
+fn row_to_model(row: &rusqlite::Row<'_>) -> rusqlite::Result<ModelCatalogEntry> {
+    let vendor_s: String = row.get(0)?;
+    let cap_s: String = row.get(3)?;
+    let context_length: Option<i64> = row.get(4)?;
+    let released_at: Option<String> = row.get(8)?;
+    Ok(ModelCatalogEntry {
+        vendor: parse_vendor(&vendor_s),
+        model_id: row.get(1)?,
+        display_name: row.get(2)?,
+        capability: parse_capability(&cap_s),
+        context_length: context_length.map(|v| v as u64),
+        supports_diarization: row.get::<_, i32>(5)? != 0,
+        supports_multichannel: row.get::<_, i32>(6)? != 0,
+        is_recommended_newest: row.get::<_, i32>(7)? != 0,
+        released_at: released_at.map(parse_dt).transpose()?,
+        fetched_at: parse_dt(row.get(9)?)?,
+        raw_metadata_json: row.get(10)?,
+    })
+}
+
+fn row_to_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConnectedAccount> {
+    let kind_s: String = row.get(3)?;
+    let profile_s: String = row.get(4)?;
+    Ok(ConnectedAccount {
+        id: parse_uuid(row.get(0)?)?,
+        label: row.get(1)?,
+        email: row.get(2)?,
+        kind: parse_account_kind(&kind_s),
+        profile: parse_profile(&profile_s),
+        drive_root_folder_id: row.get(5)?,
+        drive_root_folder_name: row.get(6)?,
+        calendar_enabled: row.get::<_, i32>(7)? != 0,
+        drive_enabled: row.get::<_, i32>(8)? != 0,
+        mail_invite_lookup_enabled: row.get::<_, i32>(9)? != 0,
+        connected_at: parse_dt(row.get(10)?)?,
+    })
+}
+
+fn row_to_device(row: &rusqlite::Row<'_>) -> rusqlite::Result<PairedDevice> {
+    let last_seen: Option<String> = row.get(5)?;
+    let revoked: Option<String> = row.get(6)?;
+    Ok(PairedDevice {
+        id: parse_uuid(row.get(0)?)?,
+        device_name: row.get(1)?,
+        platform: row.get(2)?,
+        token_sha256: row.get(3)?,
+        created_at: parse_dt(row.get(4)?)?,
+        last_seen_at: last_seen.map(parse_dt).transpose()?,
+        revoked_at: revoked.map(parse_dt).transpose()?,
+    })
+}
