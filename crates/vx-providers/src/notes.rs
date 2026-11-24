@@ -127,9 +127,10 @@ struct PayloadActionItem {
 #[serde(deny_unknown_fields)]
 struct PayloadSpeaker {
     raw_speaker_id: String,
-    resolved_name: String,
+    // Models return null for speakers they cannot name; those entries are dropped below.
+    resolved_name: Option<String>,
     role_or_org: Option<String>,
-    confidence: String,
+    confidence: Option<String>,
 }
 
 pub(crate) fn notes_from_response(
@@ -313,7 +314,11 @@ fn validate_speaker_map(
     let mut generated_by_raw = generated
         .into_iter()
         .filter(|item| {
-            !item.raw_speaker_id.trim().is_empty() && !item.resolved_name.trim().is_empty()
+            !item.raw_speaker_id.trim().is_empty()
+                && item
+                    .resolved_name
+                    .as_deref()
+                    .is_some_and(|n| !n.trim().is_empty())
         })
         .map(|item| (item.raw_speaker_id.clone(), item))
         .collect::<HashMap<_, _>>();
@@ -355,8 +360,11 @@ fn validate_speaker_map(
                     role_or_org: None,
                 };
             };
-            let name = item.resolved_name.trim();
-            let confident_invitee = item.confidence.eq_ignore_ascii_case("high")
+            let name = item.resolved_name.as_deref().unwrap_or_default().trim();
+            let confident_invitee = item
+                .confidence
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case("high"))
                 && participants.contains(&normalize_person_name(name));
             let resolved_name = if confident_invitee {
                 name.to_owned()
@@ -566,6 +574,29 @@ mod tests {
                 {"raw_speaker_id":"Speaker 1","resolved_name":"Sarah Lee","role_or_org":"Account lead","confidence":"high"}
             ]
         })
+    }
+
+    #[test]
+    fn unnamed_speaker_with_null_name_is_accepted_and_keeps_plain_label() {
+        // Real gpt-4.1-mini output for an unmatched voice: resolved_name and confidence null.
+        let mut value = payload();
+        value["speaker_map"] = json!([
+            {"raw_speaker_id":"Speaker 1","resolved_name":null,"role_or_org":null,"confidence":null}
+        ]);
+        let notes = notes_from_value(
+            value,
+            ProviderVendor::OpenRouter,
+            "model".into(),
+            &transcript(),
+            None,
+        )
+        .unwrap();
+        let speaker = notes
+            .speaker_map
+            .iter()
+            .find(|m| m.raw_speaker_id == "Speaker 1")
+            .unwrap();
+        assert_eq!(speaker.resolved_name, "Speaker 1");
     }
 
     #[test]

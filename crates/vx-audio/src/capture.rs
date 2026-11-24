@@ -327,7 +327,7 @@ fn capture_worker_inner(
         .create_new(true)
         .open(raw_path)?;
     // Keep reader back-pressure bounded to well under one second of PCM even if storage stalls.
-    let (message_tx, message_rx) = mpsc::sync_channel(64);
+    let (message_tx, message_rx) = mpsc::sync_channel(1024); // ~5 s of headroom per channel
     let (startup_tx, startup_rx) = mpsc::channel();
     let capture_start = Instant::now();
     let mic_handle = spawn_reader(
@@ -393,13 +393,17 @@ fn capture_worker_inner(
     let mut telemetry = LevelWindow::default();
     let loop_result = (|| -> VxResult<()> {
         while !stop.load(Ordering::Acquire) {
-            if let Ok(message) = message_rx.recv_timeout(Duration::from_millis(3)) {
+            // Drain everything queued before writing ticks: after any stall (fsync, scheduling)
+            // queued chunks would otherwise be discarded as late and become silence.
+            let mut next = message_rx.recv_timeout(Duration::from_millis(3)).ok();
+            while let Some(message) = next {
                 process_message(
                     message,
                     &mut pending,
                     &mut source_names,
                     &mut device_switches,
                 );
+                next = message_rx.try_recv().ok();
             }
             let now_tick = capture_start.elapsed().as_millis() as u64 / TICK_MS;
             let ready_until = now_tick.saturating_sub(OUTPUT_GRACE_TICKS);
@@ -548,6 +552,7 @@ fn reader_loop(
     }
     let mut bytes = vec![0u8; PCM_BYTES_PER_CHUNK];
     let mut last_tick = None;
+    let mut dropped = 0u64;
     loop {
         if stop.load(Ordering::Acquire) {
             break;
@@ -567,7 +572,8 @@ fn reader_loop(
                     tick,
                     samples,
                 }) {
-                    Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Full(_)) => dropped += 1,
                     Err(mpsc::TrySendError::Disconnected(_)) => break,
                 }
             }
@@ -605,6 +611,13 @@ fn reader_loop(
                 stream = next_stream;
             }
         }
+    }
+    if dropped > 0 {
+        tracing::warn!(
+            channel,
+            dropped,
+            "capture queue was full; 10 ms chunks were dropped"
+        );
     }
 }
 

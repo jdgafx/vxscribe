@@ -437,6 +437,15 @@ impl PulseSimpleLib {
             rate: 16_000,
             channels: 1,
         };
+        // Default record fragsize is ~2 s (pipewire-pulse `pulse.default.frag`); the startup
+        // burst it causes runs the wall-clock tick mixer 2 s behind and loses the tail at stop.
+        let buffer_attr = PaBufferAttr {
+            maxlength: u32::MAX,
+            tlength: u32::MAX,
+            prebuf: u32::MAX,
+            minreq: u32::MAX,
+            fragsize: 640, // 20 ms of s16le mono at 16 kHz
+        };
         let mut error = 0;
         // SAFETY: Arguments match libpulse-simple ABI; direction is strictly PA_STREAM_RECORD.
         let stream = unsafe {
@@ -448,7 +457,7 @@ impl PulseSimpleLib {
                 stream_name.as_ptr(),
                 &sample_spec,
                 ptr::null(),
-                ptr::null(),
+                &buffer_attr,
                 &mut error,
             )
         };
