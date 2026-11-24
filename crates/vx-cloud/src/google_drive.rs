@@ -1,31 +1,274 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use reqwest::Method;
+use serde::Deserialize;
+use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use vx_core::{
-    ConnectedAccount, DriveInboxFile, DrivePublisher, PublishBundle, PublishedMeetingLinks,
-    VxError, VxResult,
+    AudioFormat, ConnectedAccount, DriveInboxFile, DrivePublisher, PublishBundle,
+    PublishedMeetingLinks, VxError, VxResult,
 };
+
+use crate::{CredentialSource, ensure_ok, net_err, same_site_url};
+
+const SERVICE: &str = "google_drive";
+const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
+const DEFAULT_ROOT_NAME: &str = "VXScribe";
+const INBOX_NAME: &str = "_Inbox";
+const INDEX_NAME: &str = "INDEX.md";
+const INDEX_HEADER: &str = "# VXScribe Meetings\n\n";
+/// Resumable chunk size; must be a multiple of 256 KiB per the Drive API.
+const DEFAULT_CHUNK: usize = 8 * 1024 * 1024;
 
 /// Native Google Drive REST API v3 publisher & `_Inbox` poller.
 ///
-/// Worker 3 owns:
-/// - Idempotent root folder (`VXScribe` / configured root) and per-meeting smart folder creation.
-/// - Resumable/multipart uploads for:
-///   - `01_Summary_and_Notes.md`
-///   - `02_Transcript.md`
-///   - `03_Transcript.json`
-///   - `04_Recording.<ext>`
-/// - Upserting root `INDEX.md` with chronological meeting links.
-/// - Polling `_Inbox` folder and streaming new files for automated ingestion.
+/// Layout per account: `<root>/<meeting folder>/{01_Summary_and_Notes.md, 02_Transcript.md,
+/// 03_Transcript.json, 04_Recording.<ext>}` plus `<root>/INDEX.md` and `<root>/_Inbox/`.
+/// Every step is find-or-create / find-or-update, so a retried publish job never duplicates.
 pub struct NativeGoogleDrivePublisher {
-    _client: reqwest::Client,
+    client: reqwest::Client,
+    credentials: Option<Arc<dyn CredentialSource>>,
+    api_base: url::Url,
+    chunk_size: usize,
 }
 
 impl NativeGoogleDrivePublisher {
+    /// Without credentials every call fails closed with `MissingCredential`.
     pub fn new() -> Self {
         Self {
-            _client: reqwest::Client::new(),
+            client: crate::http_client(),
+            credentials: None,
+            api_base: url::Url::parse("https://www.googleapis.com/").expect("static url"),
+            chunk_size: DEFAULT_CHUNK,
         }
+    }
+
+    pub fn with_credentials(credentials: Arc<dyn CredentialSource>) -> Self {
+        Self {
+            credentials: Some(credentials),
+            ..Self::new()
+        }
+    }
+
+    /// Point at a different API origin (tests / proxies). Must end with `/`.
+    pub fn with_api_base(mut self, base: url::Url) -> Self {
+        self.api_base = base;
+        self
+    }
+
+    async fn token(&self, account: &ConnectedAccount) -> VxResult<String> {
+        match &self.credentials {
+            Some(c) => c.bearer_token(account).await,
+            None => Err(VxError::MissingCredential {
+                provider: account.kind.as_str().into(),
+                detail: "Drive publisher has no credential source configured".into(),
+            }),
+        }
+    }
+
+    fn url(&self, path: &str) -> url::Url {
+        self.api_base.join(path).expect("static relative path")
+    }
+
+    async fn send_json<T: for<'de> Deserialize<'de>>(&self, req: reqwest::RequestBuilder) -> VxResult<T> {
+        let resp = ensure_ok(req.send().await.map_err(|e| net_err(SERVICE, e))?, SERVICE).await?;
+        resp.json().await.map_err(|e| net_err(SERVICE, e))
+    }
+
+    async fn list(&self, token: &str, q: &str, page_token: Option<&str>) -> VxResult<FileList> {
+        let mut req = self
+            .client
+            .get(self.url("drive/v3/files"))
+            .bearer_auth(token)
+            .query(&[
+                ("q", q),
+                ("fields", "nextPageToken,files(id,name,mimeType,size,modifiedTime)"),
+                ("supportsAllDrives", "true"),
+                ("includeItemsFromAllDrives", "true"),
+                ("corpora", "allDrives"),
+                ("pageSize", "100"),
+            ]);
+        if let Some(p) = page_token {
+            req = req.query(&[("pageToken", p)]);
+        }
+        self.send_json(req).await
+    }
+
+    async fn find_child(
+        &self,
+        token: &str,
+        parent: &str,
+        name: &str,
+        folder: bool,
+    ) -> VxResult<Option<String>> {
+        let op = if folder { "=" } else { "!=" };
+        let q = format!(
+            "name = '{}' and '{}' in parents and trashed = false and mimeType {op} '{FOLDER_MIME}'",
+            q_escape(name),
+            parent
+        );
+        Ok(self.list(token, &q, None).await?.files.into_iter().next().map(|f| f.id))
+    }
+
+    async fn ensure_folder(&self, token: &str, parent: &str, name: &str) -> VxResult<String> {
+        if let Some(id) = self.find_child(token, parent, name, true).await? {
+            return Ok(id);
+        }
+        let req = self
+            .client
+            .post(self.url("drive/v3/files"))
+            .bearer_auth(token)
+            .query(&[("supportsAllDrives", "true"), ("fields", "id")])
+            .json(&json!({"name": name, "mimeType": FOLDER_MIME, "parents": [parent]}));
+        Ok(self.send_json::<FileId>(req).await?.id)
+    }
+
+    async fn root_folder(&self, token: &str, account: &ConnectedAccount) -> VxResult<String> {
+        if let Some(id) = &account.drive_root_folder_id {
+            return checked_id(id).map(str::to_owned);
+        }
+        let name = account
+            .drive_root_folder_name
+            .as_deref()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or(DEFAULT_ROOT_NAME);
+        self.ensure_folder(token, "root", name).await
+    }
+
+    /// Create-or-replace a small file in one multipart/related request.
+    async fn upload_small(
+        &self,
+        token: &str,
+        parent: &str,
+        name: &str,
+        mime: &str,
+        bytes: &[u8],
+    ) -> VxResult<String> {
+        let existing = self.find_child(token, parent, name, false).await?;
+        let (method, path, meta) = match &existing {
+            Some(id) => (Method::PATCH, format!("upload/drive/v3/files/{id}"), json!({"name": name})),
+            None => (
+                Method::POST,
+                "upload/drive/v3/files".to_owned(),
+                json!({"name": name, "mimeType": mime, "parents": [parent]}),
+            ),
+        };
+        let boundary = format!("vxscribe-{}", uuid::Uuid::new_v4().simple());
+        let mut body = format!(
+            "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{meta}\r\n--{boundary}\r\nContent-Type: {mime}\r\n\r\n"
+        )
+        .into_bytes();
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let req = self
+            .client
+            .request(method, self.url(&path))
+            .bearer_auth(token)
+            .query(&[("uploadType", "multipart"), ("supportsAllDrives", "true"), ("fields", "id")])
+            .header("Content-Type", format!("multipart/related; boundary={boundary}"))
+            .body(body);
+        Ok(self.send_json::<FileId>(req).await?.id)
+    }
+
+    /// Create-or-replace a (potentially large) file with a chunked resumable upload session,
+    /// streaming from disk and honouring the server's committed `Range` on each `308`.
+    async fn upload_resumable(
+        &self,
+        token: &str,
+        parent: &str,
+        name: &str,
+        mime: &str,
+        path: &Path,
+    ) -> VxResult<String> {
+        let mut file = tokio::fs::File::open(path).await?;
+        let total = file.metadata().await?.len();
+        let existing = self.find_child(token, parent, name, false).await?;
+        let (method, url_path, meta) = match &existing {
+            Some(id) => (Method::PATCH, format!("upload/drive/v3/files/{id}"), json!({"name": name})),
+            None => (
+                Method::POST,
+                "upload/drive/v3/files".to_owned(),
+                json!({"name": name, "mimeType": mime, "parents": [parent]}),
+            ),
+        };
+        let init = self
+            .client
+            .request(method, self.url(&url_path))
+            .bearer_auth(token)
+            .query(&[("uploadType", "resumable"), ("supportsAllDrives", "true"), ("fields", "id")])
+            .header("X-Upload-Content-Type", mime)
+            .header("X-Upload-Content-Length", total.to_string())
+            .json(&meta)
+            .send()
+            .await
+            .map_err(|e| net_err(SERVICE, e))?;
+        let init = ensure_ok(init, SERVICE).await?;
+        let location = init
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| cloud("resumable session returned no Location"))?;
+        let session = same_site_url(&self.api_base, location, SERVICE, false)?;
+
+        let mut offset: u64 = 0;
+        let mut stalls = 0;
+        let mut buf = vec![0u8; self.chunk_size];
+        loop {
+            let len = (total - offset).min(self.chunk_size as u64) as usize;
+            file.seek(std::io::SeekFrom::Start(offset)).await?;
+            file.read_exact(&mut buf[..len]).await?;
+            let range = if total == 0 {
+                "bytes */0".to_owned()
+            } else {
+                format!("bytes {offset}-{}/{total}", offset + len as u64 - 1)
+            };
+            let resp = self
+                .client
+                .put(session.clone())
+                .bearer_auth(token)
+                .header("Content-Range", range)
+                .body(buf[..len].to_vec())
+                .send()
+                .await
+                .map_err(|e| net_err(SERVICE, e))?;
+            if resp.status().as_u16() == 308 {
+                // `Range: bytes=0-N` is what the server has durably committed.
+                let next = resp
+                    .headers()
+                    .get("range")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|r| r.rsplit('-').next())
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .map_or(0, |n| n + 1);
+                stalls = if next > offset { 0 } else { stalls + 1 };
+                if stalls >= 3 || next > total {
+                    return Err(cloud("resumable upload made no progress"));
+                }
+                offset = next;
+                continue;
+            }
+            let resp = ensure_ok(resp, SERVICE).await?;
+            return Ok(resp.json::<FileId>().await.map_err(|e| net_err(SERVICE, e))?.id);
+        }
+    }
+
+    async fn download_text(&self, token: &str, file_id: &str) -> VxResult<String> {
+        let resp = self
+            .client
+            .get(self.url(&format!("drive/v3/files/{}", checked_id(file_id)?)))
+            .bearer_auth(token)
+            .query(&[("alt", "media"), ("supportsAllDrives", "true")])
+            .send()
+            .await
+            .map_err(|e| net_err(SERVICE, e))?;
+        ensure_ok(resp, SERVICE)
+            .await?
+            .text()
+            .await
+            .map_err(|e| net_err(SERVICE, e))
     }
 }
 
@@ -35,35 +278,397 @@ impl Default for NativeGoogleDrivePublisher {
     }
 }
 
+#[derive(Deserialize)]
+struct FileId {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileList {
+    next_page_token: Option<String>,
+    #[serde(default)]
+    files: Vec<DriveFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DriveFile {
+    id: String,
+    name: Option<String>,
+    mime_type: Option<String>,
+    size: Option<String>,
+    modified_time: Option<DateTime<Utc>>,
+}
+
+fn cloud(detail: &str) -> VxError {
+    VxError::Cloud {
+        service: SERVICE.into(),
+        detail: detail.into(),
+    }
+}
+
+/// Escape a value for a single-quoted Drive `q` string literal.
+fn q_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+/// Drive IDs are URL-safe base64-ish; reject anything else before it reaches a URL or `q`.
+fn checked_id(id: &str) -> VxResult<&str> {
+    if !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        Ok(id)
+    } else {
+        Err(VxError::InvalidInput(format!("invalid Drive file id `{id}`")))
+    }
+}
+
+fn recording_name(format: AudioFormat) -> String {
+    let ext = match format {
+        AudioFormat::OggOpus => "opus",
+        other => other.extension(),
+    };
+    format!("04_Recording.{ext}")
+}
+
+/// Upsert one `- [name](url)` line into `INDEX.md`, newest (date-prefixed names) first.
+fn merge_index(existing: &str, folder_name: &str, folder_url: &str) -> String {
+    let mut entries: Vec<String> = existing
+        .lines()
+        .filter(|l| l.starts_with("- ["))
+        .map(str::to_owned)
+        .collect();
+    if !entries.iter().any(|l| l.ends_with(&format!("({folder_url})"))) {
+        let label = folder_name.replace('[', "\\[").replace(']', "\\]");
+        entries.push(format!("- [{label}]({folder_url})"));
+    }
+    entries.sort_by(|a, b| b.cmp(a));
+    entries.dedup();
+    format!("{INDEX_HEADER}{}\n", entries.join("\n"))
+}
+
 #[async_trait]
 impl DrivePublisher for NativeGoogleDrivePublisher {
     async fn publish_meeting(
         &self,
-        _account: &ConnectedAccount,
-        _bundle: &PublishBundle,
+        account: &ConnectedAccount,
+        bundle: &PublishBundle,
     ) -> VxResult<PublishedMeetingLinks> {
-        Err(VxError::NotImplemented {
-            subsystem: "vx-cloud",
-            feature: "NativeGoogleDrivePublisher::publish_meeting (Worker 3)",
+        if bundle.account_id != account.id {
+            return Err(VxError::InvalidInput(
+                "publish bundle targets a different account".into(),
+            ));
+        }
+        if !account.drive_enabled {
+            return Err(VxError::InvalidInput(format!(
+                "Drive is disabled for account {}",
+                account.label
+            )));
+        }
+        let folder_name = bundle.folder_name.trim();
+        if folder_name.is_empty() {
+            return Err(VxError::InvalidInput("empty meeting folder name".into()));
+        }
+        // Fail before touching Drive if the recording is missing.
+        tokio::fs::metadata(&bundle.recording_path).await?;
+
+        let token = self.token(account).await?;
+        let root = self.root_folder(&token, account).await?;
+        let folder_id = self.ensure_folder(&token, &root, folder_name).await?;
+        let folder_url = format!("https://drive.google.com/drive/folders/{folder_id}");
+
+        let summary_file_id = self
+            .upload_small(&token, &folder_id, "01_Summary_and_Notes.md", "text/markdown", bundle.summary_md.as_bytes())
+            .await?;
+        let transcript_md_file_id = self
+            .upload_small(&token, &folder_id, "02_Transcript.md", "text/markdown", bundle.transcript_md.as_bytes())
+            .await?;
+        let transcript_json_file_id = self
+            .upload_small(&token, &folder_id, "03_Transcript.json", "application/json", bundle.transcript_json.as_bytes())
+            .await?;
+        let recording_file_id = self
+            .upload_resumable(
+                &token,
+                &folder_id,
+                &recording_name(bundle.recording_format),
+                bundle.recording_format.mime_type(),
+                &bundle.recording_path,
+            )
+            .await?;
+
+        let existing_index = match self.find_child(&token, &root, INDEX_NAME, false).await? {
+            Some(id) => self.download_text(&token, &id).await?,
+            None => String::new(),
+        };
+        let index = merge_index(&existing_index, folder_name, &folder_url);
+        let index_file_id = self
+            .upload_small(&token, &root, INDEX_NAME, "text/markdown", index.as_bytes())
+            .await?;
+
+        Ok(PublishedMeetingLinks {
+            account_id: account.id,
+            folder_id,
+            folder_url,
+            summary_file_id,
+            transcript_md_file_id,
+            transcript_json_file_id,
+            recording_file_id,
+            index_file_id: Some(index_file_id),
+            published_at: Utc::now(),
         })
     }
 
-    async fn poll_inbox(&self, _account: &ConnectedAccount) -> VxResult<Vec<DriveInboxFile>> {
-        Err(VxError::NotImplemented {
-            subsystem: "vx-cloud",
-            feature: "NativeGoogleDrivePublisher::poll_inbox (Worker 3)",
-        })
+    async fn poll_inbox(&self, account: &ConnectedAccount) -> VxResult<Vec<DriveInboxFile>> {
+        let token = self.token(account).await?;
+        let root = self.root_folder(&token, account).await?;
+        let inbox = self.ensure_folder(&token, &root, INBOX_NAME).await?;
+        let q = format!(
+            "'{inbox}' in parents and trashed = false and (mimeType contains 'audio/' or mimeType contains 'video/')"
+        );
+        let mut out = Vec::new();
+        let mut page: Option<String> = None;
+        loop {
+            let list = self.list(&token, &q, page.as_deref()).await?;
+            out.extend(list.files.into_iter().map(|f| DriveInboxFile {
+                account_id: account.id,
+                file_id: f.id,
+                name: f.name.unwrap_or_default(),
+                mime_type: f.mime_type.unwrap_or_default(),
+                size_bytes: f.size.and_then(|s| s.parse().ok()),
+                modified_time: f.modified_time,
+            }));
+            match list.next_page_token {
+                Some(p) => page = Some(p),
+                None => return Ok(out),
+            }
+        }
     }
 
     async fn download_inbox_file(
         &self,
-        _account: &ConnectedAccount,
-        _file_id: &str,
-        _dest_path: &Path,
+        account: &ConnectedAccount,
+        file_id: &str,
+        dest_path: &Path,
     ) -> VxResult<u64> {
-        Err(VxError::NotImplemented {
-            subsystem: "vx-cloud",
-            feature: "NativeGoogleDrivePublisher::download_inbox_file (Worker 3)",
+        let token = self.token(account).await?;
+        let resp = self
+            .client
+            .get(self.url(&format!("drive/v3/files/{}", checked_id(file_id)?)))
+            .bearer_auth(&token)
+            .query(&[("alt", "media"), ("supportsAllDrives", "true"), ("acknowledgeAbuse", "false")])
+            .send()
+            .await
+            .map_err(|e| net_err(SERVICE, e))?;
+        let mut resp = ensure_ok(resp, SERVICE).await?;
+        let mut file = tokio::fs::File::create(dest_path).await?;
+        let mut written = 0u64;
+        let result: VxResult<()> = async {
+            while let Some(chunk) = resp.chunk().await.map_err(|e| net_err(SERVICE, e))? {
+                file.write_all(&chunk).await?;
+                written += chunk.len() as u64;
+            }
+            file.flush().await?;
+            Ok(())
+        }
+        .await;
+        if let Err(e) = result {
+            drop(file);
+            let _ = tokio::fs::remove_file(dest_path).await;
+            return Err(e);
+        }
+        Ok(written)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{FakeCreds, MockServer, account, json, raw};
+    use vx_core::{AccountProfile, CloudAccountKind};
+
+    fn publisher(server: &MockServer) -> NativeGoogleDrivePublisher {
+        let mut p = NativeGoogleDrivePublisher::with_credentials(Arc::new(FakeCreds { secrets: vec![] }))
+            .with_api_base(url::Url::parse(&format!("{}/", server.base)).unwrap());
+        p.chunk_size = 256 * 1024;
+        p
+    }
+
+    fn query_of(target: &str) -> Vec<(String, String)> {
+        url::Url::parse(&format!("http://x{target}"))
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect()
+    }
+
+    #[test]
+    fn helpers() {
+        assert_eq!(q_escape("Bob's \\ mtg"), "Bob\\'s \\\\ mtg");
+        assert!(checked_id("1AbC-_9").is_ok());
+        assert!(checked_id("x' or '1'='1").is_err());
+        assert!(checked_id("../etc").is_err());
+        assert_eq!(recording_name(AudioFormat::OggOpus), "04_Recording.opus");
+        assert_eq!(recording_name(AudioFormat::Flac), "04_Recording.flac");
+
+        let a = merge_index("", "2026-11-20_Old", "https://d/1");
+        let b = merge_index(&a, "2026-11-24_New", "https://d/2");
+        let c = merge_index(&b, "2026-11-24_New", "https://d/2");
+        assert_eq!(b, c, "re-publish must not duplicate");
+        assert!(c.starts_with(INDEX_HEADER));
+        assert!(c.find("New").unwrap() < c.find("Old").unwrap(), "newest first");
+    }
+
+    #[tokio::test]
+    async fn publish_creates_folder_uploads_four_files_and_index() {
+        let dir = std::env::temp_dir().join(format!("vx-drive-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = dir.join("rec.ogg");
+        let audio: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&rec, &audio).unwrap();
+
+        let server = MockServer::start(|base| {
+            let loc = format!("{base}/upload/drive/v3/files?uploadType=resumable&upload_id=abc");
+            vec![
+                json(200, r#"{"files":[]}"#),                    // find root
+                json(200, r#"{"id":"ROOT"}"#),                   // create root
+                json(200, r#"{"files":[]}"#),                    // find meeting folder
+                json(200, r#"{"id":"MEET"}"#),                   // create meeting folder
+                json(200, r#"{"files":[]}"#),                    // find 01
+                json(200, r#"{"id":"F01"}"#),                    // upload 01
+                json(200, r#"{"files":[{"id":"F02"}]}"#),        // find 02 (exists -> PATCH)
+                json(200, r#"{"id":"F02"}"#),                    // update 02
+                json(200, r#"{"files":[]}"#),                    // find 03
+                json(200, r#"{"id":"F03"}"#),                    // upload 03
+                json(200, r#"{"files":[]}"#),                    // find 04
+                raw(200, &[("Location", &loc)], ""),             // init resumable
+                raw(308, &[("Range", "bytes=0-262143")], ""),    // chunk 1 committed
+                json(201, r#"{"id":"F04"}"#),                    // chunk 2 -> done
+                json(200, r#"{"files":[{"id":"IDX"}]}"#),        // find INDEX.md
+                raw(200, &[], "# VXScribe Meetings\n\n- [2026-01-01_Old](https://drive.google.com/drive/folders/OLD)\n"),
+                json(200, r#"{"files":[{"id":"IDX"}]}"#),        // find INDEX.md (upload_small)
+                json(200, r#"{"id":"IDX"}"#),                    // update INDEX.md
+            ]
         })
+        .await;
+        let acct = account(CloudAccountKind::GoogleWorkspace, AccountProfile::WorkPme);
+        let bundle = PublishBundle {
+            meeting_id: uuid::Uuid::new_v4(),
+            account_id: acct.id,
+            folder_name: "2026-11-24_14-00_PME-Launch's Review".into(),
+            summary_md: "# Summary".into(),
+            transcript_md: "# Transcript".into(),
+            transcript_json: "{}".into(),
+            recording_path: rec.clone(),
+            recording_format: AudioFormat::OggOpus,
+        };
+        let links = publisher(&server).publish_meeting(&acct, &bundle).await.unwrap();
+        assert_eq!(links.folder_id, "MEET");
+        assert_eq!(links.folder_url, "https://drive.google.com/drive/folders/MEET");
+        assert_eq!(
+            (links.summary_file_id.as_str(), links.transcript_md_file_id.as_str(), links.transcript_json_file_id.as_str(), links.recording_file_id.as_str()),
+            ("F01", "F02", "F03", "F04")
+        );
+        assert_eq!(links.index_file_id.as_deref(), Some("IDX"));
+
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 18);
+        assert!(reqs.iter().all(|r| r.header("authorization") == Some("Bearer test-access-token")));
+        // Root lookup is scoped to My Drive root and folders only.
+        let q0 = query_of(&reqs[0].target);
+        let q = &q0.iter().find(|(k, _)| k == "q").unwrap().1;
+        assert!(q.contains("name = 'VXScribe'") && q.contains("'root' in parents") && q.contains("mimeType = '"));
+        // Meeting folder name is escaped and parented under root.
+        let q2 = query_of(&reqs[2].target);
+        assert!(q2.iter().any(|(k, v)| k == "q" && v.contains("Launch\\'s Review") && v.contains("'ROOT' in parents")));
+        assert!(reqs[3].body_str().contains("\"parents\":[\"ROOT\"]"));
+        // Small files: multipart/related, new -> POST with parent, existing -> PATCH by id.
+        assert_eq!(reqs[5].method, "POST");
+        assert!(reqs[5].header("content-type").unwrap().starts_with("multipart/related; boundary="));
+        assert!(reqs[5].body_str().contains("01_Summary_and_Notes.md") && reqs[5].body_str().contains("# Summary"));
+        assert_eq!(reqs[7].method, "PATCH");
+        assert!(reqs[7].target.starts_with("/upload/drive/v3/files/F02?"));
+        // Recording: resumable, two chunks, content-range correct, .opus name, bytes intact.
+        assert!(reqs[11].body_str().contains("04_Recording.opus"));
+        assert_eq!(reqs[11].header("x-upload-content-length"), Some("300000"));
+        assert_eq!(reqs[12].method, "PUT");
+        assert_eq!(reqs[12].header("content-range"), Some("bytes 0-262143/300000"));
+        assert_eq!(reqs[13].header("content-range"), Some("bytes 262144-299999/300000"));
+        let mut sent = reqs[12].body.clone();
+        sent.extend_from_slice(&reqs[13].body);
+        assert_eq!(sent, audio);
+        // INDEX keeps the old entry and adds the new one.
+        let idx = reqs[17].body_str();
+        assert!(idx.contains("folders/OLD") && idx.contains("folders/MEET"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resumable_session_on_foreign_host_is_refused() {
+        let dir = std::env::temp_dir().join(format!("vx-drive-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = dir.join("rec.flac");
+        std::fs::write(&rec, b"abc").unwrap();
+        let server = MockServer::start(|_| {
+            vec![
+                json(200, r#"{"files":[]}"#),
+                raw(200, &[("Location", "https://evil.example.com/upload")], ""),
+            ]
+        })
+        .await;
+        let err = publisher(&server)
+            .upload_resumable("tok", "P", "04_Recording.flac", "audio/flac", &rec)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("foreign host"));
+        assert_eq!(server.requests().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn publish_fails_closed_on_bad_input() {
+        let acct = account(CloudAccountKind::GooglePersonal, AccountProfile::Personal);
+        let mut bundle = PublishBundle {
+            meeting_id: uuid::Uuid::new_v4(),
+            account_id: uuid::Uuid::new_v4(),
+            folder_name: "x".into(),
+            summary_md: String::new(),
+            transcript_md: String::new(),
+            transcript_json: String::new(),
+            recording_path: "/nonexistent/rec.flac".into(),
+            recording_format: AudioFormat::Flac,
+        };
+        let p = NativeGoogleDrivePublisher::new();
+        assert!(matches!(p.publish_meeting(&acct, &bundle).await, Err(VxError::InvalidInput(_))));
+        bundle.account_id = acct.id;
+        assert!(matches!(p.publish_meeting(&acct, &bundle).await, Err(VxError::Io(_))));
+        assert!(matches!(p.poll_inbox(&acct).await, Err(VxError::MissingCredential { .. })));
+    }
+
+    #[tokio::test]
+    async fn inbox_poll_lists_media_and_download_streams_to_disk() {
+        let server = MockServer::start(|_| {
+            vec![
+                json(200, r#"{"files":[{"id":"ROOT"}]}"#),
+                json(200, r#"{"files":[{"id":"INBOX"}]}"#),
+                json(200, r#"{"nextPageToken":"p2","files":[{"id":"A1","name":"call.m4a","mimeType":"audio/mp4","size":"1234","modifiedTime":"2026-11-24T10:00:00.000Z"}]}"#),
+                json(200, r#"{"files":[{"id":"V2","name":"meet.mp4","mimeType":"video/mp4"}]}"#),
+                raw(200, &[], "AUDIOBYTES"),
+            ]
+        })
+        .await;
+        let acct = account(CloudAccountKind::GooglePersonal, AccountProfile::Personal);
+        let p = publisher(&server);
+        let files = p.poll_inbox(&acct).await.unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].size_bytes, Some(1234));
+        assert_eq!(files[1].file_id, "V2");
+        let reqs = server.requests();
+        assert!(query_of(&reqs[2].target).iter().any(|(k, v)| k == "q" && v.contains("'INBOX' in parents") && v.contains("audio/")));
+        assert!(query_of(&reqs[3].target).iter().any(|(k, v)| k == "pageToken" && v == "p2"));
+
+        let dest = std::env::temp_dir().join(format!("vx-inbox-{}", uuid::Uuid::new_v4()));
+        assert_eq!(p.download_inbox_file(&acct, "A1", &dest).await.unwrap(), 10);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"AUDIOBYTES");
+        assert!(p.download_inbox_file(&acct, "../x", &dest).await.is_err());
+        let _ = std::fs::remove_file(&dest);
     }
 }
