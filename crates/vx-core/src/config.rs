@@ -88,11 +88,25 @@ pub struct AppConfig {
     pub sample_rate: u32,
     pub auto_detect_meetings: bool,
     pub auto_detect_speakerphone: bool,
+    /// Mic segments within this many seconds of a matching monitor segment count as bleed.
+    #[serde(default = "default_bleed_window_sec")]
+    pub bleed_window_sec: f64,
+    /// Minimum word-set Jaccard similarity for a mic segment to count as a monitor duplicate.
+    #[serde(default = "default_bleed_jaccard")]
+    pub bleed_jaccard: f64,
     pub default_profile: AccountProfile,
     /// Email domains automatically routed to Work PME Drive (e.g. `primemarketingexperts.com`).
     pub work_domains: Vec<String>,
     /// Optional path to a built private Android APK served at `/download/vxscribe.apk`.
     pub android_apk_path: Option<PathBuf>,
+}
+
+fn default_bleed_window_sec() -> f64 {
+    1.5
+}
+
+fn default_bleed_jaccard() -> f64 {
+    0.6
 }
 
 impl Default for AppConfig {
@@ -110,6 +124,8 @@ impl Default for AppConfig {
             sample_rate: 16_000,
             auto_detect_meetings: true,
             auto_detect_speakerphone: true,
+            bleed_window_sec: default_bleed_window_sec(),
+            bleed_jaccard: default_bleed_jaccard(),
             default_profile: AccountProfile::WorkPme,
             work_domains: vec!["primemarketingexperts.com".to_string()],
             android_apk_path: None,

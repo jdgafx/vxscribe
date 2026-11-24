@@ -726,7 +726,6 @@ fn scan_right_channel_silence(path: &PathBuf) -> VxResult<bool> {
     let mut file = File::open(path)?;
     let mut bytes = vec![0u8; 64 * 1024];
     let mut carry = Vec::with_capacity(4);
-    let mut sum_sq = 0.0f64;
     let mut count = 0u64;
     let mut peak = 0i16;
     loop {
@@ -740,7 +739,6 @@ fn scan_right_channel_silence(path: &PathBuf) -> VxResult<bool> {
         let complete = combined.len() / 4 * 4;
         for frame in combined[..complete].as_chunks::<4>().0 {
             let value = i16::from_le_bytes([frame[2], frame[3]]);
-            sum_sq += (f64::from(value) / 32768.0).powi(2);
             count += 1;
             peak = peak.max(value.saturating_abs());
         }
@@ -752,7 +750,7 @@ fn scan_right_channel_silence(path: &PathBuf) -> VxResult<bool> {
             "raw PCM staging file ended on a partial stereo frame".into(),
         ));
     }
-    Ok(right_channel_silence_metrics(sum_sq, count, peak))
+    Ok(right_channel_silence_metrics(count, peak))
 }
 
 fn finalize_raw_capture(

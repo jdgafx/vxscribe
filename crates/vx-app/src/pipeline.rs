@@ -124,7 +124,7 @@ impl Pipeline {
             .layout
             .unwrap_or(ChannelLayout::MonoExternal);
         self.save(&mut meeting, MeetingStatus::Transcribing)?;
-        let transcript = self
+        let mut transcript = self
             .stt
             .transcribe(SttRequest {
                 audio_path,
@@ -137,6 +137,14 @@ impl Pipeline {
                 keyterms: Vec::new(),
             })
             .await?;
+        let (window, jaccard) = {
+            let config = self.state.config.read().unwrap();
+            (config.bleed_window_sec, config.bleed_jaccard)
+        };
+        let dropped = vx_core::dedupe_mic_bleed(&mut transcript, window, jaccard);
+        if dropped > 0 {
+            tracing::info!(meeting_id = %meeting.id, dropped, "removed mic segments duplicating monitor speech");
+        }
         meeting.transcript_json = Some(serde_json::to_string_pretty(&transcript)?);
         self.save(&mut meeting, MeetingStatus::Summarizing)?;
         enqueue(&self.state.db, meeting.id, JobKind::Summarize, "{}".into())

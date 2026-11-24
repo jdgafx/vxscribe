@@ -2,12 +2,14 @@
 //! secret store, embedded SQLite database + crash-safe job queue, `Ctrl+G` Deepgram key
 //! auto-discovery, and async trait contracts for Universal VXScribe.
 
+pub mod bleed;
 pub mod config;
 pub mod db;
 pub mod error;
 pub mod traits;
 pub mod types;
 
+pub use bleed::dedupe_mic_bleed;
 pub use config::{AppConfig, SecretKeySource, SecretStore, XdgPaths, discover_deepgram_api_key};
 pub use db::Database;
 pub use error::{VxError, VxResult};

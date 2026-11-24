@@ -538,20 +538,20 @@ fn right_channel_is_silent(interleaved_stereo: &[i16]) -> bool {
     if !interleaved_stereo.len().is_multiple_of(2) || interleaved_stereo.is_empty() {
         return true;
     }
-    let mut sum_sq = 0.0f64;
     let mut count = 0u64;
     let mut peak = 0i16;
     for sample in interleaved_stereo.iter().skip(1).step_by(2) {
-        let value = f64::from(*sample) / 32768.0;
-        sum_sq += value * value;
         count += 1;
         peak = peak.max(sample.saturating_abs());
     }
-    right_channel_silence_metrics(sum_sq, count, peak)
+    right_channel_silence_metrics(count, peak)
 }
 
-pub(crate) fn right_channel_silence_metrics(sum_sq: f64, count: u64, peak: i16) -> bool {
-    count == 0 || ((sum_sq / count as f64).sqrt() < 0.0015 && f64::from(peak) / 32768.0 < 0.008)
+/// Digital silence only (peak <= about -66 dBFS): a quiet but present monitor is real speech.
+const SILENT_MONITOR_PEAK: i16 = 16;
+
+pub(crate) fn right_channel_silence_metrics(count: u64, peak: i16) -> bool {
+    count == 0 || peak <= SILENT_MONITOR_PEAK
 }
 
 #[cfg(test)]
@@ -690,6 +690,25 @@ mod tests {
         assert!(right_channel_is_silent(&stereo));
         let audible = synthetic(2, 1000);
         assert!(!right_channel_is_silent(&audible));
+    }
+
+    #[test]
+    fn quiet_but_present_monitor_is_not_discarded() {
+        let tone = |dbfs: f64| -> Vec<i16> {
+            let amp = 32768.0 * 10f64.powf(dbfs / 20.0);
+            // A short burst in a mostly empty channel: low RMS, audible peak.
+            let mut s = synthetic(2, 1000);
+            for (i, v) in s.iter_mut().skip(1).step_by(2).enumerate() {
+                *v = if i < 100 {
+                    ((i as f64 * 0.11).sin() * amp) as i16
+                } else {
+                    0
+                };
+            }
+            s
+        };
+        assert!(!right_channel_is_silent(&tone(-50.0)));
+        assert!(right_channel_is_silent(&tone(-80.0)));
     }
 
     #[test]
