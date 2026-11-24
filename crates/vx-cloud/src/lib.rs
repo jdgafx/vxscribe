@@ -26,7 +26,8 @@ pub(crate) fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(120))
+        // Per-read, not total: a total deadline would kill long media downloads/uploads.
+        .read_timeout(Duration::from_secs(60))
         .build()
         .expect("static reqwest client config is valid")
 }
@@ -82,7 +83,10 @@ pub(crate) fn same_site_url(
         .map(|(_, rest)| rest)
         .filter(|r| allow_sibling && is_dns && r.contains('.'));
     let host_ok = jh == bh || parent.is_some_and(|p| jh.ends_with(&format!(".{p}")));
-    if joined.scheme() != base.scheme() || !host_ok {
+    if joined.scheme() != base.scheme()
+        || joined.port_or_known_default() != base.port_or_known_default()
+        || !host_ok
+    {
         return Err(VxError::Cloud {
             service: service.into(),
             detail: format!("refusing follow-up url on foreign host {jh}"),
@@ -280,5 +284,7 @@ pub(crate) mod test_support {
         let local = url::Url::parse("http://10.0.0.1:5000/").unwrap();
         assert!(ok(&local, "http://10.0.0.1:5000/next", true));
         assert!(!ok(&local, "http://127.0.0.1:5000/next", true));
+        assert!(!ok(&local, "http://10.0.0.1:5001/next", true));
+        assert!(ok(&base, "https://caldav.icloud.com:443/x", false));
     }
 }

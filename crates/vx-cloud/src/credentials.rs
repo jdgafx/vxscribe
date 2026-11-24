@@ -53,7 +53,7 @@ impl SecretStoreCredentials {
 impl CredentialSource for SecretStoreCredentials {
     async fn bearer_token(&self, account: &ConnectedAccount) -> VxResult<String> {
         let _guard = self.lock.lock().await;
-        let mut store = SecretStore::load(&self.paths)?;
+        let store = SecretStore::load(&self.paths)?;
         let key = account.id.to_string();
         let provider = account.kind.as_str();
         let token =
@@ -88,6 +88,8 @@ impl CredentialSource for SecretStoreCredentials {
             })?;
         let renewed = self.flow.refresh_token(config, refresh).await?;
         let access = renewed.access_token.clone();
+        // Re-read so writes made by others during the HTTP call are not clobbered.
+        let mut store = SecretStore::load(&self.paths)?;
         store.set_oauth_token(key, renewed);
         store.save(&self.paths)?;
         Ok(access)

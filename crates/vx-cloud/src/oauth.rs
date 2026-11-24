@@ -255,16 +255,26 @@ impl LoopbackListener {
     pub async fn wait_for_code(self, expected_state: &str, timeout: Duration) -> VxResult<String> {
         let accept = async {
             loop {
-                let (mut stream, _) = self.listener.accept().await?;
-                let mut buf = Vec::with_capacity(2048);
-                let mut chunk = [0u8; 1024];
-                while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 16 * 1024 {
-                    let n = stream.read(&mut chunk).await?;
-                    if n == 0 {
-                        break;
+                let Ok((mut stream, _)) = self.listener.accept().await else {
+                    continue;
+                };
+                // Browsers open speculative idle connections; never let one block or abort us.
+                let read_head = async {
+                    let mut buf = Vec::with_capacity(2048);
+                    let mut chunk = [0u8; 1024];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 16 * 1024 {
+                        let n = stream.read(&mut chunk).await?;
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
                     }
-                    buf.extend_from_slice(&chunk[..n]);
-                }
+                    Ok::<_, std::io::Error>(buf)
+                };
+                let Ok(Ok(buf)) = tokio::time::timeout(Duration::from_secs(5), read_head).await
+                else {
+                    continue;
+                };
                 let head = String::from_utf8_lossy(&buf);
                 let target = head
                     .lines()
@@ -580,6 +590,24 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), 200);
         assert_eq!(waiter.await.unwrap().unwrap(), "the-code");
+    }
+
+    #[tokio::test]
+    async fn loopback_listener_survives_idle_preconnect() {
+        let listener = LoopbackListener::bind("127.0.0.1").await.unwrap();
+        let redirect = listener.redirect_uri().to_owned();
+        let addr = redirect
+            .trim_start_matches("http://")
+            .trim_end_matches("/callback")
+            .to_owned();
+        let waiter = tokio::spawn(listener.wait_for_code("st", Duration::from_secs(20)));
+        let _idle = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        drop(tokio::net::TcpStream::connect(&addr).await.unwrap()); // reset/empty connection
+        let r = reqwest::get(format!("{redirect}?code=ok&state=st"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(waiter.await.unwrap().unwrap(), "ok");
     }
 
     #[tokio::test]

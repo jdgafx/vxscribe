@@ -19,6 +19,7 @@ const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 const DEFAULT_ROOT_NAME: &str = "VXScribe";
 const INBOX_NAME: &str = "_Inbox";
 const INDEX_NAME: &str = "INDEX.md";
+const MEETING_ID_PROP: &str = "vxscribe_meeting_id";
 const INDEX_HEADER: &str = "# VXScribe Meetings\n\n";
 /// Resumable chunk size; must be a multiple of 256 KiB per the Drive API.
 const DEFAULT_CHUNK: usize = 8 * 1024 * 1024;
@@ -90,7 +91,7 @@ impl NativeGoogleDrivePublisher {
                 ("q", q),
                 (
                     "fields",
-                    "nextPageToken,files(id,name,mimeType,size,modifiedTime)",
+                    "incompleteSearch,nextPageToken,files(id,name,mimeType,size,modifiedTime,appProperties)",
                 ),
                 ("supportsAllDrives", "true"),
                 ("includeItemsFromAllDrives", "true"),
@@ -100,7 +101,14 @@ impl NativeGoogleDrivePublisher {
         if let Some(p) = page_token {
             req = req.query(&[("pageToken", p)]);
         }
-        self.send_json(req).await
+        let list: FileList = self.send_json(req).await?;
+        // A partial result must not be read as "not found" (that would create duplicates).
+        if list.incomplete_search {
+            return Err(cloud(
+                "Drive search returned incomplete results; retry later",
+            ));
+        }
+        Ok(list)
     }
 
     async fn find_child(
@@ -109,33 +117,78 @@ impl NativeGoogleDrivePublisher {
         parent: &str,
         name: &str,
         folder: bool,
-    ) -> VxResult<Option<String>> {
+    ) -> VxResult<Option<DriveFile>> {
         let op = if folder { "=" } else { "!=" };
         let q = format!(
             "name = '{}' and '{}' in parents and trashed = false and mimeType {op} '{FOLDER_MIME}'",
             q_escape(name),
             parent
         );
+        Ok(self.list(token, &q, None).await?.files.into_iter().next())
+    }
+
+    async fn find_child_id(
+        &self,
+        token: &str,
+        parent: &str,
+        name: &str,
+        folder: bool,
+    ) -> VxResult<Option<String>> {
         Ok(self
-            .list(token, &q, None)
+            .find_child(token, parent, name, folder)
             .await?
-            .files
-            .into_iter()
-            .next()
             .map(|f| f.id))
     }
 
-    async fn ensure_folder(&self, token: &str, parent: &str, name: &str) -> VxResult<String> {
-        if let Some(id) = self.find_child(token, parent, name, true).await? {
-            return Ok(id);
-        }
+    async fn create_folder(
+        &self,
+        token: &str,
+        parent: &str,
+        name: &str,
+        app_properties: serde_json::Value,
+    ) -> VxResult<String> {
         let req = self
             .client
             .post(self.url("drive/v3/files"))
             .bearer_auth(token)
             .query(&[("supportsAllDrives", "true"), ("fields", "id")])
-            .json(&json!({"name": name, "mimeType": FOLDER_MIME, "parents": [parent]}));
+            .json(&json!({"name": name, "mimeType": FOLDER_MIME, "parents": [parent], "appProperties": app_properties}));
         Ok(self.send_json::<FileId>(req).await?.id)
+    }
+
+    async fn ensure_folder(&self, token: &str, parent: &str, name: &str) -> VxResult<String> {
+        match self.find_child_id(token, parent, name, true).await? {
+            Some(id) => Ok(id),
+            None => self.create_folder(token, parent, name, json!({})).await,
+        }
+    }
+
+    /// Find-or-create the meeting folder, tagged with the meeting id so a different meeting that
+    /// got the same folder name never overwrites it: it gets a deterministic `[<id8>]` suffix.
+    async fn meeting_folder(
+        &self,
+        token: &str,
+        root: &str,
+        name: &str,
+        meeting_id: uuid::Uuid,
+    ) -> VxResult<(String, String)> {
+        let id = meeting_id.to_string();
+        let candidates = [name.to_owned(), format!("{name} [{}]", &id[..8])];
+        for candidate in candidates {
+            match self.find_child(token, root, &candidate, true).await? {
+                Some(f) if f.app_properties.get(MEETING_ID_PROP) == Some(&id) => {
+                    return Ok((f.id, candidate));
+                }
+                Some(_) => continue,
+                None => {
+                    let folder = self
+                        .create_folder(token, root, &candidate, json!({ MEETING_ID_PROP: id }))
+                        .await?;
+                    return Ok((folder, candidate));
+                }
+            }
+        }
+        Err(cloud("meeting folder name collides with other folders"))
     }
 
     async fn root_folder(&self, token: &str, account: &ConnectedAccount) -> VxResult<String> {
@@ -159,7 +212,7 @@ impl NativeGoogleDrivePublisher {
         mime: &str,
         bytes: &[u8],
     ) -> VxResult<String> {
-        let existing = self.find_child(token, parent, name, false).await?;
+        let existing = self.find_child_id(token, parent, name, false).await?;
         let (method, path, meta) = match &existing {
             Some(id) => (
                 Method::PATCH,
@@ -208,7 +261,7 @@ impl NativeGoogleDrivePublisher {
     ) -> VxResult<String> {
         let mut file = tokio::fs::File::open(path).await?;
         let total = file.metadata().await?.len();
-        let existing = self.find_child(token, parent, name, false).await?;
+        let existing = self.find_child_id(token, parent, name, false).await?;
         let (method, url_path, meta) = match &existing {
             Some(id) => (
                 Method::PATCH,
@@ -261,6 +314,8 @@ impl NativeGoogleDrivePublisher {
                 .put(session.clone())
                 .bearer_auth(token)
                 .header("Content-Range", range)
+                // Bounds a stalled chunk write (read_timeout only covers the response).
+                .timeout(std::time::Duration::from_secs(600))
                 .body(buf[..len].to_vec())
                 .send()
                 .await
@@ -321,6 +376,8 @@ struct FileId {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FileList {
+    #[serde(default)]
+    incomplete_search: bool,
     next_page_token: Option<String>,
     #[serde(default)]
     files: Vec<DriveFile>,
@@ -334,6 +391,8 @@ struct DriveFile {
     mime_type: Option<String>,
     size: Option<String>,
     modified_time: Option<DateTime<Utc>>,
+    #[serde(default)]
+    app_properties: std::collections::HashMap<String, String>,
 }
 
 fn cloud(detail: &str) -> VxError {
@@ -417,7 +476,9 @@ impl DrivePublisher for NativeGoogleDrivePublisher {
 
         let token = self.token(account).await?;
         let root = self.root_folder(&token, account).await?;
-        let folder_id = self.ensure_folder(&token, &root, folder_name).await?;
+        let (folder_id, folder_name) = self
+            .meeting_folder(&token, &root, folder_name, bundle.meeting_id)
+            .await?;
         let folder_url = format!("https://drive.google.com/drive/folders/{folder_id}");
 
         let summary_file_id = self
@@ -457,11 +518,11 @@ impl DrivePublisher for NativeGoogleDrivePublisher {
             )
             .await?;
 
-        let existing_index = match self.find_child(&token, &root, INDEX_NAME, false).await? {
+        let existing_index = match self.find_child_id(&token, &root, INDEX_NAME, false).await? {
             Some(id) => self.download_text(&token, &id).await?,
             None => String::new(),
         };
-        let index = merge_index(&existing_index, folder_name, &folder_url);
+        let index = merge_index(&existing_index, &folder_name, &folder_url);
         let index_file_id = self
             .upload_small(&token, &root, INDEX_NAME, "text/markdown", index.as_bytes())
             .await?;
@@ -670,6 +731,7 @@ mod tests {
             && v.contains("Launch\\'s Review")
             && v.contains("'ROOT' in parents")));
         assert!(reqs[3].body_str().contains("\"parents\":[\"ROOT\"]"));
+        assert!(reqs[3].body_str().contains(&bundle.meeting_id.to_string()));
         // Small files: multipart/related, new -> POST with parent, existing -> PATCH by id.
         assert_eq!(reqs[5].method, "POST");
         assert!(
@@ -703,6 +765,44 @@ mod tests {
         let idx = reqs[17].body_str();
         assert!(idx.contains("folders/OLD") && idx.contains("folders/MEET"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn meeting_folder_name_collision_gets_suffix_and_reuse_matches_tag() {
+        let mine = uuid::Uuid::new_v4();
+        let other = uuid::Uuid::new_v4();
+        let server = MockServer::start(|_| {
+            vec![
+                // Same name, different meeting -> skip; suffixed name absent -> create.
+                json(200, &format!(r#"{{"files":[{{"id":"OTHER","appProperties":{{"vxscribe_meeting_id":"{other}"}}}}]}}"#)),
+                json(200, r#"{"files":[]}"#),
+                json(200, r#"{"id":"MINE"}"#),
+                // Retry of the same meeting -> reuse its tagged folder, no create.
+                json(200, &format!(r#"{{"files":[{{"id":"MINE0","appProperties":{{"vxscribe_meeting_id":"{mine}"}}}}]}}"#)),
+                // Incomplete search fails closed.
+                json(200, r#"{"incompleteSearch":true,"files":[]}"#),
+            ]
+        })
+        .await;
+        let p = publisher(&server);
+        let (id, name) = p
+            .meeting_folder("t", "ROOT", "2026-11-24_Sync", mine)
+            .await
+            .unwrap();
+        assert_eq!(id, "MINE");
+        assert_eq!(
+            name,
+            format!("2026-11-24_Sync [{}]", &mine.to_string()[..8])
+        );
+        let (id, name) = p
+            .meeting_folder("t", "ROOT", "2026-11-24_Sync", mine)
+            .await
+            .unwrap();
+        assert_eq!((id.as_str(), name.as_str()), ("MINE0", "2026-11-24_Sync"));
+        assert!(p.meeting_folder("t", "ROOT", "x", mine).await.is_err());
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 5);
+        assert!(reqs[2].body_str().contains(&mine.to_string()));
     }
 
     #[tokio::test]

@@ -808,7 +808,9 @@ fn parse_ics(
                 // shortcut: plain .ics feeds are not RRULE-expanded; only the first occurrence
                 // is seen. CalDAV asks the server to expand. Upgrade with an RRULE expander if
                 // ICS-only calendars with recurring meetings matter.
-                tracing::debug!("ics: recurring event not expanded");
+                tracing::warn!(
+                    "ics: recurring event not expanded; only its first occurrence is used"
+                );
             }
             let overlaps =
                 ev_start < end && (ev_end > start || (ev_end == ev_start && ev_start >= start));
