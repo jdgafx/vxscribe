@@ -1,26 +1,174 @@
+use std::path::Path;
+use std::time::Duration;
+
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::Utc;
 use rand::RngCore;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use vx_core::{CloudAccountKind, VxError, VxResult, config::OAuthTokenRecord};
 
-/// OAuth 2.0 + PKCE endpoints and scopes for a native cloud integration.
-#[derive(Debug, Clone)]
+const GOOGLE_AUTH: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+const GOOGLE_TOKEN: &str = "https://oauth2.googleapis.com/token";
+const MS_AUTH: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize";
+const MS_TOKEN: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/token";
+
+/// OAuth 2.0 + PKCE endpoints, scopes and provider quirks for one native cloud integration.
+#[derive(Clone)]
 pub struct OAuthProviderConfig {
     pub kind: CloudAccountKind,
     pub client_id: String,
+    /// Google "Desktop app" clients require their (non-confidential) secret at token exchange;
+    /// Microsoft public clients must send none.
     pub client_secret: Option<String>,
     pub auth_endpoint: String,
     pub token_endpoint: String,
     pub scopes: Vec<String>,
+    /// Provider-specific authorize params (Google: `access_type=offline`, `prompt=consent`).
+    pub extra_auth_params: Vec<(String, String)>,
+    /// Host written into the loopback `redirect_uri` (`127.0.0.1` for Google, `localhost` for
+    /// Microsoft's registered loopback redirect). The listener always binds 127.0.0.1.
+    pub loopback_host: String,
+}
+
+impl std::fmt::Debug for OAuthProviderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthProviderConfig")
+            .field("kind", &self.kind)
+            .field("client_id", &self.client_id)
+            .field("has_client_secret", &self.client_secret.is_some())
+            .field("auth_endpoint", &self.auth_endpoint)
+            .field("token_endpoint", &self.token_endpoint)
+            .field("scopes", &self.scopes)
+            .finish()
+    }
+}
+
+impl OAuthProviderConfig {
+    /// Google Workspace / Personal: Calendar read + full Drive (needed to see user-made root
+    /// folders and files dropped into `_Inbox`, which `drive.file` cannot).
+    pub fn google(
+        kind: CloudAccountKind,
+        client_id: impl Into<String>,
+        client_secret: Option<String>,
+    ) -> Self {
+        Self {
+            kind,
+            client_id: client_id.into(),
+            client_secret,
+            auth_endpoint: GOOGLE_AUTH.into(),
+            token_endpoint: GOOGLE_TOKEN.into(),
+            scopes: [
+                "openid",
+                "email",
+                "https://www.googleapis.com/auth/calendar.readonly",
+                "https://www.googleapis.com/auth/drive",
+            ]
+            .map(String::from)
+            .to_vec(),
+            extra_auth_params: vec![
+                ("access_type".into(), "offline".into()),
+                ("prompt".into(), "consent".into()),
+            ],
+            loopback_host: "127.0.0.1".into(),
+        }
+    }
+
+    /// Microsoft 365 / Outlook (multi-tenant `common` endpoint, public client, no secret).
+    pub fn microsoft365(client_id: impl Into<String>) -> Self {
+        Self {
+            kind: CloudAccountKind::Microsoft365,
+            client_id: client_id.into(),
+            client_secret: None,
+            auth_endpoint: MS_AUTH.into(),
+            token_endpoint: MS_TOKEN.into(),
+            scopes: [
+                "openid",
+                "email",
+                "offline_access",
+                "User.Read",
+                "Calendars.Read",
+            ]
+            .map(String::from)
+            .to_vec(),
+            extra_auth_params: vec![("response_mode".into(), "query".into())],
+            loopback_host: "localhost".into(),
+        }
+    }
+
+    /// Google client from `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`.
+    pub fn google_from_env(kind: CloudAccountKind) -> VxResult<Self> {
+        Ok(Self::google(
+            kind,
+            env_required("GOOGLE_CLIENT_ID", kind)?,
+            std::env::var("GOOGLE_CLIENT_SECRET")
+                .ok()
+                .filter(|s| !s.is_empty()),
+        ))
+    }
+
+    /// Google client from an existing downloaded `client_secret*.json` ("installed" or "web").
+    pub fn google_from_client_json(kind: CloudAccountKind, path: &Path) -> VxResult<Self> {
+        #[derive(Deserialize)]
+        struct Inner {
+            client_id: String,
+            client_secret: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct File {
+            installed: Option<Inner>,
+            web: Option<Inner>,
+        }
+        let file: File = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+        let inner = file.installed.or(file.web).ok_or_else(|| {
+            VxError::Config(format!("{} has no installed/web client", path.display()))
+        })?;
+        Ok(Self::google(kind, inner.client_id, inner.client_secret))
+    }
+
+    /// Microsoft client from `MS_CLIENT_ID`.
+    pub fn microsoft365_from_env() -> VxResult<Self> {
+        Ok(Self::microsoft365(env_required(
+            "MS_CLIENT_ID",
+            CloudAccountKind::Microsoft365,
+        )?))
+    }
+
+    fn auth_err(&self, detail: impl Into<String>) -> VxError {
+        VxError::Auth {
+            provider: self.kind.as_str().into(),
+            detail: detail.into(),
+        }
+    }
+}
+
+fn env_required(name: &str, kind: CloudAccountKind) -> VxResult<String> {
+    std::env::var(name)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| VxError::MissingCredential {
+            provider: kind.as_str().into(),
+            detail: format!("{name} is not set"),
+        })
 }
 
 /// Generated PKCE S256 verifier, challenge, and CSRF state.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OAuthPkceChallenge {
     pub code_verifier: String,
     pub code_challenge: String,
     pub state: String,
+}
+
+impl std::fmt::Debug for OAuthPkceChallenge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthPkceChallenge")
+            .field("code_challenge", &self.code_challenge)
+            .finish_non_exhaustive()
+    }
 }
 
 impl OAuthPkceChallenge {
@@ -33,8 +181,7 @@ impl OAuthPkceChallenge {
         rng.fill_bytes(&mut state_bytes);
 
         let code_verifier = URL_SAFE_NO_PAD.encode(verifier_bytes);
-        let challenge_hash = Sha256::digest(code_verifier.as_bytes());
-        let code_challenge = URL_SAFE_NO_PAD.encode(challenge_hash);
+        let code_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes()));
         let state = URL_SAFE_NO_PAD.encode(state_bytes);
 
         Self {
@@ -45,20 +192,158 @@ impl OAuthPkceChallenge {
     }
 }
 
-/// Native OAuth 2.0 + PKCE localhost callback flow.
-///
-/// Worker 3 owns:
-/// - Ephemeral `127.0.0.1` callback listener, authorization URL builder, and token exchange.
-/// - Automatic refresh-token renewal persisted into `SecretStore` (chmod 600).
-/// - Preconfigured profiles for Google Workspace/Personal and Microsoft 365 (`chris@ndai.dev`).
+/// Validate the loopback redirect query string and return the authorization code.
+/// Fails closed on provider errors, a missing code, or a CSRF `state` mismatch.
+pub fn validate_callback(query: &str, expected_state: &str) -> VxResult<String> {
+    let mut code = None;
+    let mut state = None;
+    let mut error = None;
+    let mut error_description = None;
+    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+        match k.as_ref() {
+            "code" => code = Some(v.into_owned()),
+            "state" => state = Some(v.into_owned()),
+            "error" => error = Some(v.into_owned()),
+            "error_description" => error_description = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+    let fail = |detail: String| VxError::Auth {
+        provider: "oauth_callback".into(),
+        detail,
+    };
+    if let Some(err) = error {
+        return Err(fail(format!(
+            "provider returned error `{err}`: {}",
+            error_description.unwrap_or_default()
+        )));
+    }
+    let state = state.ok_or_else(|| fail("callback missing state".into()))?;
+    if !constant_time_eq(state.as_bytes(), expected_state.as_bytes()) {
+        return Err(fail("callback state mismatch (possible CSRF)".into()));
+    }
+    code.filter(|c| !c.is_empty())
+        .ok_or_else(|| fail("callback missing authorization code".into()))
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Ephemeral `127.0.0.1:<random port>` listener that receives exactly one OAuth redirect.
+pub struct LoopbackListener {
+    listener: TcpListener,
+    redirect_uri: String,
+}
+
+impl LoopbackListener {
+    pub async fn bind(redirect_host: &str) -> VxResult<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        Ok(Self {
+            listener,
+            redirect_uri: format!("http://{redirect_host}:{port}/callback"),
+        })
+    }
+
+    pub fn redirect_uri(&self) -> &str {
+        &self.redirect_uri
+    }
+
+    /// Wait for `GET /callback?...`, answer the browser, and return the validated code.
+    /// Unrelated requests (e.g. `/favicon.ico`) get a 404 and are ignored.
+    pub async fn wait_for_code(self, expected_state: &str, timeout: Duration) -> VxResult<String> {
+        let accept = async {
+            loop {
+                let Ok((mut stream, _)) = self.listener.accept().await else {
+                    continue;
+                };
+                // Browsers open speculative idle connections; never let one block or abort us.
+                let read_head = async {
+                    let mut buf = Vec::with_capacity(2048);
+                    let mut chunk = [0u8; 1024];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 16 * 1024 {
+                        let n = stream.read(&mut chunk).await?;
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    Ok::<_, std::io::Error>(buf)
+                };
+                let Ok(Ok(buf)) = tokio::time::timeout(Duration::from_secs(5), read_head).await
+                else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&buf);
+                let target = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.strip_prefix("GET "))
+                    .and_then(|l| l.split_whitespace().next())
+                    .unwrap_or("");
+                let (path, query) = target.split_once('?').unwrap_or((target, ""));
+                if path != "/callback" {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    continue;
+                }
+                let result = validate_callback(query, expected_state);
+                let (status, msg) = match &result {
+                    Ok(_) => (
+                        "200 OK",
+                        "Signed in to Universal VXScribe. You can close this tab.",
+                    ),
+                    Err(_) => (
+                        "400 Bad Request",
+                        "Sign-in failed. Return to Universal VXScribe and try again.",
+                    ),
+                };
+                let page = format!(
+                    "<!doctype html><meta charset=utf-8><title>VXScribe</title><p>{msg}</p>"
+                );
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                    page.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                return result;
+            }
+        };
+        tokio::time::timeout(timeout, accept)
+            .await
+            .map_err(|_| VxError::Auth {
+                provider: "oauth_callback".into(),
+                detail: "timed out waiting for browser sign-in".into(),
+            })?
+    }
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    refresh_token: Option<String>,
+    token_type: Option<String>,
+    expires_in: Option<i64>,
+    scope: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TokenError {
+    error: String,
+    error_description: Option<String>,
+}
+
+/// Native OAuth 2.0 + PKCE loopback flow: authorize URL, browser callback, token exchange, refresh.
 pub struct OAuthPkceFlow {
-    _client: reqwest::Client,
+    client: reqwest::Client,
 }
 
 impl OAuthPkceFlow {
     pub fn new() -> Self {
         Self {
-            _client: reqwest::Client::new(),
+            client: crate::http_client(),
         }
     }
 
@@ -69,49 +354,337 @@ impl OAuthPkceFlow {
         pkce: &OAuthPkceChallenge,
     ) -> VxResult<url::Url> {
         let mut auth_url = url::Url::parse(&config.auth_endpoint)
-            .map_err(|e| VxError::Auth {
-                provider: config.kind.as_str().into(),
-                detail: format!("invalid auth endpoint: {e}"),
-            })?;
-        auth_url
-            .query_pairs_mut()
-            .append_pair("client_id", &config.client_id)
-            .append_pair("redirect_uri", redirect_uri)
-            .append_pair("response_type", "code")
-            .append_pair("scope", &config.scopes.join(" "))
-            .append_pair("code_challenge", &pkce.code_challenge)
-            .append_pair("code_challenge_method", "S256")
-            .append_pair("state", &pkce.state);
+            .map_err(|e| config.auth_err(format!("invalid auth endpoint: {e}")))?;
+        {
+            let mut q = auth_url.query_pairs_mut();
+            q.append_pair("client_id", &config.client_id)
+                .append_pair("redirect_uri", redirect_uri)
+                .append_pair("response_type", "code")
+                .append_pair("scope", &config.scopes.join(" "))
+                .append_pair("code_challenge", &pkce.code_challenge)
+                .append_pair("code_challenge_method", "S256")
+                .append_pair("state", &pkce.state);
+            for (k, v) in &config.extra_auth_params {
+                q.append_pair(k, v);
+            }
+        }
         Ok(auth_url)
+    }
+
+    /// Full interactive sign-in: bind loopback, hand the authorize URL to `open_browser`
+    /// (the app decides how to open it), wait up to 5 minutes, then exchange the code.
+    pub async fn authorize(
+        &self,
+        config: &OAuthProviderConfig,
+        open_browser: impl FnOnce(&url::Url) -> VxResult<()>,
+    ) -> VxResult<OAuthTokenRecord> {
+        let listener = LoopbackListener::bind(&config.loopback_host).await?;
+        let redirect_uri = listener.redirect_uri().to_owned();
+        let pkce = OAuthPkceChallenge::generate();
+        open_browser(&self.build_authorize_url(config, &redirect_uri, &pkce)?)?;
+        let code = listener
+            .wait_for_code(&pkce.state, Duration::from_secs(300))
+            .await?;
+        self.exchange_code(config, &redirect_uri, &code, &pkce.code_verifier)
+            .await
     }
 
     pub async fn exchange_code(
         &self,
-        _config: &OAuthProviderConfig,
-        _redirect_uri: &str,
-        _code: &str,
-        _code_verifier: &str,
+        config: &OAuthProviderConfig,
+        redirect_uri: &str,
+        code: &str,
+        code_verifier: &str,
     ) -> VxResult<OAuthTokenRecord> {
-        Err(VxError::NotImplemented {
-            subsystem: "vx-cloud",
-            feature: "OAuthPkceFlow::exchange_code (Worker 3)",
-        })
+        let mut form = vec![
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", redirect_uri),
+            ("client_id", config.client_id.as_str()),
+            ("code_verifier", code_verifier),
+        ];
+        if let Some(secret) = &config.client_secret {
+            form.push(("client_secret", secret));
+        }
+        let tok = self.post_token(config, &form).await?;
+        if tok.refresh_token.is_none() {
+            tracing::warn!(
+                provider = config.kind.as_str(),
+                "token exchange returned no refresh token; user will need to sign in again on expiry"
+            );
+        }
+        Ok(to_record(config, tok, None))
     }
 
+    /// Renew an access token. Keeps the previous refresh token when the provider does not rotate
+    /// it (Google); stores the rotated one when it does (Microsoft).
     pub async fn refresh_token(
         &self,
-        _config: &OAuthProviderConfig,
-        _refresh_token: &str,
+        config: &OAuthProviderConfig,
+        refresh_token: &str,
     ) -> VxResult<OAuthTokenRecord> {
-        Err(VxError::NotImplemented {
-            subsystem: "vx-cloud",
-            feature: "OAuthPkceFlow::refresh_token (Worker 3)",
-        })
+        let mut form = vec![
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+            ("client_id", config.client_id.as_str()),
+        ];
+        if let Some(secret) = &config.client_secret {
+            form.push(("client_secret", secret));
+        }
+        let tok = self.post_token(config, &form).await?;
+        Ok(to_record(config, tok, Some(refresh_token)))
+    }
+
+    async fn post_token(
+        &self,
+        config: &OAuthProviderConfig,
+        form: &[(&str, &str)],
+    ) -> VxResult<TokenResponse> {
+        let resp = self
+            .client
+            .post(&config.token_endpoint)
+            .header("Accept", "application/json")
+            .form(form)
+            .send()
+            .await
+            .map_err(|e| config.auth_err(e.without_url().to_string()))?;
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| config.auth_err(e.without_url().to_string()))?;
+        if !status.is_success() {
+            // Only the OAuth error code/description are surfaced; never the raw body.
+            return Err(match serde_json::from_str::<TokenError>(&body) {
+                Ok(e) => config.auth_err(format!(
+                    "token endpoint HTTP {status}: {} {}",
+                    e.error,
+                    e.error_description.unwrap_or_default()
+                )),
+                Err(_) => config.auth_err(format!("token endpoint HTTP {status}")),
+            });
+        }
+        serde_json::from_str(&body)
+            .map_err(|_| config.auth_err("token endpoint returned malformed JSON"))
+    }
+}
+
+fn to_record(
+    config: &OAuthProviderConfig,
+    tok: TokenResponse,
+    previous_refresh: Option<&str>,
+) -> OAuthTokenRecord {
+    OAuthTokenRecord {
+        access_token: tok.access_token,
+        refresh_token: tok
+            .refresh_token
+            .or_else(|| previous_refresh.map(str::to_owned)),
+        token_type: tok.token_type.unwrap_or_else(|| "Bearer".into()),
+        scope: tok.scope,
+        expires_at: tok
+            .expires_in
+            .map(|s| Utc::now() + chrono::Duration::seconds(s)),
+        client_id: Some(config.client_id.clone()),
     }
 }
 
 impl Default for OAuthPkceFlow {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{MockServer, json};
+
+    fn form_of(body: &str) -> Vec<(String, String)> {
+        url::form_urlencoded::parse(body.as_bytes())
+            .into_owned()
+            .collect()
+    }
+
+    fn get<'a>(pairs: &'a [(String, String)], k: &str) -> Option<&'a str> {
+        pairs.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn pkce_challenge_is_s256_of_verifier() {
+        let p = OAuthPkceChallenge::generate();
+        assert_eq!(p.code_verifier.len(), 43);
+        assert_eq!(
+            p.code_challenge,
+            URL_SAFE_NO_PAD.encode(Sha256::digest(p.code_verifier.as_bytes()))
+        );
+        assert_ne!(p.state, OAuthPkceChallenge::generate().state);
+        assert!(!format!("{p:?}").contains(&p.code_verifier));
+    }
+
+    #[test]
+    fn authorize_url_has_pkce_and_provider_params() {
+        let flow = OAuthPkceFlow::new();
+        let pkce = OAuthPkceChallenge::generate();
+        let g = OAuthProviderConfig::google(
+            CloudAccountKind::GoogleWorkspace,
+            "gid",
+            Some("gsecret".into()),
+        );
+        let url = flow
+            .build_authorize_url(&g, "http://127.0.0.1:5555/callback", &pkce)
+            .unwrap();
+        let q: Vec<(String, String)> = url.query_pairs().into_owned().collect();
+        assert_eq!(get(&q, "code_challenge_method"), Some("S256"));
+        assert_eq!(
+            get(&q, "code_challenge"),
+            Some(pkce.code_challenge.as_str())
+        );
+        assert_eq!(get(&q, "access_type"), Some("offline"));
+        assert_eq!(get(&q, "prompt"), Some("consent"));
+        assert_eq!(
+            get(&q, "redirect_uri"),
+            Some("http://127.0.0.1:5555/callback")
+        );
+        assert!(get(&q, "scope").unwrap().contains("auth/drive"));
+        assert!(!url.as_str().contains("gsecret"));
+        assert!(!format!("{g:?}").contains("gsecret"));
+
+        let ms = OAuthProviderConfig::microsoft365("mid");
+        let url = flow
+            .build_authorize_url(&ms, "http://localhost:1/callback", &pkce)
+            .unwrap();
+        let q: Vec<(String, String)> = url.query_pairs().into_owned().collect();
+        assert!(get(&q, "scope").unwrap().contains("offline_access"));
+        assert_eq!(get(&q, "response_mode"), Some("query"));
+        assert_eq!(get(&q, "access_type"), None);
+    }
+
+    #[test]
+    fn callback_validation_fails_closed() {
+        assert_eq!(validate_callback("code=abc&state=s1", "s1").unwrap(), "abc");
+        assert!(validate_callback("code=abc&state=s2", "s1").is_err());
+        assert!(validate_callback("code=abc", "s1").is_err());
+        assert!(validate_callback("state=s1", "s1").is_err());
+        assert!(validate_callback("code=&state=s1", "s1").is_err());
+        let err = validate_callback("error=access_denied&state=s1", "s1").unwrap_err();
+        assert!(err.to_string().contains("access_denied"));
+    }
+
+    #[tokio::test]
+    async fn loopback_listener_ignores_noise_and_returns_code() {
+        let listener = LoopbackListener::bind("127.0.0.1").await.unwrap();
+        let redirect = listener.redirect_uri().to_owned();
+        let base = redirect.trim_end_matches("/callback").to_owned();
+        let waiter = tokio::spawn(listener.wait_for_code("st", Duration::from_secs(5)));
+        let client = reqwest::Client::new();
+        let r = client
+            .get(format!("{base}/favicon.ico"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404);
+        let r = client
+            .get(format!("{redirect}?code=the-code&state=st"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(waiter.await.unwrap().unwrap(), "the-code");
+    }
+
+    #[tokio::test]
+    async fn loopback_listener_survives_idle_preconnect() {
+        let listener = LoopbackListener::bind("127.0.0.1").await.unwrap();
+        let redirect = listener.redirect_uri().to_owned();
+        let addr = redirect
+            .trim_start_matches("http://")
+            .trim_end_matches("/callback")
+            .to_owned();
+        let waiter = tokio::spawn(listener.wait_for_code("st", Duration::from_secs(20)));
+        let _idle = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        drop(tokio::net::TcpStream::connect(&addr).await.unwrap()); // reset/empty connection
+        let r = reqwest::get(format!("{redirect}?code=ok&state=st"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(waiter.await.unwrap().unwrap(), "ok");
+    }
+
+    #[tokio::test]
+    async fn loopback_listener_rejects_state_mismatch() {
+        let listener = LoopbackListener::bind("127.0.0.1").await.unwrap();
+        let redirect = listener.redirect_uri().to_owned();
+        let waiter = tokio::spawn(listener.wait_for_code("st", Duration::from_secs(5)));
+        let r = reqwest::get(format!("{redirect}?code=x&state=evil"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400);
+        assert!(waiter.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn exchange_sends_verifier_and_google_secret() {
+        let server = MockServer::start(|_| {
+            vec![json(
+                200,
+                r#"{"access_token":"at","refresh_token":"rt","token_type":"Bearer","expires_in":3599,"scope":"email"}"#,
+            )]
+        })
+        .await;
+        let mut g =
+            OAuthProviderConfig::google(CloudAccountKind::GooglePersonal, "gid", Some("gs".into()));
+        g.token_endpoint = format!("{}/token", server.base);
+        let rec = OAuthPkceFlow::new()
+            .exchange_code(&g, "http://127.0.0.1:9/callback", "c0de", "verif")
+            .await
+            .unwrap();
+        assert_eq!(rec.access_token, "at");
+        assert_eq!(rec.refresh_token.as_deref(), Some("rt"));
+        assert!(rec.expires_at.unwrap() > Utc::now());
+        let req = &server.requests()[0];
+        assert_eq!(req.method, "POST");
+        let f = form_of(&req.body_str());
+        assert_eq!(get(&f, "grant_type"), Some("authorization_code"));
+        assert_eq!(get(&f, "code_verifier"), Some("verif"));
+        assert_eq!(get(&f, "client_secret"), Some("gs"));
+        assert!(!format!("{rec:?}").contains("at\""));
+    }
+
+    #[tokio::test]
+    async fn microsoft_refresh_rotates_token_and_sends_no_secret() {
+        let server = MockServer::start(|_| {
+            vec![json(
+                200,
+                r#"{"access_token":"at2","refresh_token":"rt2","expires_in":3600}"#,
+            )]
+        })
+        .await;
+        let mut ms = OAuthProviderConfig::microsoft365("mid");
+        ms.token_endpoint = format!("{}/token", server.base);
+        let rec = OAuthPkceFlow::new()
+            .refresh_token(&ms, "rt1")
+            .await
+            .unwrap();
+        assert_eq!(rec.refresh_token.as_deref(), Some("rt2"));
+        let f = form_of(&server.requests()[0].body_str());
+        assert_eq!(get(&f, "grant_type"), Some("refresh_token"));
+        assert_eq!(get(&f, "client_secret"), None);
+    }
+
+    #[tokio::test]
+    async fn token_error_surfaces_code_only() {
+        let server = MockServer::start(|_| {
+            vec![json(400, r#"{"error":"invalid_grant","error_description":"Token has been expired or revoked."}"#)]
+        })
+        .await;
+        let mut g = OAuthProviderConfig::google(CloudAccountKind::GooglePersonal, "gid", None);
+        g.token_endpoint = format!("{}/token", server.base);
+        let err = OAuthPkceFlow::new()
+            .refresh_token(&g, "secret-rt")
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("invalid_grant"));
+        assert!(!msg.contains("secret-rt"));
     }
 }
