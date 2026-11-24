@@ -159,10 +159,22 @@ fn display_client_name(client: &PulseAudioClient) -> String {
 
 fn classify_meeting_app(value: &str) -> Option<&'static str> {
     let value = value.to_ascii_lowercase();
+    // Native clients' PulseAudio process binaries; exact, since "zoom" is a common substring.
+    match value.trim() {
+        "zoom" | "zoom.real" => return Some("Zoom"),
+        "teams" | "teams-for-linux" => return Some("Microsoft Teams"),
+        _ => {}
+    }
     let indicators: [(&[&str], &str); 7] = [
         (&["google meet", "meet.google.com", "gmeet"], "Google Meet"),
         (
-            &["zoom.us", "zoom meeting", "zoom webinar", "zoommtg"],
+            &[
+                "zoom.us",
+                "zoom meeting",
+                "zoom webinar",
+                "zoommtg",
+                "zoom voiceengine",
+            ],
             "Zoom",
         ),
         (
@@ -463,6 +475,22 @@ mod tests {
             Some("Google Meet")
         );
         assert_eq!(classify_meeting_app("music player"), None);
+    }
+
+    #[test]
+    fn native_zoom_client_is_recognised_but_a_bare_browser_is_not() {
+        // How the Linux Zoom client registers its PulseAudio streams.
+        assert_eq!(classify_meeting_app("ZOOM VoiceEngine"), Some("Zoom"));
+        assert_eq!(classify_meeting_app("zoom"), Some("Zoom"));
+        assert_eq!(classify_meeting_app("zoom.real"), Some("Zoom"));
+        assert_eq!(
+            classify_meeting_app("teams-for-linux"),
+            Some("Microsoft Teams")
+        );
+        // Substrings of unrelated names must not match.
+        assert_eq!(classify_meeting_app("zoomer audio editor"), None);
+        // A browser with mic + playback could be dictation or a video; only a call tab says call.
+        assert_eq!(classify_meeting_app("Google Chrome"), None);
     }
 
     #[test]

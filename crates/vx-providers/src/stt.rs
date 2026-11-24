@@ -73,6 +73,12 @@ impl SttRouter {
         let key = common::api_key(self.vendor)?;
         let bytes = common::read_audio(&request.audio_path).await?;
         let query = deepgram_query(&request, model);
+        // Parse the way we asked: a mixed-down stereo file must not be labelled as mic channel 0.
+        let layout = if deepgram_multichannel(&request) {
+            request.layout
+        } else {
+            ChannelLayout::MonoExternal
+        };
         let response = self
             .client
             .post(DEEPGRAM_LISTEN_URL)
@@ -87,7 +93,7 @@ impl SttRouter {
             .await
             .map_err(|_| common::safe_request_error(self.vendor))?;
         let payload: Value = common::response_json(response, self.vendor).await?;
-        parse_deepgram_response(payload, self.vendor, model, request.layout)
+        parse_deepgram_response(payload, self.vendor, model, layout)
     }
 
     async fn transcribe_openai(&self, request: SttRequest, model: &str) -> VxResult<Transcript> {
@@ -318,12 +324,17 @@ impl SttProvider for SttRouter {
 
 /// Build the canonical Deepgram query. `reqwest` encodes each keyterm as a separate
 /// query parameter, so titles and names containing punctuation cannot alter the URL.
+/// Per-channel transcription only makes sense for the stereo (mic L, monitor R) capture.
+fn deepgram_multichannel(request: &SttRequest) -> bool {
+    request.enable_multichannel && request.layout == ChannelLayout::StereoMicLeftMonitorRight
+}
+
 pub fn deepgram_query(request: &SttRequest, model: &str) -> Vec<(String, String)> {
-    let stereo = request.layout == ChannelLayout::StereoMicLeftMonitorRight;
+    let stereo = deepgram_multichannel(request);
     let mut query = vec![
         ("model".to_owned(), model.to_owned()),
         ("multichannel".to_owned(), stereo.to_string()),
-        ("diarize".to_owned(), "true".to_owned()),
+        ("diarize".to_owned(), request.enable_diarization.to_string()),
         ("smart_format".to_owned(), "true".to_owned()),
         ("punctuate".to_owned(), "true".to_owned()),
         ("redact_usage".to_owned(), "true".to_owned()),
@@ -922,8 +933,9 @@ mod tests {
             layout,
             model_id: None,
             language: Some("en-US".into()),
-            enable_diarization: false,
-            enable_multichannel: false,
+            // What the pipeline sends: diarize always, multichannel for the stereo capture.
+            enable_diarization: true,
+            enable_multichannel: layout == ChannelLayout::StereoMicLeftMonitorRight,
             keyterms: vec![
                 "Acme Roofing".into(),
                 "Sarah & Chris".into(),
@@ -955,6 +967,22 @@ mod tests {
                 .iter()
                 .any(|(k, v)| k == "keyterm" && v == "Sarah & Chris")
         );
+    }
+
+    #[test]
+    fn deepgram_query_honours_request_flags() {
+        let mut req = request(ChannelLayout::StereoMicLeftMonitorRight);
+        req.enable_diarization = false;
+        req.enable_multichannel = false;
+        let query = deepgram_query(&req, "nova-3");
+        assert!(query.contains(&("diarize".to_owned(), "false".to_owned())));
+        assert!(query.contains(&("multichannel".to_owned(), "false".to_owned())));
+        assert!(!query.iter().any(|(key, _)| key == "utterances"));
+        // Multichannel on a mono file is meaningless; the layout still gates it.
+        let mut mono = request(ChannelLayout::MonoExternal);
+        mono.enable_multichannel = true;
+        let query = deepgram_query(&mono, "nova-3");
+        assert!(query.contains(&("multichannel".to_owned(), "false".to_owned())));
     }
 
     #[test]
