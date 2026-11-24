@@ -34,6 +34,11 @@ impl TtsRouter {
         if request.text.trim().is_empty() {
             return Err(VxError::InvalidInput("TTS text cannot be empty".to_owned()));
         }
+        if request.output_format == AudioFormat::M4a {
+            return Err(VxError::InvalidInput(
+                "TTS output must be flac, wav or ogg_opus".to_owned(),
+            ));
+        }
         if request.text.chars().count() > 20_000 {
             return Err(VxError::InvalidInput(
                 "TTS text exceeds the 20,000 character limit".to_owned(),
@@ -58,6 +63,7 @@ impl TtsRouter {
             AudioFormat::Wav => ("linear16", Some("wav"), "audio/wav"),
             AudioFormat::Flac => ("flac", None, "audio/flac"),
             AudioFormat::OggOpus => ("opus", Some("ogg"), "audio/ogg"),
+            AudioFormat::M4a => unreachable!("rejected in synthesize_model"),
         };
         let mut url = Url::parse(DEEPGRAM_SPEAK_URL)
             .map_err(|_| VxError::Config("invalid Deepgram endpoint".to_owned()))?;
@@ -292,6 +298,7 @@ fn openai_output_format(format: AudioFormat) -> &'static str {
         AudioFormat::Flac => "flac",
         AudioFormat::Wav => "wav",
         AudioFormat::OggOpus => "opus",
+        AudioFormat::M4a => unreachable!("rejected in synthesize_model"),
     }
 }
 
@@ -300,6 +307,7 @@ fn elevenlabs_output_format(format: AudioFormat) -> &'static str {
         AudioFormat::Flac => "pcm_24000",
         AudioFormat::Wav => "wav_24000",
         AudioFormat::OggOpus => "opus_48000_128",
+        AudioFormat::M4a => unreachable!("rejected in synthesize_model"),
     }
 }
 
@@ -308,6 +316,7 @@ fn output_mime(format: AudioFormat) -> &'static str {
         AudioFormat::Flac => "audio/flac",
         AudioFormat::Wav => "audio/wav",
         AudioFormat::OggOpus => "audio/ogg",
+        AudioFormat::M4a => unreachable!("rejected in synthesize_model"),
     }
 }
 
@@ -320,6 +329,7 @@ fn openrouter_tts_body(request: &TtsRequest, model: &str, voice: &str) -> Value 
             AudioFormat::Flac => "flac",
             AudioFormat::Wav => "wav",
             AudioFormat::OggOpus => "opus",
+            AudioFormat::M4a => unreachable!("rejected in synthesize_model"),
         }},
         "stream": true
     })

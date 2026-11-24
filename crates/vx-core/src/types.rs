@@ -14,6 +14,9 @@ pub enum AudioFormat {
     Wav,
     /// Compact Ogg/Opus (`ogg` container + runtime `libopus.so.0` when available).
     OggOpus,
+    /// AAC in an MP4 container, as recorded by Android `MediaRecorder` (upload-only: sent to
+    /// STT as-is, never produced by our encoders).
+    M4a,
 }
 
 impl AudioFormat {
@@ -22,6 +25,7 @@ impl AudioFormat {
             Self::Flac => "flac",
             Self::Wav => "wav",
             Self::OggOpus => "ogg",
+            Self::M4a => "m4a",
         }
     }
 
@@ -30,6 +34,7 @@ impl AudioFormat {
             Self::Flac => "audio/flac",
             Self::Wav => "audio/wav",
             Self::OggOpus => "audio/ogg",
+            Self::M4a => "audio/mp4",
         }
     }
 }

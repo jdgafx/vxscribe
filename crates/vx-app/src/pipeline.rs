@@ -62,19 +62,32 @@ impl Pipeline {
                 feature: "job kind",
             }),
         };
-        // shortcut: a failed job is not retried (complete_job marks it failed, attempts unused);
-        // add requeue-on-error in vx-core when retries are needed.
-        let error = result.err().map(|e| e.to_string());
-        if let Some(message) = &error {
-            tracing::error!(job_id = %job.id, kind = job.kind.as_str(), error = %message, "job failed");
-            if let Some(mut meeting) = self.meeting_opt(&job)? {
+        let Err(err) = result else {
+            self.state.db.complete_job(job.id, None, false)?;
+            return Ok(true);
+        };
+        let message = err.to_string();
+        // Bad input never fixes itself; network, provider and credential errors may.
+        let retry = !matches!(
+            err,
+            VxError::InvalidInput(_) | VxError::NotImplemented { .. }
+        );
+        let status = self.state.db.complete_job(job.id, Some(&message), retry)?;
+        let will_retry = status == JobStatus::Queued;
+        tracing::error!(job_id = %job.id, kind = job.kind.as_str(), attempt = job.attempts, will_retry, error = %message, "job failed");
+        if let Some(mut meeting) = self.meeting_opt(&job)? {
+            if will_retry {
+                meeting.error_message = Some(format!(
+                    "attempt {} of {} failed, will retry: {message}",
+                    job.attempts, job.max_attempts
+                ));
+            } else {
                 meeting.status = MeetingStatus::Failed;
-                meeting.error_message = Some(message.clone());
-                meeting.updated_at = Utc::now();
-                self.state.db.upsert_meeting(&meeting)?;
+                meeting.error_message = Some(message);
             }
+            meeting.updated_at = Utc::now();
+            self.state.db.upsert_meeting(&meeting)?;
         }
-        self.state.db.complete_job(job.id, error.as_deref())?;
         Ok(true)
     }
 
@@ -317,6 +330,50 @@ mod tests {
             assert!(dir.join(f).is_file(), "missing {f}");
         }
         assert!(pipeline.meetings_root().join("INDEX.md").is_file());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Fails like a provider outage (retryable), never succeeds.
+    struct DownStt;
+
+    #[async_trait]
+    impl SttProvider for DownStt {
+        fn vendor(&self) -> ProviderVendor {
+            ProviderVendor::Deepgram
+        }
+        fn default_model(&self) -> &str {
+            "fake"
+        }
+        async fn transcribe(&self, _request: SttRequest) -> VxResult<Transcript> {
+            Err(VxError::Provider {
+                provider: "deepgram".into(),
+                detail: "provider returned HTTP 503".into(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_outage_is_retried_not_failed() {
+        let (state, root) = test_support::test_state();
+        recording::start_recording(&state).await.unwrap();
+        let meeting = recording::stop_recording(&state).await.unwrap();
+        let pipeline = Pipeline {
+            state: state.clone(),
+            stt: Arc::new(DownStt),
+            llm: Arc::new(FakeLlm),
+        };
+        assert!(pipeline.run_next().await.unwrap());
+        let m = state.db.get_meeting(meeting.id).unwrap().unwrap();
+        assert_ne!(m.status, MeetingStatus::Failed);
+        assert!(m.error_message.unwrap().contains("will retry"));
+        assert!(!pipeline.run_next().await.unwrap(), "backoff not elapsed");
+        let later = Utc::now() + chrono::Duration::hours(1);
+        let retry = state
+            .db
+            .claim_next_job_at(later)
+            .unwrap()
+            .expect("requeued");
+        assert_eq!((retry.kind, retry.attempts), (JobKind::Transcribe, 2));
         let _ = std::fs::remove_dir_all(root);
     }
 

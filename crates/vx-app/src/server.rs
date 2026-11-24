@@ -297,6 +297,9 @@ async fn upload_handler(
             "flac" => Some(AudioFormat::Flac),
             "wav" => Some(AudioFormat::Wav),
             "ogg" | "opus" => Some(AudioFormat::OggOpus),
+            "m4a" | "mp4" => Some(AudioFormat::M4a),
+            // shortcut: aac/mp3/amr/3gp/webm are stored but not typed, so Transcribe fails them;
+            // add variants (Deepgram accepts these containers too) when a client sends them.
             _ => None,
         };
         meeting.ended_at = Some(now);
@@ -597,6 +600,8 @@ mod tests {
         assert_eq!(m.title, "Call with Bob");
         assert_eq!(m.source, "android:Test Phone");
         assert_eq!(m.status, MeetingStatus::Captured);
+        // Android records AAC in MP4; Deepgram takes it as-is, so it must reach STT typed.
+        assert_eq!(m.audio_format.map(|f| f.mime_type()), Some("audio/mp4"));
         let stored = m.audio_path.as_ref().unwrap();
         assert!(stored.starts_with(&state.paths.recordings_dir));
         assert_eq!(

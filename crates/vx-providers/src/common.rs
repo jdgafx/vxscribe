@@ -2,10 +2,18 @@ use std::path::Path;
 
 use reqwest::{Response, StatusCode};
 use serde::de::DeserializeOwned;
-use vx_core::{ProviderVendor, SecretStore, VxError, VxResult};
+use vx_core::{ProviderVendor, SecretStore, VxError, VxResult, XdgPaths};
 
 pub(crate) fn api_key(vendor: ProviderVendor) -> VxResult<String> {
-    SecretStore::default()
+    api_key_with(vendor, XdgPaths::resolve().ok().as_ref())
+}
+
+/// Keys saved in the app's `secrets.json` win over env/profile discovery. Read on every call so
+/// a key added in the UI works without a restart, and so `systemd --user` (no shell env) works.
+fn api_key_with(vendor: ProviderVendor, paths: Option<&XdgPaths>) -> VxResult<String> {
+    paths
+        .and_then(|p| SecretStore::load(p).ok())
+        .unwrap_or_default()
         .resolve_provider_key(vendor)
         .map(|(key, _)| key)
         .ok_or_else(|| VxError::MissingCredential {
@@ -105,4 +113,37 @@ pub(crate) fn parse_json_content(content: &str) -> VxResult<serde_json::Value> {
         trimmed
     };
     serde_json::from_str(body).map_err(VxError::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_key_comes_from_the_app_secret_store() {
+        let root = std::env::temp_dir().join(format!(
+            "vx-providers-keys-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+        ));
+        let paths = XdgPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            state_dir: root.join("state"),
+            recordings_dir: root.join("data/recordings"),
+            config_file: root.join("config/config.json"),
+            secrets_file: root.join("config/secrets.json"),
+            db_file: root.join("data/vxscribe.db"),
+        };
+        let mut store = SecretStore::default();
+        store.set_api_key("OPENROUTER_API_KEY", "sk-or-from-secrets-json");
+        store.save(&paths).unwrap();
+        let key = api_key_with(ProviderVendor::OpenRouter, Some(&paths)).unwrap();
+        // No assert_eq: on failure it would print whatever real key the env supplied.
+        assert!(
+            key == "sk-or-from-secrets-json",
+            "key did not come from secrets.json"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

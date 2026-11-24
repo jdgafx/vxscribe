@@ -98,6 +98,14 @@ CREATE TABLE IF NOT EXISTS paired_devices (
 );
 "#;
 
+/// Wait before attempt `attempts + 1`: none for a fresh job, then 30 s, 60 s, 120 s, ...
+pub fn retry_delay(attempts: u32) -> chrono::Duration {
+    match attempts {
+        0 => chrono::Duration::zero(),
+        n => chrono::Duration::seconds(30 << (n - 1).min(10)),
+    }
+}
+
 /// Thread-safe handle to the embedded SQLite database (WAL mode + crash-safe job queue).
 #[derive(Clone)]
 pub struct Database {
@@ -134,6 +142,18 @@ impl Database {
     pub fn recover_interrupted_jobs(&self) -> VxResult<usize> {
         let conn = self.lock_conn()?;
         let now = Utc::now().to_rfc3339();
+        // A job that died on its last attempt can never be claimed again: fail it and its meeting.
+        conn.execute(
+            "UPDATE meetings SET status = 'failed', error_message = 'interrupted on its last attempt', \
+             updated_at = ?1 WHERE id IN \
+             (SELECT meeting_id FROM jobs WHERE status = 'running' AND attempts >= max_attempts)",
+            params![now],
+        )?;
+        conn.execute(
+            "UPDATE jobs SET status = 'failed', last_error = 'interrupted on its last attempt', \
+             updated_at = ?1 WHERE status = 'running' AND attempts >= max_attempts",
+            params![now],
+        )?;
         let changed = conn.execute(
             "UPDATE jobs SET status = 'queued', updated_at = ?1 WHERE status = 'running'",
             params![now],
@@ -269,22 +289,36 @@ impl Database {
     }
 
     pub fn claim_next_job(&self) -> VxResult<Option<PipelineJob>> {
+        self.claim_next_job_at(Utc::now())
+    }
+
+    /// Claim the oldest queued job whose retry backoff has elapsed at `now`.
+    pub fn claim_next_job_at(&self, now: DateTime<Utc>) -> VxResult<Option<PipelineJob>> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
-        let next: Option<PipelineJob> = tx
-            .query_row(
+        // shortcut: scans every queued job in Rust to apply the backoff; fine for a personal
+        // queue, add a `run_after` column if the queue ever holds thousands of jobs.
+        let next: Option<PipelineJob> = {
+            let mut stmt = tx.prepare(
                 r#"
                 SELECT id, meeting_id, kind, status, attempts, max_attempts,
                        payload_json, last_error, created_at, updated_at
                 FROM jobs
                 WHERE status = 'queued' AND attempts < max_attempts
                 ORDER BY created_at ASC
-                LIMIT 1
                 "#,
-                [],
-                row_to_job,
-            )
-            .optional()?;
+            )?;
+            let rows = stmt.query_map([], row_to_job)?;
+            let mut found = None;
+            for job in rows {
+                let job = job?;
+                if job.updated_at + retry_delay(job.attempts) <= now {
+                    found = Some(job);
+                    break;
+                }
+            }
+            found
+        };
 
         let Some(mut job) = next else {
             tx.commit()?;
@@ -304,19 +338,33 @@ impl Database {
         Ok(Some(job))
     }
 
-    pub fn complete_job(&self, job_id: Uuid, error: Option<&str>) -> VxResult<()> {
+    pub fn complete_job(
+        &self,
+        job_id: Uuid,
+        error: Option<&str>,
+        retry: bool,
+    ) -> VxResult<JobStatus> {
         let conn = self.lock_conn()?;
         let now = Utc::now().to_rfc3339();
-        let status = if error.is_some() {
-            JobStatus::Failed.as_str()
-        } else {
-            JobStatus::Succeeded.as_str()
+        let attempts_left: bool = conn
+            .query_row(
+                "SELECT attempts < max_attempts FROM jobs WHERE id = ?1",
+                params![job_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false);
+        let status = match error {
+            None => JobStatus::Succeeded,
+            Some(_) if retry && attempts_left => JobStatus::Queued,
+            Some(_) => JobStatus::Failed,
         };
+        // A requeued job's `updated_at` is the start of its backoff (see `retry_delay`).
         conn.execute(
             "UPDATE jobs SET status = ?1, last_error = ?2, updated_at = ?3 WHERE id = ?4",
-            params![status, error, now, job_id.to_string()],
+            params![status.as_str(), error, now, job_id.to_string()],
         )?;
-        Ok(())
+        Ok(status)
     }
 
     pub fn replace_vendor_models(
@@ -588,6 +636,7 @@ fn row_to_meeting(row: &rusqlite::Row<'_>) -> rusqlite::Result<MeetingRecord> {
     let audio_format = audio_format_s.as_deref().map(|ext| match ext {
         "wav" => AudioFormat::Wav,
         "ogg" | "opus" => AudioFormat::OggOpus,
+        "m4a" => AudioFormat::M4a,
         _ => AudioFormat::Flac,
     });
 
@@ -697,4 +746,103 @@ fn row_to_device(row: &rusqlite::Row<'_>) -> rusqlite::Result<PairedDevice> {
         last_seen_at: last_seen.map(parse_dt).transpose()?,
         revoked_at: revoked.map(parse_dt).transpose()?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(max_attempts: u32) -> PipelineJob {
+        let now = Utc::now();
+        PipelineJob {
+            id: Uuid::new_v4(),
+            meeting_id: None,
+            kind: JobKind::Transcribe,
+            status: JobStatus::Queued,
+            attempts: 0,
+            max_attempts,
+            payload_json: "{}".into(),
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn temp_db() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("vx-core-db-{}.db", Uuid::new_v4()))
+    }
+
+    #[test]
+    fn failed_job_retries_with_backoff_and_resumes_after_restart() {
+        let path = temp_db();
+        let db = Database::open(&path).unwrap();
+        let j = job(3);
+        db.enqueue_job(&j).unwrap();
+        let t0 = Utc::now();
+        assert_eq!(db.claim_next_job_at(t0).unwrap().unwrap().attempts, 1);
+        let status = db.complete_job(j.id, Some("HTTP 503"), true).unwrap();
+        assert_eq!(status, JobStatus::Queued, "transient failure must requeue");
+        assert!(
+            db.claim_next_job_at(t0).unwrap().is_none(),
+            "retry must wait out its backoff"
+        );
+
+        drop(db); // daemon restart
+        let db = Database::open(&path).unwrap();
+        db.recover_interrupted_jobs().unwrap();
+        let later = t0 + chrono::Duration::hours(1);
+        let again = db
+            .claim_next_job_at(later)
+            .unwrap()
+            .expect("resumed after restart");
+        assert_eq!((again.id, again.attempts), (j.id, 2));
+        assert_eq!(again.last_error.as_deref(), Some("HTTP 503"));
+        assert_eq!(
+            db.complete_job(j.id, Some("HTTP 503"), true).unwrap(),
+            JobStatus::Queued
+        );
+        let third = db
+            .claim_next_job_at(later + chrono::Duration::hours(1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(third.attempts, 3);
+        assert_eq!(
+            db.complete_job(j.id, Some("HTTP 503"), true).unwrap(),
+            JobStatus::Failed,
+            "last attempt fails for good"
+        );
+        assert!(
+            db.claim_next_job_at(later + chrono::Duration::days(1))
+                .unwrap()
+                .is_none()
+        );
+
+        let permanent = job(3);
+        db.enqueue_job(&permanent).unwrap();
+        db.claim_next_job_at(later).unwrap().unwrap();
+        assert_eq!(
+            db.complete_job(permanent.id, Some("no audio"), false)
+                .unwrap(),
+            JobStatus::Failed
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn job_interrupted_on_its_last_attempt_is_failed_on_recovery() {
+        let db = Database::open_in_memory().unwrap();
+        let j = job(1);
+        db.enqueue_job(&j).unwrap();
+        db.claim_next_job().unwrap().unwrap(); // then the daemon dies
+        db.recover_interrupted_jobs().unwrap();
+        let conn = db.lock_conn().unwrap();
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM jobs WHERE id = ?1",
+                [j.id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "failed");
+    }
 }

@@ -40,6 +40,9 @@ pub fn create_audio_encoder(
         AudioFormat::Wav => Ok(Box::new(WavEncoder::new(path, sample_rate, channels)?)),
         AudioFormat::Flac => Ok(Box::new(FlacEncoder::new(path, sample_rate, channels)?)),
         AudioFormat::OggOpus => Ok(Box::new(OpusEncoder::new(path, sample_rate, channels)?)),
+        AudioFormat::M4a => Err(VxError::Encode(
+            "m4a is an upload format; capture encodes to flac, wav or ogg_opus".into(),
+        )),
     }
 }
 
