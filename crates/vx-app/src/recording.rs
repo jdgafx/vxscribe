@@ -3,8 +3,8 @@
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 use vx_core::{
-    AccountProfile, CaptureConfig, Database, JobKind, JobStatus, MeetingRecord, MeetingStatus,
-    PipelineJob, VxError, VxResult,
+    AccountProfile, CaptureConfig, ChannelLayout, Database, JobKind, MeetingRecord, MeetingStatus,
+    VxError, VxResult,
 };
 
 use crate::server::AppState;
@@ -40,20 +40,9 @@ pub fn new_meeting(
 }
 
 /// Queue the crash-safe transcription job; the job runner picks it up from SQLite.
-pub fn enqueue_transcribe(db: &Database, meeting_id: Uuid) -> VxResult<()> {
-    let now = Utc::now();
-    db.enqueue_job(&PipelineJob {
-        id: Uuid::new_v4(),
-        meeting_id: Some(meeting_id),
-        kind: JobKind::Transcribe,
-        status: JobStatus::Queued,
-        attempts: 0,
-        max_attempts: 3,
-        payload_json: "{}".into(),
-        last_error: None,
-        created_at: now,
-        updated_at: now,
-    })
+pub fn enqueue_transcribe(db: &Database, meeting_id: Uuid, layout: ChannelLayout) -> VxResult<()> {
+    let payload = serde_json::json!({ "layout": layout }).to_string();
+    crate::pipeline::enqueue(db, meeting_id, JobKind::Transcribe, payload)
 }
 
 fn config_snapshot(state: &AppState) -> VxResult<vx_core::AppConfig> {
@@ -131,7 +120,7 @@ pub async fn stop_recording(state: &AppState) -> VxResult<MeetingRecord> {
     meeting.ended_at = Some(artifact.ended_at);
     meeting.updated_at = Utc::now();
     state.db.upsert_meeting(&meeting)?;
-    enqueue_transcribe(&state.db, session_id)?;
+    enqueue_transcribe(&state.db, session_id, artifact.layout)?;
     Ok(meeting)
 }
 

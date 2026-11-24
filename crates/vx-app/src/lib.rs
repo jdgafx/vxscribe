@@ -4,7 +4,11 @@
 
 pub mod auth;
 pub mod pairing;
+pub mod pipeline;
 pub mod recording;
 pub mod server;
 pub mod systemd;
 pub mod tray;
+
+#[cfg(test)]
+pub(crate) mod test_support;

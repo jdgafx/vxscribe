@@ -32,3 +32,6 @@ vx-audio.workspace = true
 vx-cloud.workspace = true
 vx-core.workspace = true
 vx-providers.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true

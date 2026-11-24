@@ -103,6 +103,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let listener = tokio::net::TcpListener::bind(addr).await?;
 
+            let stt = Arc::new(vx_providers::SttRouter::new(
+                config.default_stt_vendor,
+                config.default_stt_model.clone(),
+            ));
+            let llm = Arc::new(vx_providers::LlmRouter::new(
+                config.default_llm_vendor,
+                config.default_llm_model.clone(),
+            ));
             let state = Arc::new(AppState::new(
                 paths,
                 config,
@@ -110,6 +118,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 db,
                 Arc::new(NativeAudioCapturer::new()),
             ));
+
+            vx_app::pipeline::Pipeline {
+                state: state.clone(),
+                stt,
+                llm,
+            }
+            .spawn();
 
             if !no_tray {
                 // Desktop browser must use a loopback Host to be trusted as the local owner.

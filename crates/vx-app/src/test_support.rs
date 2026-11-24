@@ -1,0 +1,86 @@
+//! Test doubles: a capturer that never touches the real microphone.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::Utc;
+use tokio::sync::{Mutex, broadcast};
+use uuid::Uuid;
+use vx_core::{
+    AppConfig, AudioCapturer, AudioLevels, CaptureArtifact, CaptureConfig, ChannelLayout, Database,
+    SecretStore, VxError, VxResult, XdgPaths,
+};
+
+use crate::server::AppState;
+
+#[derive(Default)]
+pub struct FakeCapturer {
+    active: Mutex<Option<CaptureConfig>>,
+}
+
+#[async_trait]
+impl AudioCapturer for FakeCapturer {
+    async fn start(&self, config: CaptureConfig) -> VxResult<()> {
+        *self.active.lock().await = Some(config);
+        Ok(())
+    }
+
+    async fn stop(&self, session_id: Uuid) -> VxResult<CaptureArtifact> {
+        let config = self
+            .active
+            .lock()
+            .await
+            .take()
+            .filter(|c| c.session_id == session_id)
+            .ok_or_else(|| VxError::InvalidInput("not recording".into()))?;
+        std::fs::create_dir_all(&config.output_dir)?;
+        let audio_path = config
+            .output_dir
+            .join(format!("{session_id}.{}", config.format.extension()));
+        std::fs::write(&audio_path, b"OggS-fake")?;
+        let now = Utc::now();
+        Ok(CaptureArtifact {
+            session_id,
+            audio_path,
+            format: config.format,
+            sample_rate: config.sample_rate,
+            channels: 2,
+            layout: ChannelLayout::StereoMicLeftMonitorRight,
+            duration_ms: 1000,
+            byte_size: 9,
+            started_at: now,
+            ended_at: now,
+            device_switches: 0,
+        })
+    }
+
+    async fn active_session(&self) -> Option<Uuid> {
+        self.active.lock().await.as_ref().map(|c| c.session_id)
+    }
+
+    fn subscribe_levels(&self) -> broadcast::Receiver<AudioLevels> {
+        broadcast::channel(1).1
+    }
+}
+
+pub fn test_state() -> (Arc<AppState>, PathBuf) {
+    let root = std::env::temp_dir().join(format!("vx-app-test-{}", Uuid::new_v4()));
+    let paths = XdgPaths {
+        config_dir: root.join("config"),
+        data_dir: root.join("data"),
+        state_dir: root.join("state"),
+        recordings_dir: root.join("data/recordings"),
+        config_file: root.join("config/config.json"),
+        secrets_file: root.join("config/secrets.json"),
+        db_file: root.join("data/vxscribe.db"),
+    };
+    let state = Arc::new(AppState::new(
+        paths,
+        AppConfig::default(),
+        SecretStore::default(),
+        Database::open_in_memory().unwrap(),
+        Arc::new(FakeCapturer::default()),
+    ));
+    (state, root)
+}

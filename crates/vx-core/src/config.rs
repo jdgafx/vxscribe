@@ -106,7 +106,7 @@ impl Default for AppConfig {
             default_tts_model: "aura-2-thalia-en".to_string(),
             default_llm_vendor: ProviderVendor::OpenRouter,
             default_llm_model: "openai/gpt-4.1-mini".to_string(),
-            default_audio_format: AudioFormat::Flac,
+            default_audio_format: AudioFormat::OggOpus,
             sample_rate: 16_000,
             auto_detect_meetings: true,
             auto_detect_speakerphone: true,

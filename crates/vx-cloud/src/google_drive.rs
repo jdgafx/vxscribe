@@ -422,7 +422,8 @@ fn checked_id(id: &str) -> VxResult<&str> {
     }
 }
 
-fn recording_name(format: AudioFormat) -> String {
+/// `04_Recording.<ext>`; Ogg/Opus is named `.opus` so players and Drive previews recognise it.
+pub fn recording_name(format: AudioFormat) -> String {
     let ext = match format {
         AudioFormat::OggOpus => "opus",
         other => other.extension(),
@@ -447,6 +448,53 @@ fn merge_index(existing: &str, folder_name: &str, folder_url: &str) -> String {
     entries.sort_by(|a, b| b.cmp(a));
     entries.dedup();
     format!("{INDEX_HEADER}{}\n", entries.join("\n"))
+}
+
+/// Write the same per-meeting layout the Drive publisher uploads into a local `root`:
+/// `<root>/<folder>/{01_Summary_and_Notes.md, 02_Transcript.md, 03_Transcript.json,
+/// 04_Recording.<ext>}` plus `<root>/INDEX.md`. A folder owned by another meeting is never
+/// overwritten: the name gets the meeting id appended instead.
+pub fn write_local_meeting_folder(
+    root: &Path,
+    bundle: &PublishBundle,
+) -> VxResult<std::path::PathBuf> {
+    let base = bundle.folder_name.trim();
+    if base.is_empty() || base.contains(['/', '\\']) || base.starts_with('.') {
+        return Err(VxError::InvalidInput(format!(
+            "unsafe meeting folder name `{base}`"
+        )));
+    }
+    let id = bundle.meeting_id.to_string();
+    let owned_by_us = |dir: &Path| {
+        std::fs::read_to_string(dir.join(".vxscribe_meeting_id")).is_ok_and(|s| s.trim() == id)
+    };
+    let mut name = base.to_owned();
+    let mut dir = root.join(&name);
+    if dir.exists() && !owned_by_us(&dir) {
+        name = format!("{base} [{}]", &id[..8]);
+        dir = root.join(&name);
+        if dir.exists() && !owned_by_us(&dir) {
+            return Err(VxError::InvalidInput(format!(
+                "local meeting folder {} belongs to another meeting",
+                dir.display()
+            )));
+        }
+    }
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join(".vxscribe_meeting_id"), &id)?;
+    std::fs::write(dir.join("01_Summary_and_Notes.md"), &bundle.summary_md)?;
+    std::fs::write(dir.join("02_Transcript.md"), &bundle.transcript_md)?;
+    std::fs::write(dir.join("03_Transcript.json"), &bundle.transcript_json)?;
+    let recording = dir.join(recording_name(bundle.recording_format));
+    let _ = std::fs::remove_file(&recording); // re-run of the same meeting
+    if std::fs::hard_link(&bundle.recording_path, &recording).is_err() {
+        std::fs::copy(&bundle.recording_path, &recording)?;
+    }
+    let index_path = root.join(INDEX_NAME);
+    let existing = std::fs::read_to_string(&index_path).unwrap_or_default();
+    let link = format!("./{}/", name.replace(' ', "%20"));
+    std::fs::write(&index_path, merge_index(&existing, &name, &link))?;
+    Ok(dir)
 }
 
 #[async_trait]
@@ -891,5 +939,50 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), b"AUDIOBYTES");
         assert!(p.download_inbox_file(&acct, "../x", &dest).await.is_err());
         let _ = std::fs::remove_file(&dest);
+    }
+
+    #[test]
+    fn local_folder_matches_drive_layout_and_never_clobbers_another_meeting() {
+        let root = std::env::temp_dir().join(format!("vx-local-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let rec = root.join("src.ogg");
+        std::fs::write(&rec, b"OggS-test").unwrap();
+        let mut bundle = PublishBundle {
+            meeting_id: uuid::Uuid::new_v4(),
+            account_id: uuid::Uuid::nil(),
+            folder_name: "2026-11-24_14-00 — Launch Sync".into(),
+            summary_md: "# S".into(),
+            transcript_md: "# T".into(),
+            transcript_json: "{}".into(),
+            recording_path: rec,
+            recording_format: AudioFormat::OggOpus,
+        };
+        let dir = write_local_meeting_folder(&root, &bundle).unwrap();
+        for f in [
+            "01_Summary_and_Notes.md",
+            "02_Transcript.md",
+            "03_Transcript.json",
+        ] {
+            assert!(dir.join(f).is_file(), "{f}");
+        }
+        assert_eq!(
+            std::fs::read(dir.join("04_Recording.opus")).unwrap(),
+            b"OggS-test"
+        );
+        // Same meeting again reuses its folder.
+        assert_eq!(write_local_meeting_folder(&root, &bundle).unwrap(), dir);
+        // Another meeting with the same smart name gets its own folder.
+        bundle.meeting_id = uuid::Uuid::new_v4();
+        let other = write_local_meeting_folder(&root, &bundle).unwrap();
+        assert_ne!(other, dir);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("01_Summary_and_Notes.md")).unwrap(),
+            "# S"
+        );
+        let index = std::fs::read_to_string(root.join("INDEX.md")).unwrap();
+        assert_eq!(index.matches("- [").count(), 2, "{index}");
+        bundle.folder_name = "../escape".into();
+        assert!(write_local_meeting_folder(&root, &bundle).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

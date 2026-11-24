@@ -12,7 +12,7 @@ pub mod router;
 
 pub use calendar::NativeCalendarAggregator;
 pub use credentials::{CredentialSource, SecretStoreCredentials};
-pub use google_drive::NativeGoogleDrivePublisher;
+pub use google_drive::{NativeGoogleDrivePublisher, recording_name, write_local_meeting_folder};
 pub use oauth::{LoopbackListener, OAuthPkceChallenge, OAuthPkceFlow, OAuthProviderConfig};
 pub use router::{AccountRouter, RouteDecision};
 

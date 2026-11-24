@@ -301,7 +301,7 @@ async fn upload_handler(
         };
         meeting.ended_at = Some(now);
         state.db.upsert_meeting(&meeting)?;
-        recording::enqueue_transcribe(&state.db, id)?;
+        recording::enqueue_transcribe(&state.db, id, vx_core::ChannelLayout::MonoExternal)?;
         tracing::info!(meeting_id = %id, byte_size, "ingested uploaded recording");
         return Ok(Json(meeting));
     }
@@ -431,23 +431,7 @@ mod tests {
     use super::*;
 
     async fn spawn_app() -> (SocketAddr, Arc<AppState>, PathBuf) {
-        let root = std::env::temp_dir().join(format!("vx-app-test-{}", Uuid::new_v4()));
-        let paths = XdgPaths {
-            config_dir: root.join("config"),
-            data_dir: root.join("data"),
-            state_dir: root.join("state"),
-            recordings_dir: root.join("data/recordings"),
-            config_file: root.join("config/config.json"),
-            secrets_file: root.join("config/secrets.json"),
-            db_file: root.join("data/vxscribe.db"),
-        };
-        let state = Arc::new(AppState::new(
-            paths,
-            AppConfig::default(),
-            SecretStore::default(),
-            Database::open_in_memory().unwrap(),
-            Arc::new(vx_audio::NativeAudioCapturer::new()),
-        ));
+        let (state, root) = crate::test_support::test_state();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let app = build_router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
@@ -495,7 +479,7 @@ mod tests {
 
     #[tokio::test]
     async fn ui_is_public_and_api_is_gated() {
-        let (addr, _state, root) = spawn_app().await;
+        let (addr, state, root) = spawn_app().await;
 
         let (status, body) = send(addr, "GET", "/", REMOTE, b"").await;
         assert_eq!(status, 200);
@@ -527,16 +511,27 @@ mod tests {
         assert_eq!(&head, b"HTTP/1.1 101");
         assert_eq!(send(addr, "GET", "/api/nope", LOCAL, b"").await.0, 404);
 
-        // Fail closed: vx-audio capture is not implemented in this tree, no active session to stop,
-        // and pairing refuses to embed the loopback bind address.
-        assert_eq!(
-            send(addr, "POST", "/api/record/start", LOCAL, b"").await.0,
-            501
-        );
+        // Record start/stop drives the capturer (a fake here, so tests never open the mic)
+        // and queues a Transcribe job carrying the capture's channel layout.
         assert_eq!(
             send(addr, "POST", "/api/record/stop", LOCAL, b"").await.0,
             400
         );
+        assert_eq!(
+            send(addr, "POST", "/api/record/start", LOCAL, b"").await.0,
+            200
+        );
+        let (status, body) = send(addr, "POST", "/api/record/stop", LOCAL, b"").await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"status\":\"captured\""), "{body}");
+        let job = state
+            .db
+            .claim_next_job()
+            .unwrap()
+            .expect("transcribe job queued");
+        assert_eq!(job.kind, vx_core::JobKind::Transcribe);
+        assert!(job.payload_json.contains("stereo_mic_left_monitor_right"));
+        // Pairing refuses to embed the loopback bind address.
         assert_eq!(
             send(addr, "POST", "/api/pairing/qr", LOCAL, b"").await.0,
             412
