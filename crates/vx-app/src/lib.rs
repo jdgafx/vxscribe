@@ -2,7 +2,9 @@
 //! 256-bit QR companion pairing, pure-D-Bus KDE StatusNotifierItem tray (`ksni`),
 //! systemd user service installer, and private Android APK distribution (`/download/vxscribe.apk`).
 
+pub mod auth;
 pub mod pairing;
+pub mod recording;
 pub mod server;
 pub mod systemd;
 pub mod tray;

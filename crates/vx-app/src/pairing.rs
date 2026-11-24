@@ -7,7 +7,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
-use vx_core::{Database, PairedDevice, VxError, VxResult};
+use vx_core::{AppConfig, Database, PairedDevice, VxError, VxResult};
 
 /// Returned ONCE when generating a QR code to pair a phone (Android APK or mobile PWA).
 /// The server stores ONLY the SHA-256 hash; the phone stores ONLY this 256-bit token
@@ -69,6 +69,30 @@ pub fn issue_device_pairing(
     })
 }
 
+/// URL the phone will call back on. Fails closed rather than embedding an address the
+/// phone can never reach (loopback, or the `0.0.0.0` wildcard).
+pub fn pairing_base_url(config: &AppConfig) -> VxResult<String> {
+    if let Some(url) = config
+        .external_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    {
+        return Ok(url.trim_end_matches('/').to_string());
+    }
+    let addr: std::net::SocketAddr = config
+        .bind_addr
+        .parse()
+        .map_err(|e| VxError::Config(format!("invalid bind_addr {:?}: {e}", config.bind_addr)))?;
+    if addr.ip().is_loopback() || addr.ip().is_unspecified() {
+        return Err(VxError::Config(format!(
+            "daemon listens on {addr}, which a phone cannot reach; set external_base_url in config.json \
+             (e.g. your Tailscale MagicDNS URL) or run `vxscribe serve --bind <tailscale-ip>:47821`"
+        )));
+    }
+    Ok(format!("http://{addr}"))
+}
+
 pub fn verify_bearer_token(db: &Database, token: &str) -> VxResult<Option<PairedDevice>> {
     let hash = sha256_hex(token.as_bytes());
     let found = db.find_active_device_by_token_hash(&hash)?;
@@ -85,4 +109,53 @@ fn sha256_hex(bytes: &[u8]) -> String {
         hex.push_str(&format!("{b:02x}"));
     }
     hex
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairing_round_trip_stores_only_hash() {
+        let db = Database::open_in_memory().unwrap();
+        let bundle =
+            issue_device_pairing(&db, "Test Phone", "android", "http://100.118.93.48:47821")
+                .unwrap();
+        assert!(bundle.qr_svg.contains("<svg"));
+
+        let data = bundle
+            .pairing_uri
+            .strip_prefix("vxscribe://pair?data=")
+            .unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(data).unwrap()).unwrap();
+        assert_eq!(payload["server"], "http://100.118.93.48:47821");
+        let token = payload["token"].as_str().unwrap();
+        assert_eq!(URL_SAFE_NO_PAD.decode(token).unwrap().len(), 32);
+
+        let stored = db.list_paired_devices().unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_ne!(stored[0].token_sha256, token);
+
+        let device = verify_bearer_token(&db, token)
+            .unwrap()
+            .expect("token must verify");
+        assert_eq!(device.id, bundle.device_id);
+        assert!(verify_bearer_token(&db, "wrong-token").unwrap().is_none());
+    }
+
+    #[test]
+    fn pairing_base_url_fails_closed_on_unreachable_bind() {
+        let mut cfg = AppConfig::default();
+        assert!(pairing_base_url(&cfg).is_err());
+        cfg.bind_addr = "0.0.0.0:47821".into();
+        assert!(pairing_base_url(&cfg).is_err());
+        cfg.bind_addr = "100.118.93.48:47821".into();
+        assert_eq!(
+            pairing_base_url(&cfg).unwrap(),
+            "http://100.118.93.48:47821"
+        );
+        cfg.external_base_url = Some("https://ws.example.ts.net/".into());
+        assert_eq!(pairing_base_url(&cfg).unwrap(), "https://ws.example.ts.net");
+    }
 }

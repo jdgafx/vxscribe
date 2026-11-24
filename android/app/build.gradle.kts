@@ -15,6 +15,26 @@ android {
         versionName = "0.1.0"
     }
 
+    // Keystore is mounted at build time and never committed; with no keystore the release
+    // build fails at signing validation instead of producing an uninstallable unsigned APK.
+    signingConfigs {
+        create("release") {
+            System.getenv("VX_KEYSTORE_PATH")?.let { path ->
+                storeFile = file(path)
+                storePassword = System.getenv("VX_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("VX_KEY_ALIAS") ?: "vxscribe"
+                keyPassword = System.getenv("VX_KEY_PASSWORD") ?: System.getenv("VX_KEYSTORE_PASSWORD")
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("release")
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -26,9 +46,7 @@ android {
 }
 
 dependencies {
-    implementation("androidx.core:core-ktx:1.15.0")
-    implementation("androidx.appcompat:appcompat:1.7.0")
-    implementation("androidx.webkit:webkit:1.12.1")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
+    implementation("androidx.work:work-runtime:2.9.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 }

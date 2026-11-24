@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use vx_core::{VxError, VxResult};
 
@@ -12,8 +12,13 @@ pub fn install_user_unit() -> VxResult<PathBuf> {
     let unit_dir = home.join(".config/systemd/user");
     fs::create_dir_all(&unit_dir)?;
     let unit_path = unit_dir.join("vxscribe.service");
+    fs::write(&unit_path, render_user_unit(&exe))?;
+    Ok(unit_path)
+}
 
-    let unit_body = format!(
+/// Quoted `ExecStart` so a binary path with spaces still works; `%` is systemd's specifier char.
+pub fn render_user_unit(exe: &Path) -> String {
+    format!(
         r#"[Unit]
 Description=Universal VXScribe — Botless Meeting Scribe Daemon
 After=graphical-session.target pipewire-pulse.service
@@ -21,16 +26,23 @@ Wants=pipewire-pulse.service
 
 [Service]
 Type=simple
-ExecStart={} serve
+ExecStart="{}" serve
 Restart=on-failure
 RestartSec=3
 
 [Install]
 WantedBy=default.target
 "#,
-        exe.display()
-    );
+        exe.display().to_string().replace('%', "%%")
+    )
+}
 
-    fs::write(&unit_path, unit_body)?;
-    Ok(unit_path)
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn unit_points_at_binary() {
+        let unit = super::render_user_unit(std::path::Path::new("/opt/vx 1/vxscribe"));
+        assert!(unit.contains("ExecStart=\"/opt/vx 1/vxscribe\" serve"));
+        assert!(unit.contains("WantedBy=default.target"));
+    }
 }

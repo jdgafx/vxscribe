@@ -1,17 +1,27 @@
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 
-use axum::extract::State;
+use axum::extract::multipart::Field;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{DefaultBodyLimit, Extension, Multipart, State};
 use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Json, Router, middleware};
+use chrono::Utc;
 use rust_embed::RustEmbed;
 use serde_json::json;
-use tower_http::cors::CorsLayer;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::broadcast::error::RecvError;
+use uuid::Uuid;
 use vx_audio::PulseRuntimeProbe;
-use vx_core::{AppConfig, AudioCapturer, Database, SecretStore, XdgPaths, discover_deepgram_api_key};
+use vx_core::{
+    AppConfig, AudioCapturer, AudioFormat, Database, MeetingRecord, MeetingStatus, SecretStore,
+    VxError, XdgPaths, discover_deepgram_api_key,
+};
 
-use crate::pairing;
+use crate::auth::{Caller, require_caller};
+use crate::{pairing, recording};
 
 #[derive(RustEmbed)]
 #[folder = "../../ui/"]
@@ -23,6 +33,8 @@ pub struct AppState {
     pub secrets: RwLock<SecretStore>,
     pub db: Database,
     pub capturer: Arc<dyn AudioCapturer>,
+    /// Serializes start/stop so two clicks (UI + tray) cannot race the capturer.
+    pub record_lock: tokio::sync::Mutex<()>,
 }
 
 impl AppState {
@@ -39,29 +51,104 @@ impl AppState {
             secrets: RwLock::new(secrets),
             db,
             capturer,
+            record_lock: tokio::sync::Mutex::new(()),
         }
     }
 }
 
-/// Core HTTP/WS router. Worker 4 expands all API endpoints (record/stop, WebSocket L/R meters,
-/// calendar events, provider settings + "Refresh to Newest", OAuth start/callback, meeting library,
-/// Android upload ingest, and QR device auth middleware).
+/// `VxError` -> HTTP status with a JSON `{ "error": ... }` body (fail-closed, never 200).
+pub enum ApiError {
+    Vx(VxError),
+    Forbidden(&'static str),
+}
+
+impl From<VxError> for ApiError {
+    fn from(err: VxError) -> Self {
+        Self::Vx(err)
+    }
+}
+
+impl From<std::io::Error> for ApiError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Vx(VxError::Io(err))
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let err = match self {
+            Self::Forbidden(msg) => {
+                return (StatusCode::FORBIDDEN, Json(json!({ "error": msg }))).into_response();
+            }
+            Self::Vx(err) => err,
+        };
+        let status = match &err {
+            VxError::NotImplemented { .. } => StatusCode::NOT_IMPLEMENTED,
+            VxError::InvalidInput(_) => StatusCode::BAD_REQUEST,
+            VxError::NotFound(_) => StatusCode::NOT_FOUND,
+            VxError::MissingCredential { .. } | VxError::Config(_) => {
+                StatusCode::PRECONDITION_FAILED
+            }
+            VxError::Auth { .. } | VxError::Provider { .. } | VxError::Cloud { .. } => {
+                StatusCode::BAD_GATEWAY
+            }
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        (status, Json(json!({ "error": err.to_string() }))).into_response()
+    }
+}
+
+type ApiResult<T> = Result<T, ApiError>;
+
+/// Phone call/voice recordings are small; 1 GiB leaves room for long meetings.
+const MAX_UPLOAD_BYTES: usize = 1 << 30;
+const UPLOAD_EXTENSIONS: &[&str] = &[
+    "flac", "wav", "ogg", "opus", "m4a", "mp4", "aac", "mp3", "amr", "3gp", "webm",
+];
+
+/// Routes under `/api` and `/ws` require a [`Caller`] (loopback owner or paired device).
+/// The UI shell and the APK download stay public so an unpaired phone can bootstrap.
 pub fn build_router(state: Arc<AppState>) -> Router {
-    Router::new()
+    let protected = Router::new()
         .route("/api/health", get(health_handler))
         .route("/api/meetings", get(list_meetings_handler))
+        .route("/api/record/start", post(record_start_handler))
+        .route("/api/record/stop", post(record_stop_handler))
         .route("/api/models", get(list_models_handler))
         .route("/api/models/refresh", post(refresh_models_handler))
         .route("/api/pairing/qr", post(create_pairing_qr_handler))
+        .route("/api/devices", get(list_devices_handler))
+        .route(
+            "/api/upload",
+            post(upload_handler).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
+        )
+        .route("/ws/levels", get(levels_ws_handler))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_caller,
+        ));
+
+    Router::new()
+        .merge(protected)
         .route("/download/vxscribe.apk", get(download_apk_handler))
         .fallback(static_ui_handler)
-        .layer(CorsLayer::permissive())
         .with_state(state)
 }
 
-async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+fn require_local_owner(caller: &Caller) -> ApiResult<()> {
+    match caller {
+        Caller::LocalOwner => Ok(()),
+        Caller::Device(_) => Err(ApiError::Forbidden(
+            "this action is only allowed from the desktop itself",
+        )),
+    }
+}
+
+async fn health_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+) -> impl IntoResponse {
     let active_session = state.capturer.active_session().await;
-    let audio_probe = PulseRuntimeProbe::probe();
     let deepgram_ready = state
         .secrets
         .read()
@@ -73,72 +160,192 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse
     Json(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
+        "caller": match caller { Caller::LocalOwner => "local", Caller::Device(_) => "device" },
         "recording_active": active_session.is_some(),
         "active_session_id": active_session,
         "deepgram_key_ready": deepgram_ready,
-        "audio_runtime": audio_probe,
+        "audio_runtime": PulseRuntimeProbe::probe(),
     }))
 }
 
-async fn list_meetings_handler(State(state): State<Arc<AppState>>) -> Response {
-    match state.db.list_meetings(100) {
-        Ok(meetings) => Json(meetings).into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.to_string() })),
-        )
-            .into_response(),
-    }
+async fn list_meetings_handler(
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Json<Vec<MeetingRecord>>> {
+    Ok(Json(state.db.list_meetings(100)?))
 }
 
-async fn list_models_handler(State(state): State<Arc<AppState>>) -> Response {
-    match state.db.list_cached_models(None) {
-        Ok(models) => Json(models).into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.to_string() })),
-        )
-            .into_response(),
-    }
+async fn record_start_handler(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
+    let session_id = recording::start_recording(&state).await?;
+    Ok(Json(json!({ "session_id": session_id })).into_response())
 }
 
-async fn refresh_models_handler(State(state): State<Arc<AppState>>) -> Response {
-    let secrets = match state.secrets.read() {
-        Ok(guard) => guard.clone(),
-        Err(_) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "secret store lock poisoned" })),
-            )
-                .into_response();
-        }
-    };
-    let manager = vx_providers::ProviderCatalogManager::new();
-    match manager.refresh_all_configured(&state.db, &secrets).await {
-        Ok(reports) => Json(reports).into_response(),
-        Err(err) => (
-            StatusCode::NOT_IMPLEMENTED,
-            Json(json!({ "error": err.to_string() })),
-        )
-            .into_response(),
-    }
+async fn record_stop_handler(State(state): State<Arc<AppState>>) -> ApiResult<Json<MeetingRecord>> {
+    Ok(Json(recording::stop_recording(&state).await?))
 }
 
-async fn create_pairing_qr_handler(State(state): State<Arc<AppState>>) -> Response {
-    let base_url = state
-        .config
+async fn list_models_handler(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
+    Ok(Json(state.db.list_cached_models(None)?).into_response())
+}
+
+async fn refresh_models_handler(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
+    let secrets = state
+        .secrets
         .read()
-        .ok()
-        .and_then(|c| c.external_base_url.clone().or_else(|| Some(format!("http://{}", c.bind_addr))))
-        .unwrap_or_else(|| "http://127.0.0.1:47821".to_string());
+        .map_err(|_| VxError::Config("secret store lock poisoned".into()))?
+        .clone();
+    let manager = vx_providers::ProviderCatalogManager::new();
+    let reports = manager.refresh_all_configured(&state.db, &secrets).await?;
+    Ok(Json(reports).into_response())
+}
 
-    match pairing::issue_device_pairing(&state.db, "Android Companion", "android", &base_url) {
-        Ok(bundle) => Json(bundle).into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.to_string() })),
-        )
-            .into_response(),
+async fn create_pairing_qr_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+) -> ApiResult<Json<pairing::PairingBundle>> {
+    require_local_owner(&caller)?;
+    let base_url = {
+        let config = state
+            .config
+            .read()
+            .map_err(|_| VxError::Config("config lock poisoned".into()))?;
+        pairing::pairing_base_url(&config)?
+    };
+    Ok(Json(pairing::issue_device_pairing(
+        &state.db,
+        "Android Companion",
+        "android",
+        &base_url,
+    )?))
+}
+
+async fn list_devices_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+) -> ApiResult<Response> {
+    require_local_owner(&caller)?;
+    let devices: Vec<_> = state
+        .db
+        .list_paired_devices()?
+        .into_iter()
+        .map(|d| {
+            json!({
+                "id": d.id, "device_name": d.device_name, "platform": d.platform,
+                "created_at": d.created_at, "last_seen_at": d.last_seen_at, "revoked_at": d.revoked_at,
+            })
+        })
+        .collect();
+    Ok(Json(devices).into_response())
+}
+
+/// Multipart `file` field from the Android watcher/recorder (or desktop drag-drop). The stored
+/// name is server-generated; the client filename is only used for its extension and a title.
+async fn upload_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    mut multipart: Multipart,
+) -> ApiResult<Json<MeetingRecord>> {
+    let bad = |e: axum::extract::multipart::MultipartError| VxError::InvalidInput(e.to_string());
+    while let Some(field) = multipart.next_field().await.map_err(bad)? {
+        if field.name() != Some("file") {
+            continue;
+        }
+        let file_name = field.file_name().unwrap_or_default().to_string();
+        let ext = Path::new(&file_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .filter(|e| UPLOAD_EXTENSIONS.contains(&e.as_str()))
+            .ok_or_else(|| {
+                VxError::InvalidInput(format!("unsupported audio file {file_name:?}"))
+            })?;
+
+        let id = Uuid::new_v4();
+        tokio::fs::create_dir_all(&state.paths.recordings_dir).await?;
+        let path = state.paths.recordings_dir.join(format!("{id}.{ext}"));
+        let byte_size = match write_field(field, &path).await {
+            Ok(0) => Err(VxError::InvalidInput("uploaded file is empty".into()).into()),
+            other => other,
+        };
+        let byte_size = match byte_size {
+            Ok(n) => n,
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&path).await;
+                return Err(err);
+            }
+        };
+
+        let source = match &caller {
+            Caller::LocalOwner => "upload".to_string(),
+            Caller::Device(d) => format!("{}:{}", d.platform, d.device_name),
+        };
+        let stem = Path::new(&file_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Uploaded recording");
+        let title: String = stem.chars().filter(|c| !c.is_control()).take(120).collect();
+        let profile = state
+            .config
+            .read()
+            .map_err(|_| VxError::Config("config lock poisoned".into()))?
+            .default_profile;
+
+        let now = Utc::now();
+        let mut meeting = recording::new_meeting(id, title, source, profile, now);
+        meeting.status = MeetingStatus::Captured;
+        meeting.audio_path = Some(path);
+        meeting.audio_format = match ext.as_str() {
+            "flac" => Some(AudioFormat::Flac),
+            "wav" => Some(AudioFormat::Wav),
+            "ogg" | "opus" => Some(AudioFormat::OggOpus),
+            _ => None,
+        };
+        meeting.ended_at = Some(now);
+        state.db.upsert_meeting(&meeting)?;
+        recording::enqueue_transcribe(&state.db, id)?;
+        tracing::info!(meeting_id = %id, byte_size, "ingested uploaded recording");
+        return Ok(Json(meeting));
+    }
+    Err(VxError::InvalidInput("multipart field `file` missing".into()).into())
+}
+
+async fn write_field(mut field: Field<'_>, path: &Path) -> ApiResult<u64> {
+    let mut file = tokio::fs::File::create(path).await?;
+    let mut written = 0u64;
+    while let Some(chunk) = field
+        .chunk()
+        .await
+        .map_err(|e| VxError::InvalidInput(e.to_string()))?
+    {
+        file.write_all(&chunk).await?;
+        written += chunk.len() as u64;
+    }
+    file.sync_all().await?;
+    Ok(written)
+}
+
+async fn levels_ws_handler(State(state): State<Arc<AppState>>, ws: WebSocketUpgrade) -> Response {
+    ws.on_upgrade(move |socket| stream_levels(state, socket))
+}
+
+async fn stream_levels(state: Arc<AppState>, mut socket: WebSocket) {
+    let mut levels = state.capturer.subscribe_levels();
+    loop {
+        tokio::select! {
+            incoming = socket.recv() => match incoming {
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(_)) => {}
+            },
+            level = levels.recv() => match level {
+                Ok(level) => {
+                    let Ok(text) = serde_json::to_string(&level) else { continue };
+                    if socket.send(Message::Text(text.into())).await.is_err() {
+                        break;
+                    }
+                }
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => break,
+            },
+        }
     }
 }
 
@@ -168,10 +375,7 @@ async fn download_apk_handler(State(state): State<Arc<AppState>>) -> Response {
             .into_response(),
         Err(_) => (
             StatusCode::NOT_FOUND,
-            Json(json!({
-                "error": "vxscribe.apk not built yet",
-                "expected_path": apk_path,
-            })),
+            Json(json!({ "error": "vxscribe.apk not built yet; see android/README.md" })),
         )
             .into_response(),
     }
@@ -179,6 +383,13 @@ async fn download_apk_handler(State(state): State<Arc<AppState>>) -> Response {
 
 async fn static_ui_handler(uri: Uri) -> Response {
     let raw_path = uri.path().trim_start_matches('/');
+    if raw_path.starts_with("api/") || raw_path.starts_with("ws/") {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "unknown endpoint" })),
+        )
+            .into_response();
+    }
     let path = if raw_path.is_empty() {
         "index.html"
     } else {
@@ -205,4 +416,197 @@ async fn static_ui_handler(uri: Uri) -> Response {
     }
 
     (StatusCode::NOT_FOUND, "UI assets missing").into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+    use std::path::PathBuf;
+
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+
+    async fn spawn_app() -> (SocketAddr, Arc<AppState>, PathBuf) {
+        let root = std::env::temp_dir().join(format!("vx-app-test-{}", Uuid::new_v4()));
+        let paths = XdgPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            state_dir: root.join("state"),
+            recordings_dir: root.join("data/recordings"),
+            config_file: root.join("config/config.json"),
+            secrets_file: root.join("config/secrets.json"),
+            db_file: root.join("data/vxscribe.db"),
+        };
+        let state = Arc::new(AppState::new(
+            paths,
+            AppConfig::default(),
+            SecretStore::default(),
+            Database::open_in_memory().unwrap(),
+            Arc::new(vx_audio::NativeAudioCapturer::new()),
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (addr, state, root)
+    }
+
+    async fn send(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        headers: &str,
+        body: &[u8],
+    ) -> (u16, String) {
+        let mut raw = format!(
+            "{method} {path} HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n",
+            body.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(body);
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(&raw).await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        (text[9..12].parse().unwrap(), text)
+    }
+
+    const LOCAL: &str = "Host: 127.0.0.1:47821\r\n";
+    const REMOTE: &str = "Host: cgdarkstar-ws.example.ts.net\r\n";
+
+    fn multipart(file_name: &str, bytes: &[u8]) -> (String, Vec<u8>) {
+        let mut body = format!(
+            "--XBOUNDARY\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{file_name}\"\r\n\
+             Content-Type: application/octet-stream\r\n\r\n"
+        )
+        .into_bytes();
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(b"\r\n--XBOUNDARY--\r\n");
+        (
+            "Content-Type: multipart/form-data; boundary=XBOUNDARY\r\n".into(),
+            body,
+        )
+    }
+
+    #[tokio::test]
+    async fn ui_is_public_and_api_is_gated() {
+        let (addr, _state, root) = spawn_app().await;
+
+        let (status, body) = send(addr, "GET", "/", REMOTE, b"").await;
+        assert_eq!(status, 200);
+        assert!(body.contains("Universal VXScribe"));
+
+        let (status, body) = send(addr, "GET", "/api/health", LOCAL, b"").await;
+        assert_eq!(status, 200);
+        assert!(body.contains("\"caller\":\"local\""));
+
+        assert_eq!(send(addr, "GET", "/api/health", REMOTE, b"").await.0, 401);
+        let csrf = format!("{LOCAL}Origin: https://evil.example\r\n");
+        assert_eq!(
+            send(addr, "POST", "/api/record/start", &csrf, b"").await.0,
+            401
+        );
+        let proxied = format!("{LOCAL}X-Forwarded-For: 100.117.229.103\r\n");
+        assert_eq!(
+            send(addr, "GET", "/api/meetings", &proxied, b"").await.0,
+            401
+        );
+        assert_eq!(send(addr, "GET", "/ws/levels", REMOTE, b"").await.0, 401);
+        assert_eq!(send(addr, "GET", "/api/nope", LOCAL, b"").await.0, 404);
+
+        // Fail closed: vx-audio capture is not implemented in this tree, no active session to stop,
+        // and pairing refuses to embed the loopback bind address.
+        assert_eq!(
+            send(addr, "POST", "/api/record/start", LOCAL, b"").await.0,
+            501
+        );
+        assert_eq!(
+            send(addr, "POST", "/api/record/stop", LOCAL, b"").await.0,
+            400
+        );
+        assert_eq!(
+            send(addr, "POST", "/api/pairing/qr", LOCAL, b"").await.0,
+            412
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn paired_device_can_upload_but_not_pair() {
+        let (addr, state, root) = spawn_app().await;
+        let bundle = pairing::issue_device_pairing(
+            &state.db,
+            "Test Phone",
+            "android",
+            "http://100.118.93.48:47821",
+        )
+        .unwrap();
+        let data = bundle
+            .pairing_uri
+            .strip_prefix("vxscribe://pair?data=")
+            .unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(data).unwrap()).unwrap();
+        let token = payload["token"].as_str().unwrap();
+        let auth = format!("{REMOTE}Authorization: Bearer {token}\r\n");
+
+        let (status, body) = send(addr, "GET", "/api/health", &auth, b"").await;
+        assert_eq!(status, 200);
+        assert!(body.contains("\"caller\":\"device\""));
+        assert_eq!(
+            send(addr, "POST", "/api/pairing/qr", &auth, b"").await.0,
+            403
+        );
+        assert_eq!(send(addr, "GET", "/api/devices", &auth, b"").await.0, 403);
+        let bad = format!("{REMOTE}Authorization: Bearer not-a-real-token\r\n");
+        assert_eq!(send(addr, "GET", "/api/health", &bad, b"").await.0, 401);
+
+        let (ct, body) = multipart("../../etc/evil.exe", b"MZ");
+        assert_eq!(
+            send(addr, "POST", "/api/upload", &format!("{auth}{ct}"), &body)
+                .await
+                .0,
+            400
+        );
+        let (ct, body) = multipart("Call with Bob.m4a", b"");
+        assert_eq!(
+            send(addr, "POST", "/api/upload", &format!("{auth}{ct}"), &body)
+                .await
+                .0,
+            400
+        );
+        let leftovers = std::fs::read_dir(&state.paths.recordings_dir).map_or(0, |d| d.count());
+        assert_eq!(leftovers, 0, "rejected uploads must not leave files behind");
+
+        let audio = vec![7u8; 300_000];
+        let (ct, body) = multipart("Call with Bob.m4a", &audio);
+        let (status, text) = send(addr, "POST", "/api/upload", &format!("{auth}{ct}"), &body).await;
+        assert_eq!(status, 200, "{text}");
+
+        let meetings = state.db.list_meetings(10).unwrap();
+        assert_eq!(meetings.len(), 1);
+        let m = &meetings[0];
+        assert_eq!(m.title, "Call with Bob");
+        assert_eq!(m.source, "android:Test Phone");
+        assert_eq!(m.status, MeetingStatus::Captured);
+        let stored = m.audio_path.as_ref().unwrap();
+        assert!(stored.starts_with(&state.paths.recordings_dir));
+        assert_eq!(
+            stored.file_name().unwrap().to_str().unwrap(),
+            format!("{}.m4a", m.id)
+        );
+        assert_eq!(std::fs::read(stored).unwrap(), audio);
+        let job = state
+            .db
+            .claim_next_job()
+            .unwrap()
+            .expect("transcribe job queued");
+        assert_eq!(job.meeting_id, Some(m.id));
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
