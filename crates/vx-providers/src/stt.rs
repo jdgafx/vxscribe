@@ -467,35 +467,35 @@ fn parse_deepgram_response(
     if segments.is_empty() {
         segments = deepgram_word_segments(results, layout);
     }
-    if segments.is_empty() {
-        if let Some(channels) = results.get("channels").and_then(Value::as_array) {
-            for (channel_idx, channel) in channels.iter().enumerate() {
-                let Some(alt) = channel.pointer("/alternatives/0") else {
-                    continue;
-                };
-                let text = string_at(alt, "transcript")
-                    .unwrap_or_default()
-                    .trim()
-                    .to_owned();
-                if text.is_empty() {
-                    continue;
-                }
-                segments.push(TranscriptSegment {
-                    index: segments.len(),
-                    start_sec: 0.0,
-                    end_sec: number_at(&value, "metadata.duration").unwrap_or(0.0),
-                    channel: (layout == ChannelLayout::StereoMicLeftMonitorRight)
-                        .then_some(channel_idx as u8),
-                    speaker_id: if layout == ChannelLayout::StereoMicLeftMonitorRight {
-                        format!("Channel {channel_idx}")
-                    } else {
-                        "Speaker 0".to_owned()
-                    },
-                    speaker_name: None,
-                    text,
-                    confidence: number_at(alt, "confidence").map(|n| n as f32),
-                });
+    if segments.is_empty()
+        && let Some(channels) = results.get("channels").and_then(Value::as_array)
+    {
+        for (channel_idx, channel) in channels.iter().enumerate() {
+            let Some(alt) = channel.pointer("/alternatives/0") else {
+                continue;
+            };
+            let text = string_at(alt, "transcript")
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            if text.is_empty() {
+                continue;
             }
+            segments.push(TranscriptSegment {
+                index: segments.len(),
+                start_sec: 0.0,
+                end_sec: number_at(&value, "metadata.duration").unwrap_or(0.0),
+                channel: (layout == ChannelLayout::StereoMicLeftMonitorRight)
+                    .then_some(channel_idx as u8),
+                speaker_id: if layout == ChannelLayout::StereoMicLeftMonitorRight {
+                    format!("Channel {channel_idx}")
+                } else {
+                    "Speaker 0".to_owned()
+                },
+                speaker_name: None,
+                text,
+                confidence: number_at(alt, "confidence").map(|n| n as f32),
+            });
         }
     }
     if segments.is_empty() {
@@ -701,27 +701,27 @@ fn parse_assemblyai_response(
             });
         }
     }
-    if segments.is_empty() {
-        if let Some(words) = value.get("words").and_then(Value::as_array) {
-            for word in words {
-                let text = string_at(word, "text").unwrap_or_default();
-                if text.is_empty() {
-                    continue;
-                }
-                let start = number_at(word, "start").unwrap_or(0.0);
-                let end = number_at(word, "end").unwrap_or(start);
-                let speaker = string_at(word, "speaker").unwrap_or("A");
-                segments.push(TranscriptSegment {
-                    index: segments.len(),
-                    start_sec: start / 1000.0,
-                    end_sec: end / 1000.0,
-                    channel: stereo.then_some(0),
-                    speaker_id: format!("Speaker {speaker}"),
-                    speaker_name: None,
-                    text: text.to_owned(),
-                    confidence: number_at(word, "confidence").map(|n| n as f32),
-                });
+    if segments.is_empty()
+        && let Some(words) = value.get("words").and_then(Value::as_array)
+    {
+        for word in words {
+            let text = string_at(word, "text").unwrap_or_default();
+            if text.is_empty() {
+                continue;
             }
+            let start = number_at(word, "start").unwrap_or(0.0);
+            let end = number_at(word, "end").unwrap_or(start);
+            let speaker = string_at(word, "speaker").unwrap_or("A");
+            segments.push(TranscriptSegment {
+                index: segments.len(),
+                start_sec: start / 1000.0,
+                end_sec: end / 1000.0,
+                channel: stereo.then_some(0),
+                speaker_id: format!("Speaker {speaker}"),
+                speaker_name: None,
+                text: text.to_owned(),
+                confidence: number_at(word, "confidence").map(|n| n as f32),
+            });
         }
     }
     if segments.is_empty() {

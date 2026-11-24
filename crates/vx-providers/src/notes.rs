@@ -92,7 +92,7 @@ pub(crate) fn notes_request(
                 role: "user".to_owned(),
                 content: format!(
                     "Create meeting notes from this context. Preserve uncertainty instead of guessing.\n{}",
-                    context.to_string()
+                    context
                 ),
             },
         ],
@@ -396,6 +396,7 @@ fn normalize_person_name(name: &str) -> String {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_summary(
     title: &str,
     summary: &str,

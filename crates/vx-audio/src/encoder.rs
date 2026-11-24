@@ -56,7 +56,7 @@ pub fn encode_interleaved_i16(
             "sample_rate and channels must be non-zero".into(),
         ));
     }
-    if samples.len() % usize::from(channels) != 0 {
+    if !samples.len().is_multiple_of(usize::from(channels)) {
         return Err(VxError::Encode(
             "interleaved sample buffer length is not a multiple of channels".into(),
         ));
@@ -92,7 +92,7 @@ impl WavEncoder {
 
 impl AudioEncoder for WavEncoder {
     fn write_interleaved_i16(&mut self, samples: &[i16]) -> VxResult<()> {
-        if samples.len() % self.channels != 0 {
+        if !samples.len().is_multiple_of(self.channels) {
             return Err(VxError::Encode(
                 "PCM write is not aligned to WAV channels".into(),
             ));
@@ -183,7 +183,7 @@ impl FlacEncoder {
     }
 
     fn encode_frame(&mut self, pcm: &[i16]) -> VxResult<()> {
-        if pcm.len() % self.channels != 0 || pcm.len() > self.block_size * self.channels {
+        if !pcm.len().is_multiple_of(self.channels) || pcm.len() > self.block_size * self.channels {
             return Err(VxError::Encode(
                 "internal FLAC frame has invalid channel alignment or size".into(),
             ));
@@ -259,7 +259,7 @@ impl FlacEncoder {
 
 impl AudioEncoder for FlacEncoder {
     fn write_interleaved_i16(&mut self, samples: &[i16]) -> VxResult<()> {
-        if samples.len() % self.channels != 0 {
+        if !samples.len().is_multiple_of(self.channels) {
             return Err(VxError::Encode(
                 "PCM write is not aligned to FLAC channels".into(),
             ));
@@ -480,7 +480,7 @@ impl OpusEncoder {
 
 impl AudioEncoder for OpusEncoder {
     fn write_interleaved_i16(&mut self, samples: &[i16]) -> VxResult<()> {
-        if samples.len() % self.channels != 0 {
+        if !samples.len().is_multiple_of(self.channels) {
             return Err(VxError::Encode(
                 "PCM write is not aligned to Opus channels".into(),
             ));
@@ -534,7 +534,7 @@ impl Drop for OpusEncoder {
 /// True when the captured right channel is below an audible RMS threshold throughout.
 #[cfg(test)]
 fn right_channel_is_silent(interleaved_stereo: &[i16]) -> bool {
-    if interleaved_stereo.len() % 2 != 0 || interleaved_stereo.is_empty() {
+    if !interleaved_stereo.len().is_multiple_of(2) || interleaved_stereo.is_empty() {
         return true;
     }
     let mut sum_sq = 0.0f64;

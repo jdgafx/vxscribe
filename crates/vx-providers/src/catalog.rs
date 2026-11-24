@@ -503,6 +503,7 @@ fn assemblyai_models_at(fetched_at: DateTime<Utc>) -> Vec<ModelCatalogEntry> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn entry(
     vendor: ProviderVendor,
     model_id: &str,

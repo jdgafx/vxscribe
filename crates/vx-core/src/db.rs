@@ -143,7 +143,10 @@ impl Database {
 
     pub fn upsert_meeting(&self, m: &MeetingRecord) -> VxResult<()> {
         let conn = self.lock_conn()?;
-        let audio_path = m.audio_path.as_ref().map(|p| p.to_string_lossy().into_owned());
+        let audio_path = m
+            .audio_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
         let audio_format = m.audio_format.map(|f| f.extension().to_string());
         conn.execute(
             r#"
@@ -518,12 +521,15 @@ impl Database {
 fn parse_dt(s: String) -> rusqlite::Result<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(&s)
         .map(|dt| dt.with_timezone(&Utc))
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e)))
+        .map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+        })
 }
 
 fn parse_uuid(s: String) -> rusqlite::Result<Uuid> {
-    Uuid::parse_str(&s)
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e)))
+    Uuid::parse_str(&s).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+    })
 }
 
 fn parse_profile(s: &str) -> AccountProfile {

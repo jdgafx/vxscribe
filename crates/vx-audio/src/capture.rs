@@ -284,6 +284,7 @@ fn resolve_source(
     Ok(name)
 }
 
+#[allow(clippy::too_many_arguments)] // thread entry point; args are the moved capture state
 fn capture_worker(
     config: CaptureConfig,
     audio_path: PathBuf,
@@ -310,6 +311,7 @@ fn capture_worker(
     result
 }
 
+#[allow(clippy::too_many_arguments)] // thread entry point; args are the moved capture state
 fn capture_worker_inner(
     config: &CaptureConfig,
     audio_path: &PathBuf,
@@ -412,7 +414,7 @@ fn capture_worker_inner(
                     &config.session_id,
                 )?;
                 next_tick += 1;
-                if next_tick % SYNC_INTERVAL_TICKS == 0 {
+                if next_tick.is_multiple_of(SYNC_INTERVAL_TICKS) {
                     raw_file.flush()?;
                     raw_file.sync_data()?;
                 }
@@ -553,7 +555,7 @@ fn reader_loop(
         match stream.read(&mut bytes) {
             Ok(()) => {
                 let mut samples = Vec::with_capacity(FRAMES_PER_CHUNK);
-                for pair in bytes.chunks_exact(2) {
+                for pair in bytes.as_chunks::<2>().0 {
                     samples.push(i16::from_le_bytes([pair[0], pair[1]]));
                 }
                 let completion_ms = capture_start.elapsed().as_millis() as u64;
@@ -586,15 +588,15 @@ fn reader_loop(
                             .map_err(|error| error.to_string())
                             .and_then(|snapshot| resolve_source(&snapshot, channel, None))
                     };
-                    if let Ok(next_source) = target {
-                        if let Ok(next_stream) = lib.open_record_stream(&next_source, stream_name) {
-                            source = next_source.clone();
-                            let _ = message_tx.try_send(CaptureMessage::Reconnected {
-                                channel,
-                                source: next_source,
-                            });
-                            connected = Some(next_stream);
-                        }
+                    if let Ok(next_source) = target
+                        && let Ok(next_stream) = lib.open_record_stream(&next_source, stream_name)
+                    {
+                        source = next_source.clone();
+                        let _ = message_tx.try_send(CaptureMessage::Reconnected {
+                            channel,
+                            source: next_source,
+                        });
+                        connected = Some(next_stream);
                     }
                 }
                 let Some(next_stream) = connected else {
@@ -723,7 +725,7 @@ fn scan_right_channel_silence(path: &PathBuf) -> VxResult<bool> {
         combined.extend_from_slice(&carry);
         combined.extend_from_slice(&bytes[..read]);
         let complete = combined.len() / 4 * 4;
-        for frame in combined[..complete].chunks_exact(4) {
+        for frame in combined[..complete].as_chunks::<4>().0 {
             let value = i16::from_le_bytes([frame[2], frame[3]]);
             sum_sq += (f64::from(value) / 32768.0).powi(2);
             count += 1;
@@ -782,13 +784,15 @@ fn finalize_raw_capture(
         carry.clear();
         carry.extend_from_slice(&block[frame_bytes..]);
         let mut samples = Vec::with_capacity(frame_bytes / 2);
-        for frame in block[..frame_bytes].chunks_exact(4) {
+        for frame in block[..frame_bytes].as_chunks::<4>().0 {
             samples.push(i16::from_le_bytes([frame[0], frame[1]]));
             samples.push(i16::from_le_bytes([frame[2], frame[3]]));
         }
         let output = if channels == 1 {
             samples
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| pair[0])
                 .collect::<Vec<_>>()
         } else {
