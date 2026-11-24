@@ -1,23 +1,49 @@
+//! Pure in-process streaming audio encoders.
+
+use std::ffi::c_void;
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use flacenc::bitsink::ByteSink;
-use flacenc::component::BitRepr;
+use flacenc::component::{BitRepr, Stream, StreamInfo};
 use flacenc::error::Verify;
+use flacenc::source::{Context, Fill, FrameBuf};
+use libloading::Library;
 use vx_core::{AudioFormat, VxError, VxResult};
 
-/// Streaming or buffered in-process audio encoder trait for `vx-audio`.
+/// Streaming in-process encoder for interleaved signed 16-bit PCM.
 pub trait AudioEncoder: Send {
     fn write_interleaved_i16(&mut self, samples: &[i16]) -> VxResult<()>;
     fn finish(self: Box<Self>) -> VxResult<u64>;
 }
 
-/// Pure-Rust in-process encoder for interleaved 16-bit PCM samples.
-///
-/// - `AudioFormat::Wav`: pure-Rust `hound`.
-/// - `AudioFormat::Flac`: pure-Rust `flacenc`.
-/// - `AudioFormat::OggOpus`: pure-Rust `ogg` container + runtime `libopus.so.0` (Worker 1).
+/// Construct a streaming encoder. The output file is created immediately and can be fed
+/// bounded-size PCM chunks for the duration of a recording.
+pub fn create_audio_encoder(
+    path: &Path,
+    format: AudioFormat,
+    sample_rate: u32,
+    channels: u16,
+) -> VxResult<Box<dyn AudioEncoder>> {
+    if channels == 0 || sample_rate == 0 {
+        return Err(VxError::Encode(
+            "sample_rate and channels must be non-zero".into(),
+        ));
+    }
+    if !matches!(channels, 1 | 2) {
+        return Err(VxError::Encode(
+            "audio encoders support one or two channels".into(),
+        ));
+    }
+    match format {
+        AudioFormat::Wav => Ok(Box::new(WavEncoder::new(path, sample_rate, channels)?)),
+        AudioFormat::Flac => Ok(Box::new(FlacEncoder::new(path, sample_rate, channels)?)),
+        AudioFormat::OggOpus => Ok(Box::new(OpusEncoder::new(path, sample_rate, channels)?)),
+    }
+}
+
+/// Encode one interleaved PCM slice to a complete file without spawning a process.
 pub fn encode_interleaved_i16(
     path: &Path,
     format: AudioFormat,
@@ -30,66 +56,629 @@ pub fn encode_interleaved_i16(
             "sample_rate and channels must be non-zero".into(),
         ));
     }
-    if samples.len() % (channels as usize) != 0 {
+    if samples.len() % usize::from(channels) != 0 {
         return Err(VxError::Encode(
             "interleaved sample buffer length is not a multiple of channels".into(),
         ));
     }
+    let mut encoder = create_audio_encoder(path, format, sample_rate, channels)?;
+    encoder.write_interleaved_i16(samples)?;
+    encoder.finish()
+}
 
-    match format {
-        AudioFormat::Wav => encode_wav(path, sample_rate, channels, samples),
-        AudioFormat::Flac => encode_flac(path, sample_rate, channels, samples),
-        AudioFormat::OggOpus => {
-            let _ = ogg::writing::PacketWriter::new(Vec::<u8>::new());
-            Err(VxError::NotImplemented {
-                subsystem: "vx-audio",
-                feature: "OggOpus encoding via ogg + dlopen libopus.so.0 (Worker 1)",
+struct WavEncoder {
+    writer: Option<hound::WavWriter<BufWriter<File>>>,
+    path: std::path::PathBuf,
+    channels: usize,
+}
+
+impl WavEncoder {
+    fn new(path: &Path, sample_rate: u32, channels: u16) -> VxResult<Self> {
+        let spec = hound::WavSpec {
+            channels,
+            sample_rate,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let writer = hound::WavWriter::create(path, spec)
+            .map_err(|e| VxError::Encode(format!("WAV create failed: {e}")))?;
+        Ok(Self {
+            writer: Some(writer),
+            path: path.to_path_buf(),
+            channels: channels as usize,
+        })
+    }
+}
+
+impl AudioEncoder for WavEncoder {
+    fn write_interleaved_i16(&mut self, samples: &[i16]) -> VxResult<()> {
+        if samples.len() % self.channels != 0 {
+            return Err(VxError::Encode(
+                "PCM write is not aligned to WAV channels".into(),
+            ));
+        }
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| VxError::Encode("WAV encoder is already finalized".into()))?;
+        for &sample in samples {
+            writer
+                .write_sample(sample)
+                .map_err(|e| VxError::Encode(format!("WAV write failed: {e}")))?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self: Box<Self>) -> VxResult<u64> {
+        self.writer
+            .take()
+            .ok_or_else(|| VxError::Encode("WAV encoder is already finalized".into()))?
+            .finalize()
+            .map_err(|e| VxError::Encode(format!("WAV finalize failed: {e}")))?;
+        Ok(std::fs::metadata(&self.path)?.len())
+    }
+}
+
+struct FlacEncoder {
+    file: File,
+    path: std::path::PathBuf,
+    channels: usize,
+    block_size: usize,
+    frame_number: usize,
+    stream_info: StreamInfo,
+    config: flacenc::error::Verified<flacenc::config::Encoder>,
+    frame_buffer: FrameBuf,
+    context: Context,
+    pending: Vec<i16>,
+    samples_written: usize,
+    min_block: usize,
+    max_block: usize,
+    min_frame_bytes: usize,
+    max_frame_bytes: usize,
+}
+
+impl FlacEncoder {
+    fn new(path: &Path, sample_rate: u32, channels: u16) -> VxResult<Self> {
+        let sample_rate_usize = usize::try_from(sample_rate)
+            .map_err(|_| VxError::Encode("sample rate is out of range".into()))?;
+        let channels_usize = usize::from(channels);
+        let config = flacenc::config::Encoder::default()
+            .into_verified()
+            .map_err(|(_, e)| VxError::Encode(format!("invalid FLAC encoder config: {e:?}")))?;
+        let block_size = config.block_size;
+        let mut stream_info = StreamInfo::new(sample_rate_usize, channels_usize, 16)
+            .map_err(|e| VxError::Encode(format!("invalid FLAC stream parameters: {e:?}")))?;
+        stream_info
+            .set_block_sizes(block_size, block_size)
+            .map_err(|e| VxError::Encode(format!("invalid FLAC block size: {e:?}")))?;
+        stream_info
+            .set_frame_sizes(0, 0)
+            .map_err(|e| VxError::Encode(format!("invalid FLAC frame size range: {e:?}")))?;
+        let mut file = File::create(path)?;
+        let mut header_sink = ByteSink::new();
+        Stream::with_stream_info(stream_info.clone())
+            .write(&mut header_sink)
+            .map_err(|e| VxError::Encode(format!("FLAC header serialization failed: {e:?}")))?;
+        file.write_all(header_sink.as_slice())?;
+        file.flush()?;
+        Ok(Self {
+            file,
+            path: path.to_path_buf(),
+            channels: channels_usize,
+            block_size,
+            frame_number: 0,
+            stream_info,
+            config,
+            frame_buffer: FrameBuf::with_size(channels_usize, block_size).map_err(|e| {
+                VxError::Encode(format!("FLAC frame buffer creation failed: {e:?}"))
+            })?,
+            context: Context::new(16, channels_usize),
+            pending: Vec::with_capacity(block_size.saturating_mul(channels_usize)),
+            samples_written: 0,
+            min_block: usize::MAX,
+            max_block: 0,
+            min_frame_bytes: usize::MAX,
+            max_frame_bytes: 0,
+        })
+    }
+
+    fn encode_frame(&mut self, pcm: &[i16]) -> VxResult<()> {
+        if pcm.len() % self.channels != 0 || pcm.len() > self.block_size * self.channels {
+            return Err(VxError::Encode(
+                "internal FLAC frame has invalid channel alignment or size".into(),
+            ));
+        }
+        let frame_samples = pcm.len() / self.channels;
+        let mut i32_samples: Vec<i32> = pcm.iter().map(|sample| i32::from(*sample)).collect();
+        if frame_samples < 16 {
+            i32_samples.resize(16 * self.channels, 0);
+        }
+        self.context
+            .fill_interleaved(&i32_samples[..pcm.len()])
+            .map_err(|e| VxError::Encode(format!("FLAC checksum update failed: {e:?}")))?;
+        self.frame_buffer
+            .fill_interleaved(&i32_samples)
+            .map_err(|e| VxError::Encode(format!("FLAC frame buffer update failed: {e:?}")))?;
+        let frame_info = self.stream_info.clone();
+        let frame = flacenc::encode_fixed_size_frame(
+            &self.config,
+            &self.frame_buffer,
+            self.frame_number,
+            &frame_info,
+        )
+        .map_err(|e| VxError::Encode(format!("FLAC frame encode failed: {e:?}")))?;
+        let mut sink = ByteSink::new();
+        frame
+            .write(&mut sink)
+            .map_err(|e| VxError::Encode(format!("FLAC frame serialization failed: {e:?}")))?;
+        self.file.write_all(sink.as_slice())?;
+        self.min_block = self.min_block.min(frame_samples.max(16));
+        self.max_block = self.max_block.max(frame_samples.max(16));
+        self.min_frame_bytes = self.min_frame_bytes.min(sink.as_slice().len());
+        self.max_frame_bytes = self.max_frame_bytes.max(sink.as_slice().len());
+        self.samples_written += frame_samples;
+        self.frame_number += 1;
+        Ok(())
+    }
+
+    fn rewrite_header(&mut self) -> VxResult<()> {
+        if self.frame_number > 0 {
+            self.stream_info
+                .set_block_sizes(self.min_block, self.max_block)
+                .map_err(|e| {
+                    VxError::Encode(format!("FLAC block statistics update failed: {e:?}"))
+                })?;
+            self.stream_info
+                .set_frame_sizes(self.min_frame_bytes, self.max_frame_bytes)
+                .map_err(|e| {
+                    VxError::Encode(format!("FLAC frame statistics update failed: {e:?}"))
+                })?;
+        }
+        self.stream_info.set_total_samples(self.samples_written);
+        self.stream_info.set_md5_digest(&self.context.md5_digest());
+        let mut sink = ByteSink::new();
+        Stream::with_stream_info(self.stream_info.clone())
+            .write(&mut sink)
+            .map_err(|e| {
+                VxError::Encode(format!("FLAC final header serialization failed: {e:?}"))
+            })?;
+        let bytes = sink.as_slice();
+        if bytes.len() != 42 {
+            return Err(VxError::Encode(format!(
+                "unexpected FLAC header size: {}",
+                bytes.len()
+            )));
+        }
+        self.file.seek(SeekFrom::Start(0))?;
+        self.file.write_all(bytes)?;
+        self.file.flush()?;
+        self.file.sync_all()?;
+        Ok(())
+    }
+}
+
+impl AudioEncoder for FlacEncoder {
+    fn write_interleaved_i16(&mut self, samples: &[i16]) -> VxResult<()> {
+        if samples.len() % self.channels != 0 {
+            return Err(VxError::Encode(
+                "PCM write is not aligned to FLAC channels".into(),
+            ));
+        }
+        self.pending.extend_from_slice(samples);
+        let full_frame = self.block_size * self.channels;
+        while self.pending.len() >= full_frame {
+            let frame: Vec<i16> = self.pending[..full_frame].to_vec();
+            self.encode_frame(&frame)?;
+            self.pending.drain(..full_frame);
+        }
+        Ok(())
+    }
+
+    fn finish(mut self: Box<Self>) -> VxResult<u64> {
+        if !self.pending.is_empty() {
+            let tail = std::mem::take(&mut self.pending);
+            self.encode_frame(&tail)?;
+        }
+        self.rewrite_header()?;
+        Ok(std::fs::metadata(&self.path)?.len())
+    }
+}
+
+type OpusEncoderCreate = unsafe extern "C" fn(i32, i32, i32, *mut i32) -> *mut c_void;
+type OpusEncode = unsafe extern "C" fn(*mut c_void, *const i16, i32, *mut u8, i32) -> i32;
+type OpusEncoderDestroy = unsafe extern "C" fn(*mut c_void);
+const OPUS_PRE_SKIP_48KHZ: u16 = 312;
+
+struct OpusApi {
+    _lib: Library,
+    encoder_create: OpusEncoderCreate,
+    encode: OpusEncode,
+    encoder_destroy: OpusEncoderDestroy,
+}
+
+impl OpusApi {
+    fn load() -> VxResult<Self> {
+        // SAFETY: All symbols are resolved from the official libopus runtime SONAME and kept alive.
+        unsafe {
+            let lib = Library::new("libopus.so.0").map_err(|e| {
+                VxError::Encode(format!(
+                    "Ogg/Opus was requested but libopus.so.0 is unavailable: {e}"
+                ))
+            })?;
+            let encoder_create = *lib
+                .get::<OpusEncoderCreate>(b"opus_encoder_create\0")
+                .map_err(|e| {
+                    VxError::Encode(format!("libopus.so.0 is missing opus_encoder_create: {e}"))
+                })?;
+            let encode = *lib.get::<OpusEncode>(b"opus_encode\0").map_err(|e| {
+                VxError::Encode(format!("libopus.so.0 is missing opus_encode: {e}"))
+            })?;
+            let encoder_destroy = *lib
+                .get::<OpusEncoderDestroy>(b"opus_encoder_destroy\0")
+                .map_err(|e| {
+                    VxError::Encode(format!("libopus.so.0 is missing opus_encoder_destroy: {e}"))
+                })?;
+            Ok(Self {
+                _lib: lib,
+                encoder_create,
+                encode,
+                encoder_destroy,
             })
         }
     }
 }
 
-fn encode_wav(path: &Path, sample_rate: u32, channels: u16, samples: &[i16]) -> VxResult<u64> {
-    let spec = hound::WavSpec {
-        channels,
-        sample_rate,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
-    };
-    let mut writer = hound::WavWriter::create(path, spec)
-        .map_err(|e| VxError::Encode(format!("WAV create failed: {e}")))?;
-    for &sample in samples {
-        writer
-            .write_sample(sample)
-            .map_err(|e| VxError::Encode(format!("WAV write failed: {e}")))?;
-    }
-    writer
-        .finalize()
-        .map_err(|e| VxError::Encode(format!("WAV finalize failed: {e}")))?;
-    Ok(std::fs::metadata(path)?.len())
+struct OpusEncoder {
+    api: OpusApi,
+    encoder: *mut c_void,
+    writer: Option<ogg::writing::PacketWriter<'static, BufWriter<File>>>,
+    path: std::path::PathBuf,
+    channels: usize,
+    sample_rate: u32,
+    pending_pcm: Vec<i16>,
+    pending_packet: Option<Vec<u8>>,
+    samples_written: u64,
+    packet_number: u64,
+    serial: u32,
 }
 
-fn encode_flac(path: &Path, sample_rate: u32, channels: u16, samples: &[i16]) -> VxResult<u64> {
-    let config = flacenc::config::Encoder::default()
-        .into_verified()
-        .map_err(|(_, e)| VxError::Encode(format!("invalid FLAC encoder config: {e:?}")))?;
-    let i32_samples: Vec<i32> = samples.iter().map(|&s| i32::from(s)).collect();
-    let source = flacenc::source::MemSource::from_samples(
-        &i32_samples,
-        channels as usize,
-        16,
-        sample_rate as usize,
-    );
-    let flac_stream = flacenc::encode_with_fixed_block_size(&config, source, config.block_size)
-        .map_err(|e| VxError::Encode(format!("FLAC encode failed: {e:?}")))?;
-    let mut sink = ByteSink::new();
-    flac_stream
-        .write(&mut sink)
-        .map_err(|e| VxError::Encode(format!("FLAC bitstream serialization failed: {e:?}")))?;
-    let bytes = sink.as_slice();
-    let file = File::create(path)?;
-    let mut writer = BufWriter::new(file);
-    std::io::Write::write_all(&mut writer, bytes)?;
-    std::io::Write::flush(&mut writer)?;
-    Ok(bytes.len() as u64)
+// The encoder is created and then used/destroyed by one owner thread; libopus state is not shared.
+unsafe impl Send for OpusEncoder {}
+
+impl OpusEncoder {
+    fn new(path: &Path, sample_rate: u32, channels: u16) -> VxResult<Self> {
+        if !matches!(sample_rate, 8_000 | 12_000 | 16_000 | 24_000 | 48_000) {
+            return Err(VxError::Encode(
+                "Opus supports input rates of 8000, 12000, 16000, 24000, or 48000 Hz".into(),
+            ));
+        }
+        if !matches!(channels, 1 | 2) {
+            return Err(VxError::Encode("Ogg/Opus supports mono or stereo".into()));
+        }
+        let api = OpusApi::load()?;
+        let mut error = 0;
+        // OPUS_APPLICATION_VOIP; input is speech, and audio quality remains high.
+        let encoder = unsafe {
+            (api.encoder_create)(sample_rate as i32, i32::from(channels), 2048, &mut error)
+        };
+        if encoder.is_null() || error != 0 {
+            return Err(VxError::Encode(format!(
+                "libopus encoder creation failed with error {error}"
+            )));
+        }
+        let file = File::create(path)?;
+        let mut writer = ogg::writing::PacketWriter::new(BufWriter::new(file));
+        let serial = 0x5658_5343;
+        let mut opus_head = Vec::with_capacity(19);
+        opus_head.extend_from_slice(b"OpusHead");
+        opus_head.push(1); // mapping version
+        opus_head.push(channels as u8);
+        opus_head.extend_from_slice(&OPUS_PRE_SKIP_48KHZ.to_le_bytes());
+        opus_head.extend_from_slice(&sample_rate.to_le_bytes());
+        opus_head.extend_from_slice(&0i16.to_le_bytes()); // output gain
+        opus_head.push(0); // mapping family 0: mono/stereo
+        writer
+            .write_packet(
+                opus_head,
+                serial,
+                ogg::writing::PacketWriteEndInfo::EndPage,
+                0,
+            )
+            .map_err(|e| VxError::Encode(format!("Ogg OpusHead write failed: {e}")))?;
+        let vendor = b"vx-audio";
+        let mut opus_tags = Vec::with_capacity(16 + vendor.len());
+        opus_tags.extend_from_slice(b"OpusTags");
+        opus_tags.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+        opus_tags.extend_from_slice(vendor);
+        opus_tags.extend_from_slice(&0u32.to_le_bytes()); // no comments
+        writer
+            .write_packet(
+                opus_tags,
+                serial,
+                ogg::writing::PacketWriteEndInfo::EndPage,
+                0,
+            )
+            .map_err(|e| VxError::Encode(format!("Ogg OpusTags write failed: {e}")))?;
+        Ok(Self {
+            api,
+            encoder,
+            writer: Some(writer),
+            path: path.to_path_buf(),
+            channels: usize::from(channels),
+            sample_rate,
+            pending_pcm: Vec::new(),
+            pending_packet: None,
+            samples_written: 0,
+            packet_number: 0,
+            serial,
+        })
+    }
+
+    fn encode_packet(&mut self, pcm: &[i16], final_packet: bool) -> VxResult<()> {
+        let mut packet = vec![0u8; 1275];
+        // 20ms frames (320 samples at 16kHz, scaled for supported rates).
+        let frame_samples = (self.sample_rate / 50) as usize;
+        let encoded = unsafe {
+            (self.api.encode)(
+                self.encoder,
+                pcm.as_ptr(),
+                frame_samples as i32,
+                packet.as_mut_ptr(),
+                packet.len() as i32,
+            )
+        };
+        if encoded < 0 {
+            return Err(VxError::Encode(format!(
+                "libopus frame encoding failed with error {encoded}"
+            )));
+        }
+        packet.truncate(encoded as usize);
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| VxError::Encode("Opus encoder is already finalized".into()))?;
+        if let Some(previous) = self.pending_packet.replace(packet) {
+            let granule_pos = u64::from(OPUS_PRE_SKIP_48KHZ)
+                + (self.packet_number + 1) * (u64::from(self.sample_rate) / 50) * 48_000
+                    / u64::from(self.sample_rate);
+            writer
+                .write_packet(
+                    previous,
+                    self.serial,
+                    ogg::writing::PacketWriteEndInfo::NormalPacket,
+                    granule_pos,
+                )
+                .map_err(|e| VxError::Encode(format!("Ogg Opus audio packet write failed: {e}")))?;
+            self.packet_number += 1;
+        }
+        if final_packet {
+            self.finish_pending_packet()?;
+        }
+        Ok(())
+    }
+
+    fn finish_pending_packet(&mut self) -> VxResult<()> {
+        let Some(packet) = self.pending_packet.take() else {
+            return Ok(());
+        };
+        let final_gp = u64::from(OPUS_PRE_SKIP_48KHZ)
+            + self
+                .samples_written
+                .saturating_mul(48_000 / u64::from(self.sample_rate));
+        self.writer
+            .as_mut()
+            .ok_or_else(|| VxError::Encode("Opus encoder is already finalized".into()))?
+            .write_packet(
+                packet,
+                self.serial,
+                ogg::writing::PacketWriteEndInfo::EndStream,
+                final_gp,
+            )
+            .map_err(|e| VxError::Encode(format!("Ogg Opus final packet write failed: {e}")))
+    }
+}
+
+impl AudioEncoder for OpusEncoder {
+    fn write_interleaved_i16(&mut self, samples: &[i16]) -> VxResult<()> {
+        if samples.len() % self.channels != 0 {
+            return Err(VxError::Encode(
+                "PCM write is not aligned to Opus channels".into(),
+            ));
+        }
+        self.pending_pcm.extend_from_slice(samples);
+        let frame_values = (self.sample_rate as usize / 50) * self.channels;
+        while self.pending_pcm.len() >= frame_values {
+            let frame: Vec<i16> = self.pending_pcm.drain(..frame_values).collect();
+            self.samples_written += (frame_values / self.channels) as u64;
+            self.encode_packet(&frame, false)?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self: Box<Self>) -> VxResult<u64> {
+        if !self.pending_pcm.is_empty() {
+            let frame_values = (self.sample_rate as usize / 50) * self.channels;
+            let actual_samples = self.pending_pcm.len() / self.channels;
+            let mut frame = std::mem::take(&mut self.pending_pcm);
+            frame.resize(frame_values, 0);
+            self.samples_written += actual_samples as u64;
+            self.encode_packet(&frame, true)?;
+        } else if self.pending_packet.is_some() {
+            self.finish_pending_packet()?;
+        } else if self.samples_written == 0 {
+            return Err(VxError::Encode(
+                "cannot finalize an empty Ogg/Opus stream".into(),
+            ));
+        }
+        // For exactly aligned input the final packet is still held back until here.
+        self.finish_pending_packet()?;
+        if let Some(writer) = self.writer.take() {
+            let mut output = writer.into_inner();
+            output
+                .flush()
+                .map_err(|e| VxError::Encode(format!("Ogg Opus flush failed: {e}")))?;
+        }
+        Ok(std::fs::metadata(&self.path)?.len())
+    }
+}
+
+impl Drop for OpusEncoder {
+    fn drop(&mut self) {
+        if !self.encoder.is_null() {
+            unsafe { (self.api.encoder_destroy)(self.encoder) };
+            self.encoder = std::ptr::null_mut();
+        }
+    }
+}
+
+/// True when the captured right channel is below an audible RMS threshold throughout.
+#[cfg(test)]
+fn right_channel_is_silent(interleaved_stereo: &[i16]) -> bool {
+    if interleaved_stereo.len() % 2 != 0 || interleaved_stereo.is_empty() {
+        return true;
+    }
+    let mut sum_sq = 0.0f64;
+    let mut count = 0u64;
+    let mut peak = 0i16;
+    for sample in interleaved_stereo.iter().skip(1).step_by(2) {
+        let value = f64::from(*sample) / 32768.0;
+        sum_sq += value * value;
+        count += 1;
+        peak = peak.max(sample.saturating_abs());
+    }
+    right_channel_silence_metrics(sum_sq, count, peak)
+}
+
+pub(crate) fn right_channel_silence_metrics(sum_sq: f64, count: u64, peak: i16) -> bool {
+    count == 0 || ((sum_sq / count as f64).sqrt() < 0.0015 && f64::from(peak) / 32768.0 < 0.008)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::Cursor;
+
+    use super::*;
+
+    fn synthetic(channels: usize, frames: usize) -> Vec<i16> {
+        let mut result = Vec::with_capacity(channels * frames);
+        for frame in 0..frames {
+            let left = ((frame as f64 * 0.07).sin() * 20_000.0) as i16;
+            let right = ((frame as f64 * 0.11).cos() * 9_000.0) as i16;
+            result.push(left);
+            if channels == 2 {
+                result.push(right);
+            }
+        }
+        result
+    }
+
+    fn temp_path(ext: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("vx-audio-tests-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        dir.join(format!("test.{ext}"))
+    }
+
+    #[test]
+    fn wav_stereo_and_mono_round_trip_headers_and_samples() {
+        for channels in [1u16, 2u16] {
+            let path = temp_path("wav");
+            let pcm = synthetic(usize::from(channels), 2_000);
+            let bytes =
+                encode_interleaved_i16(&path, AudioFormat::Wav, 16_000, channels, &pcm).unwrap();
+            assert!(bytes > 44);
+            let mut reader = hound::WavReader::open(&path).unwrap();
+            assert_eq!(reader.spec().channels, channels);
+            assert_eq!(reader.spec().sample_rate, 16_000);
+            let decoded: Vec<i16> = reader.samples::<i16>().map(Result::unwrap).collect();
+            assert_eq!(decoded, pcm);
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn flac_stereo_and_mono_round_trip_headers_and_samples() {
+        for channels in [1u16, 2u16] {
+            let path = temp_path("flac");
+            let pcm = synthetic(usize::from(channels), 5_000);
+            let bytes =
+                encode_interleaved_i16(&path, AudioFormat::Flac, 16_000, channels, &pcm).unwrap();
+            let encoded = fs::read(&path).unwrap();
+            assert_eq!(&encoded[..4], b"fLaC");
+            assert!(bytes > 42);
+            let streaminfo = u32::from_be_bytes(encoded[18..22].try_into().unwrap());
+            assert_eq!(((streaminfo >> 9) & 0x7) + 1, u32::from(channels));
+            let total_samples = ((u64::from(encoded[21] & 0x0f) << 32)
+                | (u64::from(encoded[22]) << 24)
+                | (u64::from(encoded[23]) << 16)
+                | (u64::from(encoded[24]) << 8)
+                | u64::from(encoded[25]))
+                & 0x0f_ffff_ffff;
+            assert_eq!(total_samples, 5_000);
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn ogg_opus_stereo_and_mono_headers_and_packet_counts() {
+        for channels in [1u16, 2u16] {
+            let path = temp_path("ogg");
+            let pcm = synthetic(usize::from(channels), 1_000);
+            let result =
+                encode_interleaved_i16(&path, AudioFormat::OggOpus, 16_000, channels, &pcm);
+            let bytes = match result {
+                Ok(bytes) => bytes,
+                Err(VxError::Encode(message))
+                    if message.contains("libopus.so.0 is unavailable") =>
+                {
+                    return;
+                }
+                Err(error) => panic!("unexpected Opus encode failure: {error}"),
+            };
+            assert!(bytes > 100);
+            let data = fs::read(&path).unwrap();
+            assert!(data.starts_with(b"OggS"));
+            let mut reader = ogg::PacketReader::new(Cursor::new(data));
+            let head = reader.read_packet().unwrap().unwrap();
+            assert_eq!(&head.data[..8], b"OpusHead");
+            assert_eq!(head.data[9], channels as u8);
+            let tags = reader.read_packet().unwrap().unwrap();
+            assert_eq!(&tags.data[..8], b"OpusTags");
+            let audio = reader.read_packet().unwrap().unwrap();
+            assert!(!audio.data.is_empty());
+            let mut audio_packets = 1;
+            while let Some(packet) = reader.read_packet().unwrap() {
+                assert!(!packet.data.is_empty());
+                audio_packets += 1;
+            }
+            assert!(audio_packets >= 3);
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn silent_right_channel_is_classified_as_mono_speakerphone() {
+        let mut stereo = synthetic(2, 1000);
+        for sample in stereo.iter_mut().skip(1).step_by(2) {
+            *sample = 0;
+        }
+        assert!(right_channel_is_silent(&stereo));
+        let audible = synthetic(2, 1000);
+        assert!(!right_channel_is_silent(&audible));
+    }
+
+    #[test]
+    fn invalid_interleaving_is_rejected_before_file_write() {
+        let error = match encode_interleaved_i16(
+            Path::new("ignored.wav"),
+            AudioFormat::Wav,
+            16_000,
+            2,
+            &[1],
+        ) {
+            Ok(_) => panic!("invalid interleaving should fail"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, VxError::Encode(_)));
+    }
 }
