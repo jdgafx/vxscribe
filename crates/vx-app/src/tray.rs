@@ -1,11 +1,46 @@
+use std::sync::Arc;
+use std::time::Duration;
+
 use ksni::TrayMethods;
 use vx_core::{VxError, VxResult};
 
+use crate::recording;
+use crate::server::AppState;
+
 /// Pure-D-Bus KDE StatusNotifierItem tray icon (`ksni` over `zbus`, zero `libdbus-dev` needed).
-/// Worker 4 expands dynamic recording state icons, Start/Stop Recording toggle, and quick Drive links.
 pub struct VxTray {
     pub ui_url: String,
     pub recording: bool,
+    state: Arc<AppState>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl VxTray {
+    fn toggle_recording(&mut self) {
+        let state = self.state.clone();
+        let was_recording = self.recording;
+        self.runtime.spawn(async move {
+            let result = if was_recording {
+                recording::stop_recording(&state).await.map(|_| ())
+            } else {
+                recording::start_recording(&state).await.map(|_| ())
+            };
+            if let Err(err) = result {
+                tracing::warn!(error = %err, "tray record toggle failed");
+            }
+        });
+    }
+
+    // shortcut: shells out to xdg-open (desktop launcher, not a media tool); swap for the
+    // org.freedesktop.portal.OpenURI D-Bus call if zbus becomes a direct dependency.
+    fn open_dashboard(&mut self) {
+        if let Err(err) = std::process::Command::new("xdg-open")
+            .arg(&self.ui_url)
+            .spawn()
+        {
+            tracing::warn!(error = %err, "xdg-open unavailable");
+        }
+    }
 }
 
 impl ksni::Tray for VxTray {
@@ -29,23 +64,45 @@ impl ksni::Tray for VxTray {
         }
     }
 
+    // Left click opens the dashboard; record/stop stays an explicit menu choice.
+    fn activate(&mut self, _x: i32, _y: i32) {
+        self.open_dashboard();
+    }
+
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::*;
         vec![
             StandardItem {
+                label: if self.recording {
+                    "Stop Recording".into()
+                } else {
+                    "Start Recording".into()
+                },
+                icon_name: if self.recording {
+                    "media-playback-stop".into()
+                } else {
+                    "media-record".into()
+                },
+                activate: Box::new(|tray: &mut Self| tray.toggle_recording()),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
                 label: "Open VXScribe Dashboard".into(),
-                activate: Box::new(|tray: &mut Self| {
-                    let _ = std::process::Command::new("xdg-open")
-                        .arg(&tray.ui_url)
-                        .spawn();
-                }),
+                activate: Box::new(|tray: &mut Self| tray.open_dashboard()),
                 ..Default::default()
             }
             .into(),
             MenuItem::Separator,
             StandardItem {
                 label: "Quit".into(),
-                activate: Box::new(|_| std::process::exit(0)),
+                activate: Box::new(|tray: &mut Self| {
+                    let state = tray.state.clone();
+                    tray.runtime.spawn(async move {
+                        recording::finalize_active_recording(&state).await;
+                        std::process::exit(0);
+                    });
+                }),
                 ..Default::default()
             }
             .into(),
@@ -53,12 +110,32 @@ impl ksni::Tray for VxTray {
     }
 }
 
-pub async fn spawn_kde_tray(ui_url: String) -> VxResult<ksni::Handle<VxTray>> {
+/// Register the tray and keep its icon in sync with recordings started from the UI or phone.
+pub async fn spawn_kde_tray(ui_url: String, state: Arc<AppState>) -> VxResult<()> {
     let tray = VxTray {
         ui_url,
         recording: false,
+        state: state.clone(),
+        runtime: tokio::runtime::Handle::current(),
     };
-    tray.spawn()
+    let handle = tray
+        .spawn()
         .await
-        .map_err(|e| VxError::Config(format!("failed to register KDE tray icon: {e}")))
+        .map_err(|e| VxError::Config(format!("failed to register KDE tray icon: {e}")))?;
+
+    tokio::spawn(async move {
+        let mut last = false;
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tick.tick().await;
+            let now = state.capturer.active_session().await.is_some();
+            if now != last {
+                if handle.update(|t| t.recording = now).await.is_none() {
+                    break;
+                }
+                last = now;
+            }
+        }
+    });
+    Ok(())
 }

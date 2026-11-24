@@ -1,15 +1,125 @@
 package com.vxscribe.android
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.media.MediaRecorder
+import android.os.Build
 import android.os.IBinder
+import android.util.Log
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
- * Native Android Foreground Service (`FOREGROUND_SERVICE_MICROPHONE`) for reliable
- * screen-off voice/meeting capture and direct chunk/file upload to the paired desktop server.
- *
- * Worker 4 owns full MediaRecorder / AudioRecord + notification channel + authenticated upload.
+ * Screen-off microphone recording (`FOREGROUND_SERVICE_MICROPHONE`) to AAC/m4a in app-private
+ * storage; on stop the file is queued for [PendingUploadWorker], which deletes it only after
+ * the desktop acknowledged the upload.
  */
 class RecordingForegroundService : Service() {
+    private var recorder: MediaRecorder? = null
+    private var output: File? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) stopAndQueueUpload() else start()
+        return START_NOT_STICKY
+    }
+
+    private fun start() {
+        // startForeground must run on every startForegroundService call, even when already recording.
+        startForegroundCompat(buildNotification())
+        if (recorder != null) return
+
+        val stamp = SimpleDateFormat("yyyy-MM-dd HH-mm-ss", Locale.US).format(Date())
+        val file = File(PendingUploadWorker.pendingDir(this), "Phone recording $stamp.m4a.part")
+        val r = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(this) else @Suppress("DEPRECATION") MediaRecorder()
+        try {
+            r.setAudioSource(MediaRecorder.AudioSource.MIC)
+            r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            r.setAudioSamplingRate(44_100)
+            r.setAudioEncodingBitRate(96_000)
+            r.setOutputFile(file.absolutePath)
+            r.prepare()
+            r.start()
+        } catch (e: Exception) {
+            Log.e("VXScribe", "microphone unavailable", e)
+            r.release()
+            file.delete()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
+        recorder = r
+        output = file
+    }
+
+    private fun stopAndQueueUpload() {
+        val r = recorder
+        val file = output
+        recorder = null
+        output = null
+        if (r != null && file != null) {
+            val ok = try {
+                r.stop()
+                true
+            } catch (e: RuntimeException) {
+                false // thrown when stopped before any audio was captured
+            } finally {
+                r.release()
+            }
+            // `.part` -> `.m4a` only once finalized, so the uploader never sends a half-written file.
+            if (ok && file.renameTo(File(file.path.removeSuffix(".part")))) {
+                PendingUploadWorker.enqueue(this)
+            } else {
+                file.delete()
+            }
+        }
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        if (recorder != null) stopAndQueueUpload()
+        super.onDestroy()
+    }
+
+    private fun startForegroundCompat(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun buildNotification(): Notification {
+        getSystemService(NotificationManager::class.java).createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, "Recording", NotificationManager.IMPORTANCE_LOW),
+        )
+        val stop = PendingIntent.getService(
+            this,
+            0,
+            Intent(this, RecordingForegroundService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        return Notification.Builder(this, CHANNEL_ID)
+            .setContentTitle("VXScribe is recording")
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setOngoing(true)
+            .addAction(Notification.Action.Builder(null, "Stop & upload", stop).build())
+            .build()
+    }
+
+    companion object {
+        const val ACTION_STOP = "com.vxscribe.android.STOP_RECORDING"
+        private const val CHANNEL_ID = "vx-recording"
+        private const val NOTIFICATION_ID = 4701
+    }
 }

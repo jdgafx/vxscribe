@@ -7,7 +7,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
-use vx_core::{Database, PairedDevice, VxError, VxResult};
+use vx_core::{AppConfig, Database, PairedDevice, VxError, VxResult};
 
 /// Returned ONCE when generating a QR code to pair a phone (Android APK or mobile PWA).
 /// The server stores ONLY the SHA-256 hash; the phone stores ONLY this 256-bit token
@@ -69,6 +69,29 @@ pub fn issue_device_pairing(
     })
 }
 
+/// URL the phone will call back on. Fails closed instead of guessing: the bind address is
+/// loopback or `0.0.0.0` in every setup where the desktop owner can still reach the daemon.
+pub fn pairing_base_url(config: &AppConfig) -> VxResult<String> {
+    let url = config
+        .external_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| {
+            VxError::Config(
+                "no phone-reachable URL: run `vxscribe serve --bind 0.0.0.0:47821 --external-url \
+                 http://<tailscale-ip>:47821` or set external_base_url in config.json"
+                    .into(),
+            )
+        })?;
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(VxError::Config(format!(
+            "external_base_url must start with http:// or https://, got {url:?}"
+        )));
+    }
+    Ok(url.trim_end_matches('/').to_string())
+}
+
 pub fn verify_bearer_token(db: &Database, token: &str) -> VxResult<Option<PairedDevice>> {
     let hash = sha256_hex(token.as_bytes());
     let found = db.find_active_device_by_token_hash(&hash)?;
@@ -85,4 +108,53 @@ fn sha256_hex(bytes: &[u8]) -> String {
         hex.push_str(&format!("{b:02x}"));
     }
     hex
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairing_round_trip_stores_only_hash() {
+        let db = Database::open_in_memory().unwrap();
+        let bundle =
+            issue_device_pairing(&db, "Test Phone", "android", "http://100.118.93.48:47821")
+                .unwrap();
+        assert!(bundle.qr_svg.contains("<svg"));
+
+        let data = bundle
+            .pairing_uri
+            .strip_prefix("vxscribe://pair?data=")
+            .unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(data).unwrap()).unwrap();
+        assert_eq!(payload["server"], "http://100.118.93.48:47821");
+        let token = payload["token"].as_str().unwrap();
+        assert_eq!(URL_SAFE_NO_PAD.decode(token).unwrap().len(), 32);
+
+        let stored = db.list_paired_devices().unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_ne!(stored[0].token_sha256, token);
+
+        let device = verify_bearer_token(&db, token)
+            .unwrap()
+            .expect("token must verify");
+        assert_eq!(device.id, bundle.device_id);
+        assert!(verify_bearer_token(&db, "wrong-token").unwrap().is_none());
+    }
+
+    #[test]
+    fn pairing_base_url_requires_external_url() {
+        let mut cfg = AppConfig::default();
+        assert!(pairing_base_url(&cfg).is_err());
+        cfg.bind_addr = "0.0.0.0:47821".into();
+        assert!(pairing_base_url(&cfg).is_err());
+        cfg.external_base_url = Some("100.118.93.48:47821".into());
+        assert!(pairing_base_url(&cfg).is_err());
+        cfg.external_base_url = Some("http://100.118.93.48:47821/".into());
+        assert_eq!(
+            pairing_base_url(&cfg).unwrap(),
+            "http://100.118.93.48:47821"
+        );
+    }
 }

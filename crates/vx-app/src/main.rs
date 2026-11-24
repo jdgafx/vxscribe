@@ -7,7 +7,7 @@ use vx_audio::{NativeAudioCapturer, PulseRuntimeProbe};
 use vx_core::{AppConfig, Database, SecretStore, XdgPaths, discover_deepgram_api_key};
 
 use vx_app::server::{AppState, build_router};
-use vx_app::systemd;
+use vx_app::{recording, systemd};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -27,6 +27,9 @@ enum Command {
         /// Override listen address (e.g. `0.0.0.0:47821` for Tailscale/LAN Android pairing).
         #[arg(long)]
         bind: Option<String>,
+        /// Phone-reachable URL embedded in pairing QR codes (e.g. `http://<tailscale-ip>:47821`).
+        #[arg(long)]
+        external_url: Option<String>,
         /// Run headless without starting the KDE StatusNotifierItem tray icon.
         #[arg(long)]
         no_tray: bool,
@@ -51,6 +54,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match cli.command.unwrap_or(Command::Serve {
         bind: None,
+        external_url: None,
         no_tray: false,
     }) {
         Command::Doctor => {
@@ -74,8 +78,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let unit_path = systemd::install_user_unit()?;
             println!("Installed systemd user unit at {}", unit_path.display());
         }
-        Command::Serve { bind, no_tray } => {
-            let config = AppConfig::load_or_default(&paths)?;
+        Command::Serve {
+            bind,
+            external_url,
+            no_tray,
+        } => {
+            let mut config = AppConfig::load_or_default(&paths)?;
             let secrets = SecretStore::load(&paths)?;
             let db = Database::open(&paths.db_file)?;
             let recovered = db.recover_interrupted_jobs()?;
@@ -83,15 +91,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tracing::info!(recovered, "requeued interrupted background jobs");
             }
 
-            let bind_str = bind.unwrap_or_else(|| config.bind_addr.clone());
-            let addr: SocketAddr = bind_str.parse()?;
-
-            if !no_tray {
-                let ui_url = format!("http://{addr}");
-                if let Err(err) = vx_app::tray::spawn_kde_tray(ui_url).await {
-                    tracing::warn!(error = %err, "KDE tray unavailable; continuing headless");
-                }
+            if let Some(bind) = bind {
+                config.bind_addr = bind; // in-memory only; pairing uses the address actually bound
             }
+            if external_url.is_some() {
+                config.external_base_url = external_url;
+            }
+            let addr: SocketAddr = config.bind_addr.parse()?;
+            if !addr.ip().is_loopback() && !addr.ip().is_unspecified() {
+                tracing::warn!(%addr, "not listening on loopback: the desktop UI and pairing will need 0.0.0.0");
+            }
+            let listener = tokio::net::TcpListener::bind(addr).await?;
 
             let state = Arc::new(AppState::new(
                 paths,
@@ -100,13 +110,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 db,
                 Arc::new(NativeAudioCapturer::new()),
             ));
-            let router = build_router(state);
+
+            if !no_tray {
+                // Desktop browser must use a loopback Host to be trusted as the local owner.
+                let ui_url = format!("http://127.0.0.1:{}", addr.port());
+                if let Err(err) = vx_app::tray::spawn_kde_tray(ui_url, state.clone()).await {
+                    tracing::warn!(error = %err, "KDE tray unavailable; continuing headless");
+                }
+            }
 
             tracing::info!(%addr, "Universal VXScribe server listening");
-            let listener = tokio::net::TcpListener::bind(addr).await?;
-            axum::serve(listener, router).await?;
+            let shutdown_state = state.clone();
+            axum::serve(
+                listener,
+                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                shutdown_signal().await;
+                tracing::info!("shutdown requested");
+                recording::finalize_active_recording(&shutdown_state).await;
+            })
+            .await?;
         }
     }
 
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(term) => term,
+        Err(err) => {
+            tracing::warn!(error = %err, "SIGTERM handler unavailable; Ctrl-C only");
+            let _ = tokio::signal::ctrl_c().await;
+            return;
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
 }
