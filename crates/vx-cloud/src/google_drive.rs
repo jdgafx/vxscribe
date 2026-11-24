@@ -73,7 +73,10 @@ impl NativeGoogleDrivePublisher {
         self.api_base.join(path).expect("static relative path")
     }
 
-    async fn send_json<T: for<'de> Deserialize<'de>>(&self, req: reqwest::RequestBuilder) -> VxResult<T> {
+    async fn send_json<T: for<'de> Deserialize<'de>>(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> VxResult<T> {
         let resp = ensure_ok(req.send().await.map_err(|e| net_err(SERVICE, e))?, SERVICE).await?;
         resp.json().await.map_err(|e| net_err(SERVICE, e))
     }
@@ -85,7 +88,10 @@ impl NativeGoogleDrivePublisher {
             .bearer_auth(token)
             .query(&[
                 ("q", q),
-                ("fields", "nextPageToken,files(id,name,mimeType,size,modifiedTime)"),
+                (
+                    "fields",
+                    "nextPageToken,files(id,name,mimeType,size,modifiedTime)",
+                ),
                 ("supportsAllDrives", "true"),
                 ("includeItemsFromAllDrives", "true"),
                 ("corpora", "allDrives"),
@@ -110,7 +116,13 @@ impl NativeGoogleDrivePublisher {
             q_escape(name),
             parent
         );
-        Ok(self.list(token, &q, None).await?.files.into_iter().next().map(|f| f.id))
+        Ok(self
+            .list(token, &q, None)
+            .await?
+            .files
+            .into_iter()
+            .next()
+            .map(|f| f.id))
     }
 
     async fn ensure_folder(&self, token: &str, parent: &str, name: &str) -> VxResult<String> {
@@ -149,7 +161,11 @@ impl NativeGoogleDrivePublisher {
     ) -> VxResult<String> {
         let existing = self.find_child(token, parent, name, false).await?;
         let (method, path, meta) = match &existing {
-            Some(id) => (Method::PATCH, format!("upload/drive/v3/files/{id}"), json!({"name": name})),
+            Some(id) => (
+                Method::PATCH,
+                format!("upload/drive/v3/files/{id}"),
+                json!({"name": name}),
+            ),
             None => (
                 Method::POST,
                 "upload/drive/v3/files".to_owned(),
@@ -167,8 +183,15 @@ impl NativeGoogleDrivePublisher {
             .client
             .request(method, self.url(&path))
             .bearer_auth(token)
-            .query(&[("uploadType", "multipart"), ("supportsAllDrives", "true"), ("fields", "id")])
-            .header("Content-Type", format!("multipart/related; boundary={boundary}"))
+            .query(&[
+                ("uploadType", "multipart"),
+                ("supportsAllDrives", "true"),
+                ("fields", "id"),
+            ])
+            .header(
+                "Content-Type",
+                format!("multipart/related; boundary={boundary}"),
+            )
             .body(body);
         Ok(self.send_json::<FileId>(req).await?.id)
     }
@@ -187,7 +210,11 @@ impl NativeGoogleDrivePublisher {
         let total = file.metadata().await?.len();
         let existing = self.find_child(token, parent, name, false).await?;
         let (method, url_path, meta) = match &existing {
-            Some(id) => (Method::PATCH, format!("upload/drive/v3/files/{id}"), json!({"name": name})),
+            Some(id) => (
+                Method::PATCH,
+                format!("upload/drive/v3/files/{id}"),
+                json!({"name": name}),
+            ),
             None => (
                 Method::POST,
                 "upload/drive/v3/files".to_owned(),
@@ -198,7 +225,11 @@ impl NativeGoogleDrivePublisher {
             .client
             .request(method, self.url(&url_path))
             .bearer_auth(token)
-            .query(&[("uploadType", "resumable"), ("supportsAllDrives", "true"), ("fields", "id")])
+            .query(&[
+                ("uploadType", "resumable"),
+                ("supportsAllDrives", "true"),
+                ("fields", "id"),
+            ])
             .header("X-Upload-Content-Type", mime)
             .header("X-Upload-Content-Length", total.to_string())
             .json(&meta)
@@ -251,7 +282,11 @@ impl NativeGoogleDrivePublisher {
                 continue;
             }
             let resp = ensure_ok(resp, SERVICE).await?;
-            return Ok(resp.json::<FileId>().await.map_err(|e| net_err(SERVICE, e))?.id);
+            return Ok(resp
+                .json::<FileId>()
+                .await
+                .map_err(|e| net_err(SERVICE, e))?
+                .id);
         }
     }
 
@@ -315,10 +350,16 @@ fn q_escape(s: &str) -> String {
 
 /// Drive IDs are URL-safe base64-ish; reject anything else before it reaches a URL or `q`.
 fn checked_id(id: &str) -> VxResult<&str> {
-    if !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+    if !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
         Ok(id)
     } else {
-        Err(VxError::InvalidInput(format!("invalid Drive file id `{id}`")))
+        Err(VxError::InvalidInput(format!(
+            "invalid Drive file id `{id}`"
+        )))
     }
 }
 
@@ -337,7 +378,10 @@ fn merge_index(existing: &str, folder_name: &str, folder_url: &str) -> String {
         .filter(|l| l.starts_with("- ["))
         .map(str::to_owned)
         .collect();
-    if !entries.iter().any(|l| l.ends_with(&format!("({folder_url})"))) {
+    if !entries
+        .iter()
+        .any(|l| l.ends_with(&format!("({folder_url})")))
+    {
         let label = folder_name.replace('[', "\\[").replace(']', "\\]");
         entries.push(format!("- [{label}]({folder_url})"));
     }
@@ -377,13 +421,31 @@ impl DrivePublisher for NativeGoogleDrivePublisher {
         let folder_url = format!("https://drive.google.com/drive/folders/{folder_id}");
 
         let summary_file_id = self
-            .upload_small(&token, &folder_id, "01_Summary_and_Notes.md", "text/markdown", bundle.summary_md.as_bytes())
+            .upload_small(
+                &token,
+                &folder_id,
+                "01_Summary_and_Notes.md",
+                "text/markdown",
+                bundle.summary_md.as_bytes(),
+            )
             .await?;
         let transcript_md_file_id = self
-            .upload_small(&token, &folder_id, "02_Transcript.md", "text/markdown", bundle.transcript_md.as_bytes())
+            .upload_small(
+                &token,
+                &folder_id,
+                "02_Transcript.md",
+                "text/markdown",
+                bundle.transcript_md.as_bytes(),
+            )
             .await?;
         let transcript_json_file_id = self
-            .upload_small(&token, &folder_id, "03_Transcript.json", "application/json", bundle.transcript_json.as_bytes())
+            .upload_small(
+                &token,
+                &folder_id,
+                "03_Transcript.json",
+                "application/json",
+                bundle.transcript_json.as_bytes(),
+            )
             .await?;
         let recording_file_id = self
             .upload_resumable(
@@ -454,7 +516,11 @@ impl DrivePublisher for NativeGoogleDrivePublisher {
             .client
             .get(self.url(&format!("drive/v3/files/{}", checked_id(file_id)?)))
             .bearer_auth(&token)
-            .query(&[("alt", "media"), ("supportsAllDrives", "true"), ("acknowledgeAbuse", "false")])
+            .query(&[
+                ("alt", "media"),
+                ("supportsAllDrives", "true"),
+                ("acknowledgeAbuse", "false"),
+            ])
             .send()
             .await
             .map_err(|e| net_err(SERVICE, e))?;
@@ -486,8 +552,9 @@ mod tests {
     use vx_core::{AccountProfile, CloudAccountKind};
 
     fn publisher(server: &MockServer) -> NativeGoogleDrivePublisher {
-        let mut p = NativeGoogleDrivePublisher::with_credentials(Arc::new(FakeCreds { secrets: vec![] }))
-            .with_api_base(url::Url::parse(&format!("{}/", server.base)).unwrap());
+        let mut p =
+            NativeGoogleDrivePublisher::with_credentials(Arc::new(FakeCreds { secrets: vec![] }))
+                .with_api_base(url::Url::parse(&format!("{}/", server.base)).unwrap());
         p.chunk_size = 256 * 1024;
         p
     }
@@ -514,7 +581,10 @@ mod tests {
         let c = merge_index(&b, "2026-11-24_New", "https://d/2");
         assert_eq!(b, c, "re-publish must not duplicate");
         assert!(c.starts_with(INDEX_HEADER));
-        assert!(c.find("New").unwrap() < c.find("Old").unwrap(), "newest first");
+        assert!(
+            c.find("New").unwrap() < c.find("Old").unwrap(),
+            "newest first"
+        );
     }
 
     #[tokio::test]
@@ -560,38 +630,72 @@ mod tests {
             recording_path: rec.clone(),
             recording_format: AudioFormat::OggOpus,
         };
-        let links = publisher(&server).publish_meeting(&acct, &bundle).await.unwrap();
+        let links = publisher(&server)
+            .publish_meeting(&acct, &bundle)
+            .await
+            .unwrap();
         assert_eq!(links.folder_id, "MEET");
-        assert_eq!(links.folder_url, "https://drive.google.com/drive/folders/MEET");
         assert_eq!(
-            (links.summary_file_id.as_str(), links.transcript_md_file_id.as_str(), links.transcript_json_file_id.as_str(), links.recording_file_id.as_str()),
+            links.folder_url,
+            "https://drive.google.com/drive/folders/MEET"
+        );
+        assert_eq!(
+            (
+                links.summary_file_id.as_str(),
+                links.transcript_md_file_id.as_str(),
+                links.transcript_json_file_id.as_str(),
+                links.recording_file_id.as_str()
+            ),
             ("F01", "F02", "F03", "F04")
         );
         assert_eq!(links.index_file_id.as_deref(), Some("IDX"));
 
         let reqs = server.requests();
         assert_eq!(reqs.len(), 18);
-        assert!(reqs.iter().all(|r| r.header("authorization") == Some("Bearer test-access-token")));
+        assert!(
+            reqs.iter()
+                .all(|r| r.header("authorization") == Some("Bearer test-access-token"))
+        );
         // Root lookup is scoped to My Drive root and folders only.
         let q0 = query_of(&reqs[0].target);
         let q = &q0.iter().find(|(k, _)| k == "q").unwrap().1;
-        assert!(q.contains("name = 'VXScribe'") && q.contains("'root' in parents") && q.contains("mimeType = '"));
+        assert!(
+            q.contains("name = 'VXScribe'")
+                && q.contains("'root' in parents")
+                && q.contains("mimeType = '")
+        );
         // Meeting folder name is escaped and parented under root.
         let q2 = query_of(&reqs[2].target);
-        assert!(q2.iter().any(|(k, v)| k == "q" && v.contains("Launch\\'s Review") && v.contains("'ROOT' in parents")));
+        assert!(q2.iter().any(|(k, v)| k == "q"
+            && v.contains("Launch\\'s Review")
+            && v.contains("'ROOT' in parents")));
         assert!(reqs[3].body_str().contains("\"parents\":[\"ROOT\"]"));
         // Small files: multipart/related, new -> POST with parent, existing -> PATCH by id.
         assert_eq!(reqs[5].method, "POST");
-        assert!(reqs[5].header("content-type").unwrap().starts_with("multipart/related; boundary="));
-        assert!(reqs[5].body_str().contains("01_Summary_and_Notes.md") && reqs[5].body_str().contains("# Summary"));
+        assert!(
+            reqs[5]
+                .header("content-type")
+                .unwrap()
+                .starts_with("multipart/related; boundary=")
+        );
+        assert!(
+            reqs[5].body_str().contains("01_Summary_and_Notes.md")
+                && reqs[5].body_str().contains("# Summary")
+        );
         assert_eq!(reqs[7].method, "PATCH");
         assert!(reqs[7].target.starts_with("/upload/drive/v3/files/F02?"));
         // Recording: resumable, two chunks, content-range correct, .opus name, bytes intact.
         assert!(reqs[11].body_str().contains("04_Recording.opus"));
         assert_eq!(reqs[11].header("x-upload-content-length"), Some("300000"));
         assert_eq!(reqs[12].method, "PUT");
-        assert_eq!(reqs[12].header("content-range"), Some("bytes 0-262143/300000"));
-        assert_eq!(reqs[13].header("content-range"), Some("bytes 262144-299999/300000"));
+        assert_eq!(
+            reqs[12].header("content-range"),
+            Some("bytes 0-262143/300000")
+        );
+        assert_eq!(
+            reqs[13].header("content-range"),
+            Some("bytes 262144-299999/300000")
+        );
         let mut sent = reqs[12].body.clone();
         sent.extend_from_slice(&reqs[13].body);
         assert_eq!(sent, audio);
@@ -637,10 +741,19 @@ mod tests {
             recording_format: AudioFormat::Flac,
         };
         let p = NativeGoogleDrivePublisher::new();
-        assert!(matches!(p.publish_meeting(&acct, &bundle).await, Err(VxError::InvalidInput(_))));
+        assert!(matches!(
+            p.publish_meeting(&acct, &bundle).await,
+            Err(VxError::InvalidInput(_))
+        ));
         bundle.account_id = acct.id;
-        assert!(matches!(p.publish_meeting(&acct, &bundle).await, Err(VxError::Io(_))));
-        assert!(matches!(p.poll_inbox(&acct).await, Err(VxError::MissingCredential { .. })));
+        assert!(matches!(
+            p.publish_meeting(&acct, &bundle).await,
+            Err(VxError::Io(_))
+        ));
+        assert!(matches!(
+            p.poll_inbox(&acct).await,
+            Err(VxError::MissingCredential { .. })
+        ));
     }
 
     #[tokio::test]
@@ -662,8 +775,16 @@ mod tests {
         assert_eq!(files[0].size_bytes, Some(1234));
         assert_eq!(files[1].file_id, "V2");
         let reqs = server.requests();
-        assert!(query_of(&reqs[2].target).iter().any(|(k, v)| k == "q" && v.contains("'INBOX' in parents") && v.contains("audio/")));
-        assert!(query_of(&reqs[3].target).iter().any(|(k, v)| k == "pageToken" && v == "p2"));
+        assert!(
+            query_of(&reqs[2].target)
+                .iter()
+                .any(|(k, v)| k == "q" && v.contains("'INBOX' in parents") && v.contains("audio/"))
+        );
+        assert!(
+            query_of(&reqs[3].target)
+                .iter()
+                .any(|(k, v)| k == "pageToken" && v == "p2")
+        );
 
         let dest = std::env::temp_dir().join(format!("vx-inbox-{}", uuid::Uuid::new_v4()));
         assert_eq!(p.download_inbox_file(&acct, "A1", &dest).await.unwrap(), 10);

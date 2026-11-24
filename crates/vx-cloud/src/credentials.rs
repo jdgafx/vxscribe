@@ -56,13 +56,14 @@ impl CredentialSource for SecretStoreCredentials {
         let mut store = SecretStore::load(&self.paths)?;
         let key = account.id.to_string();
         let provider = account.kind.as_str();
-        let token = store
-            .get_oauth_token(&key)
-            .cloned()
-            .ok_or_else(|| VxError::MissingCredential {
-                provider: provider.into(),
-                detail: format!("no OAuth token stored for account {}", account.label),
-            })?;
+        let token =
+            store
+                .get_oauth_token(&key)
+                .cloned()
+                .ok_or_else(|| VxError::MissingCredential {
+                    provider: provider.into(),
+                    detail: format!("no OAuth token stored for account {}", account.label),
+                })?;
 
         let fresh = token
             .expires_at
@@ -71,15 +72,20 @@ impl CredentialSource for SecretStoreCredentials {
             return Ok(token.access_token);
         }
 
-        let refresh = token.refresh_token.as_deref().ok_or_else(|| VxError::Auth {
-            provider: provider.into(),
-            detail: "access token expired and no refresh token stored; sign in again".into(),
-        })?;
+        let refresh = token
+            .refresh_token
+            .as_deref()
+            .ok_or_else(|| VxError::Auth {
+                provider: provider.into(),
+                detail: "access token expired and no refresh token stored; sign in again".into(),
+            })?;
         let config = self
             .providers
             .iter()
             .find(|c| c.kind == account.kind)
-            .ok_or_else(|| VxError::Config(format!("no OAuth provider configured for {provider}")))?;
+            .ok_or_else(|| {
+                VxError::Config(format!("no OAuth provider configured for {provider}"))
+            })?;
         let renewed = self.flow.refresh_token(config, refresh).await?;
         let access = renewed.access_token.clone();
         store.set_oauth_token(key, renewed);

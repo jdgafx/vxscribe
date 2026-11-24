@@ -201,7 +201,9 @@ pub(crate) mod test_support {
                         headers,
                         body,
                     });
-                    let resp = queue.pop_front().unwrap_or_else(|| raw(599, &[], "unexpected"));
+                    let resp = queue
+                        .pop_front()
+                        .unwrap_or_else(|| raw(599, &[], "unexpected"));
                     let mut out = format!(
                         "HTTP/1.1 {} Mock\r\nContent-Length: {}\r\nConnection: close\r\n",
                         resp.status,

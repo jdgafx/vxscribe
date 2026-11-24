@@ -38,7 +38,10 @@ impl AccountRouter {
     ) -> RouteDecision {
         let mut rejected_override = None;
         if let Some(override_id) = explicit_account_override {
-            match accounts.iter().find(|a| a.id == override_id && a.drive_enabled) {
+            match accounts
+                .iter()
+                .find(|a| a.id == override_id && a.drive_enabled)
+            {
                 Some(acct) => {
                     return RouteDecision {
                         profile: acct.profile,
@@ -66,7 +69,6 @@ impl AccountRouter {
         accounts: &[ConnectedAccount],
         calendar_event: Option<&CalendarEvent>,
     ) -> RouteDecision {
-
         if let Some(ev) = calendar_event {
             let has_work_domain = ev
                 .organizer_email
@@ -77,7 +79,7 @@ impl AccountRouter {
                         .rsplit_once('@')
                         .map(|(_, dom)| {
                             let dom = dom.trim().to_ascii_lowercase();
-                            self.work_domains.iter().any(|w| *w == dom)
+                            self.work_domains.contains(&dom)
                         })
                         .unwrap_or(false)
                 });
@@ -155,7 +157,14 @@ mod tests {
     #[test]
     fn pme_attendee_routes_to_pme_drive() {
         let (r, accts) = setup();
-        let d = r.resolve(&accts, Some(&event(AccountProfile::Personal, "Bob@PrimeMarketingExperts.com")), None);
+        let d = r.resolve(
+            &accts,
+            Some(&event(
+                AccountProfile::Personal,
+                "Bob@PrimeMarketingExperts.com",
+            )),
+            None,
+        );
         assert_eq!(d.profile, AccountProfile::WorkPme);
         assert_eq!(d.target_account_id, Some(accts[0].id));
         assert!(!d.overridden_by_user);
@@ -164,7 +173,11 @@ mod tests {
     #[test]
     fn non_pme_meeting_routes_to_personal_drive() {
         let (r, accts) = setup();
-        let d = r.resolve(&accts, Some(&event(AccountProfile::Personal, "friend@gmail.com")), None);
+        let d = r.resolve(
+            &accts,
+            Some(&event(AccountProfile::Personal, "friend@gmail.com")),
+            None,
+        );
         assert_eq!(d.target_account_id, Some(accts[1].id));
         // No calendar context at all -> configured default (Personal).
         let d = r.resolve(&accts, None, None);
@@ -174,7 +187,11 @@ mod tests {
     #[test]
     fn pme_calendar_event_routes_to_pme_even_without_pme_attendees() {
         let (r, accts) = setup();
-        let d = r.resolve(&accts, Some(&event(AccountProfile::WorkPme, "client@acme.com")), None);
+        let d = r.resolve(
+            &accts,
+            Some(&event(AccountProfile::WorkPme, "client@acme.com")),
+            None,
+        );
         assert_eq!(d.target_account_id, Some(accts[0].id));
     }
 

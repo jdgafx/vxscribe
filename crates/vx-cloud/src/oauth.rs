@@ -85,9 +85,15 @@ impl OAuthProviderConfig {
             client_secret: None,
             auth_endpoint: MS_AUTH.into(),
             token_endpoint: MS_TOKEN.into(),
-            scopes: ["openid", "email", "offline_access", "User.Read", "Calendars.Read"]
-                .map(String::from)
-                .to_vec(),
+            scopes: [
+                "openid",
+                "email",
+                "offline_access",
+                "User.Read",
+                "Calendars.Read",
+            ]
+            .map(String::from)
+            .to_vec(),
             extra_auth_params: vec![("response_mode".into(), "query".into())],
             loopback_host: "localhost".into(),
         }
@@ -98,7 +104,9 @@ impl OAuthProviderConfig {
         Ok(Self::google(
             kind,
             env_required("GOOGLE_CLIENT_ID", kind)?,
-            std::env::var("GOOGLE_CLIENT_SECRET").ok().filter(|s| !s.is_empty()),
+            std::env::var("GOOGLE_CLIENT_SECRET")
+                .ok()
+                .filter(|s| !s.is_empty()),
         ))
     }
 
@@ -273,10 +281,18 @@ impl LoopbackListener {
                 }
                 let result = validate_callback(query, expected_state);
                 let (status, msg) = match &result {
-                    Ok(_) => ("200 OK", "Signed in to Universal VXScribe. You can close this tab."),
-                    Err(_) => ("400 Bad Request", "Sign-in failed. Return to Universal VXScribe and try again."),
+                    Ok(_) => (
+                        "200 OK",
+                        "Signed in to Universal VXScribe. You can close this tab.",
+                    ),
+                    Err(_) => (
+                        "400 Bad Request",
+                        "Sign-in failed. Return to Universal VXScribe and try again.",
+                    ),
                 };
-                let page = format!("<!doctype html><meta charset=utf-8><title>VXScribe</title><p>{msg}</p>");
+                let page = format!(
+                    "<!doctype html><meta charset=utf-8><title>VXScribe</title><p>{msg}</p>"
+                );
                 let resp = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
                     page.len()
@@ -509,16 +525,24 @@ mod tests {
             .unwrap();
         let q: Vec<(String, String)> = url.query_pairs().into_owned().collect();
         assert_eq!(get(&q, "code_challenge_method"), Some("S256"));
-        assert_eq!(get(&q, "code_challenge"), Some(pkce.code_challenge.as_str()));
+        assert_eq!(
+            get(&q, "code_challenge"),
+            Some(pkce.code_challenge.as_str())
+        );
         assert_eq!(get(&q, "access_type"), Some("offline"));
         assert_eq!(get(&q, "prompt"), Some("consent"));
-        assert_eq!(get(&q, "redirect_uri"), Some("http://127.0.0.1:5555/callback"));
+        assert_eq!(
+            get(&q, "redirect_uri"),
+            Some("http://127.0.0.1:5555/callback")
+        );
         assert!(get(&q, "scope").unwrap().contains("auth/drive"));
         assert!(!url.as_str().contains("gsecret"));
         assert!(!format!("{g:?}").contains("gsecret"));
 
         let ms = OAuthProviderConfig::microsoft365("mid");
-        let url = flow.build_authorize_url(&ms, "http://localhost:1/callback", &pkce).unwrap();
+        let url = flow
+            .build_authorize_url(&ms, "http://localhost:1/callback", &pkce)
+            .unwrap();
         let q: Vec<(String, String)> = url.query_pairs().into_owned().collect();
         assert!(get(&q, "scope").unwrap().contains("offline_access"));
         assert_eq!(get(&q, "response_mode"), Some("query"));
@@ -543,7 +567,11 @@ mod tests {
         let base = redirect.trim_end_matches("/callback").to_owned();
         let waiter = tokio::spawn(listener.wait_for_code("st", Duration::from_secs(5)));
         let client = reqwest::Client::new();
-        let r = client.get(format!("{base}/favicon.ico")).send().await.unwrap();
+        let r = client
+            .get(format!("{base}/favicon.ico"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(r.status(), 404);
         let r = client
             .get(format!("{redirect}?code=the-code&state=st"))
@@ -559,7 +587,9 @@ mod tests {
         let listener = LoopbackListener::bind("127.0.0.1").await.unwrap();
         let redirect = listener.redirect_uri().to_owned();
         let waiter = tokio::spawn(listener.wait_for_code("st", Duration::from_secs(5)));
-        let r = reqwest::get(format!("{redirect}?code=x&state=evil")).await.unwrap();
+        let r = reqwest::get(format!("{redirect}?code=x&state=evil"))
+            .await
+            .unwrap();
         assert_eq!(r.status(), 400);
         assert!(waiter.await.unwrap().is_err());
     }
@@ -573,7 +603,8 @@ mod tests {
             )]
         })
         .await;
-        let mut g = OAuthProviderConfig::google(CloudAccountKind::GooglePersonal, "gid", Some("gs".into()));
+        let mut g =
+            OAuthProviderConfig::google(CloudAccountKind::GooglePersonal, "gid", Some("gs".into()));
         g.token_endpoint = format!("{}/token", server.base);
         let rec = OAuthPkceFlow::new()
             .exchange_code(&g, "http://127.0.0.1:9/callback", "c0de", "verif")
@@ -594,12 +625,18 @@ mod tests {
     #[tokio::test]
     async fn microsoft_refresh_rotates_token_and_sends_no_secret() {
         let server = MockServer::start(|_| {
-            vec![json(200, r#"{"access_token":"at2","refresh_token":"rt2","expires_in":3600}"#)]
+            vec![json(
+                200,
+                r#"{"access_token":"at2","refresh_token":"rt2","expires_in":3600}"#,
+            )]
         })
         .await;
         let mut ms = OAuthProviderConfig::microsoft365("mid");
         ms.token_endpoint = format!("{}/token", server.base);
-        let rec = OAuthPkceFlow::new().refresh_token(&ms, "rt1").await.unwrap();
+        let rec = OAuthPkceFlow::new()
+            .refresh_token(&ms, "rt1")
+            .await
+            .unwrap();
         assert_eq!(rec.refresh_token.as_deref(), Some("rt2"));
         let f = form_of(&server.requests()[0].body_str());
         assert_eq!(get(&f, "grant_type"), Some("refresh_token"));
@@ -614,7 +651,10 @@ mod tests {
         .await;
         let mut g = OAuthProviderConfig::google(CloudAccountKind::GooglePersonal, "gid", None);
         g.token_endpoint = format!("{}/token", server.base);
-        let err = OAuthPkceFlow::new().refresh_token(&g, "secret-rt").await.unwrap_err();
+        let err = OAuthPkceFlow::new()
+            .refresh_token(&g, "secret-rt")
+            .await
+            .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("invalid_grant"));
         assert!(!msg.contains("secret-rt"));
