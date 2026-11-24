@@ -7,8 +7,8 @@ import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
-import androidx.work.OneTimeWorkRequestBuilder
-import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.OneTimeWorkRequest
+import androidx.work.PeriodicWorkRequest
 import androidx.work.WorkManager
 import androidx.work.Worker
 import androidx.work.WorkerParameters
@@ -62,12 +62,12 @@ class CallRecordingWatcher(ctx: Context, params: WorkerParameters) : Worker(ctx,
             wm.enqueueUniquePeriodicWork(
                 "vx-call-watch",
                 ExistingPeriodicWorkPolicy.KEEP,
-                PeriodicWorkRequestBuilder<CallRecordingWatcher>(15, TimeUnit.MINUTES).setConstraints(online).build(),
+                PeriodicWorkRequest.Builder(CallRecordingWatcher::class.java, 15, TimeUnit.MINUTES).setConstraints(online).build(),
             )
             wm.enqueueUniqueWork(
                 "vx-call-watch-now",
                 ExistingWorkPolicy.KEEP,
-                OneTimeWorkRequestBuilder<CallRecordingWatcher>().setConstraints(online).build(),
+                OneTimeWorkRequest.Builder(CallRecordingWatcher::class.java).setConstraints(online).build(),
             )
         }
     }

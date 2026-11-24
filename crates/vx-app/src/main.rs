@@ -27,6 +27,9 @@ enum Command {
         /// Override listen address (e.g. `0.0.0.0:47821` for Tailscale/LAN Android pairing).
         #[arg(long)]
         bind: Option<String>,
+        /// Phone-reachable URL embedded in pairing QR codes (e.g. `http://<tailscale-ip>:47821`).
+        #[arg(long)]
+        external_url: Option<String>,
         /// Run headless without starting the KDE StatusNotifierItem tray icon.
         #[arg(long)]
         no_tray: bool,
@@ -51,6 +54,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match cli.command.unwrap_or(Command::Serve {
         bind: None,
+        external_url: None,
         no_tray: false,
     }) {
         Command::Doctor => {
@@ -74,7 +78,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let unit_path = systemd::install_user_unit()?;
             println!("Installed systemd user unit at {}", unit_path.display());
         }
-        Command::Serve { bind, no_tray } => {
+        Command::Serve {
+            bind,
+            external_url,
+            no_tray,
+        } => {
             let mut config = AppConfig::load_or_default(&paths)?;
             let secrets = SecretStore::load(&paths)?;
             let db = Database::open(&paths.db_file)?;
@@ -86,7 +94,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(bind) = bind {
                 config.bind_addr = bind; // in-memory only; pairing uses the address actually bound
             }
+            if external_url.is_some() {
+                config.external_base_url = external_url;
+            }
             let addr: SocketAddr = config.bind_addr.parse()?;
+            if !addr.ip().is_loopback() && !addr.ip().is_unspecified() {
+                tracing::warn!(%addr, "not listening on loopback: the desktop UI and pairing will need 0.0.0.0");
+            }
             let listener = tokio::net::TcpListener::bind(addr).await?;
 
             let state = Arc::new(AppState::new(

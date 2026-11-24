@@ -9,11 +9,12 @@ serves the APK itself at `/download/vxscribe.apk`.
   then scan it with the phone camera. That opens `vxscribe://pair?data=...` in the app, which stores
   the desktop URL and a permanent 256-bit token in EncryptedSharedPreferences. The desktop keeps only
   the token's SHA-256 hash. The phone holds no Google, Microsoft or Deepgram credentials.
-- **Desktop URL.** The QR carries `external_base_url` from the desktop
-  `~/.config/universal-vxscribe/config.json`, for example `http://100.118.93.48:47821` (the desktop's
-  Tailscale IP). If that setting is missing, pairing refuses to start, and so does any setup where the
-  daemon binds to a loopback or `0.0.0.0` address. The daemon must listen where the phone can reach it:
-  `vxscribe serve --bind 100.118.93.48:47821`.
+- **Desktop URL.** The daemon must be reachable on loopback (desktop owner) *and* on Tailscale (phone),
+  and the QR needs an explicit phone-reachable URL:
+  `vxscribe serve --bind 0.0.0.0:47821 --external-url http://100.118.93.48:47821` (the desktop's
+  Tailscale IP), or set `bind_addr` / `external_base_url` in `~/.config/universal-vxscribe/config.json`.
+  Pairing refuses to run without that URL. Binding only the Tailscale IP locks the desktop UI out,
+  because only loopback callers are trusted without a token.
 - **`RecordingForegroundService.kt`** records screen-off audio to AAC/m4a in app-private storage.
   `PendingUploadWorker` (in `Uploader.kt`) uploads each file to `POST /api/upload`. A file is deleted
   only after the desktop acknowledges it.

@@ -69,28 +69,27 @@ pub fn issue_device_pairing(
     })
 }
 
-/// URL the phone will call back on. Fails closed rather than embedding an address the
-/// phone can never reach (loopback, or the `0.0.0.0` wildcard).
+/// URL the phone will call back on. Fails closed instead of guessing: the bind address is
+/// loopback or `0.0.0.0` in every setup where the desktop owner can still reach the daemon.
 pub fn pairing_base_url(config: &AppConfig) -> VxResult<String> {
-    if let Some(url) = config
+    let url = config
         .external_base_url
         .as_deref()
         .map(str::trim)
         .filter(|u| !u.is_empty())
-    {
-        return Ok(url.trim_end_matches('/').to_string());
-    }
-    let addr: std::net::SocketAddr = config
-        .bind_addr
-        .parse()
-        .map_err(|e| VxError::Config(format!("invalid bind_addr {:?}: {e}", config.bind_addr)))?;
-    if addr.ip().is_loopback() || addr.ip().is_unspecified() {
+        .ok_or_else(|| {
+            VxError::Config(
+                "no phone-reachable URL: run `vxscribe serve --bind 0.0.0.0:47821 --external-url \
+                 http://<tailscale-ip>:47821` or set external_base_url in config.json"
+                    .into(),
+            )
+        })?;
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err(VxError::Config(format!(
-            "daemon listens on {addr}, which a phone cannot reach; set external_base_url in config.json \
-             (e.g. your Tailscale MagicDNS URL) or run `vxscribe serve --bind <tailscale-ip>:47821`"
+            "external_base_url must start with http:// or https://, got {url:?}"
         )));
     }
-    Ok(format!("http://{addr}"))
+    Ok(url.trim_end_matches('/').to_string())
 }
 
 pub fn verify_bearer_token(db: &Database, token: &str) -> VxResult<Option<PairedDevice>> {
@@ -145,17 +144,17 @@ mod tests {
     }
 
     #[test]
-    fn pairing_base_url_fails_closed_on_unreachable_bind() {
+    fn pairing_base_url_requires_external_url() {
         let mut cfg = AppConfig::default();
         assert!(pairing_base_url(&cfg).is_err());
         cfg.bind_addr = "0.0.0.0:47821".into();
         assert!(pairing_base_url(&cfg).is_err());
-        cfg.bind_addr = "100.118.93.48:47821".into();
+        cfg.external_base_url = Some("100.118.93.48:47821".into());
+        assert!(pairing_base_url(&cfg).is_err());
+        cfg.external_base_url = Some("http://100.118.93.48:47821/".into());
         assert_eq!(
             pairing_base_url(&cfg).unwrap(),
             "http://100.118.93.48:47821"
         );
-        cfg.external_base_url = Some("https://ws.example.ts.net/".into());
-        assert_eq!(pairing_base_url(&cfg).unwrap(), "https://ws.example.ts.net");
     }
 }

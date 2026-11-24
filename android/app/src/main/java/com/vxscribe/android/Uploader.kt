@@ -7,7 +7,7 @@ import android.util.Log
 import androidx.work.Constraints
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
-import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OneTimeWorkRequest
 import androidx.work.WorkManager
 import androidx.work.Worker
 import androidx.work.WorkerParameters
@@ -90,7 +90,7 @@ class PendingUploadWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, 
         fun pendingDir(ctx: Context) = File(ctx.filesDir, "recordings").apply { mkdirs() }
 
         fun enqueue(ctx: Context) {
-            val request = OneTimeWorkRequestBuilder<PendingUploadWorker>()
+            val request = OneTimeWorkRequest.Builder(PendingUploadWorker::class.java)
                 .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
                 .build()
             // APPEND so a file finished mid-upload is picked up by the next run, not dropped.

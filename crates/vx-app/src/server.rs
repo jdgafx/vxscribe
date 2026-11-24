@@ -517,6 +517,14 @@ mod tests {
             401
         );
         assert_eq!(send(addr, "GET", "/ws/levels", REMOTE, b"").await.0, 401);
+        let ws = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: http://127.0.0.1:47821\r\n";
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let handshake = format!("GET /ws/levels HTTP/1.1\r\n{LOCAL}{ws}\r\n");
+        stream.write_all(handshake.as_bytes()).await.unwrap();
+        let mut head = [0u8; 12];
+        stream.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"HTTP/1.1 101");
         assert_eq!(send(addr, "GET", "/api/nope", LOCAL, b"").await.0, 404);
 
         // Fail closed: vx-audio capture is not implemented in this tree, no active session to stop,
@@ -583,7 +591,7 @@ mod tests {
         let leftovers = std::fs::read_dir(&state.paths.recordings_dir).map_or(0, |d| d.count());
         assert_eq!(leftovers, 0, "rejected uploads must not leave files behind");
 
-        let audio = vec![7u8; 300_000];
+        let audio = vec![7u8; 3 * 1024 * 1024]; // above axum's 2 MB default body limit
         let (ct, body) = multipart("Call with Bob.m4a", &audio);
         let (status, text) = send(addr, "POST", "/api/upload", &format!("{auth}{ct}"), &body).await;
         assert_eq!(status, 200, "{text}");
