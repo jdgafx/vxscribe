@@ -1,7 +1,7 @@
 //! Minimal runtime-loaded PulseAudio ABI bindings.
 //!
-//! This module deliberately exposes only read-only server introspection and the
-//! simple record stream API.  There are no symbols here for loading modules,
+//! This module deliberately exposes only read-only server introspection and passive
+//! record-only streams.  There are no symbols here for loading modules,
 //! moving streams, changing defaults, or changing profiles.
 
 use std::cell::UnsafeCell;
@@ -16,7 +16,11 @@ use vx_core::{VxError, VxResult};
 /// PulseAudio sample format `PA_SAMPLE_S16LE` (stable ABI since PulseAudio 0.9).
 pub const PA_SAMPLE_S16LE: c_int = 3;
 /// PulseAudio stream direction `PA_STREAM_RECORD` (strictly passive read-only capture).
-pub const PA_STREAM_RECORD: c_int = 2;
+const PA_STREAM_READY: c_int = 2;
+const PA_STREAM_FAILED: c_int = 3;
+const PA_STREAM_TERMINATED: c_int = 4;
+/// PA_STREAM_INTERPOLATE_TIMING | PA_STREAM_AUTO_TIMING_UPDATE | PA_STREAM_ADJUST_LATENCY.
+const PA_STREAM_RECORD_FLAGS: c_int = 0x0002 | 0x0008 | 0x2000;
 const PA_CONTEXT_READY: c_int = 4;
 const PA_CONTEXT_FAILED: c_int = 5;
 const PA_CONTEXT_TERMINATED: c_int = 6;
@@ -42,31 +46,6 @@ pub struct PaBufferAttr {
     pub fragsize: u32,
 }
 
-#[repr(C)]
-pub struct PaSimple {
-    _private: [u8; 0],
-}
-
-pub type PaSimpleNewFn = unsafe extern "C" fn(
-    server: *const c_char,
-    name: *const c_char,
-    dir: c_int,
-    dev: *const c_char,
-    stream_name: *const c_char,
-    ss: *const PaSampleSpec,
-    map: *const c_void,
-    attr: *const PaBufferAttr,
-    error: *mut c_int,
-) -> *mut PaSimple;
-
-pub type PaSimpleReadFn = unsafe extern "C" fn(
-    s: *mut PaSimple,
-    data: *mut c_void,
-    bytes: usize,
-    error: *mut c_int,
-) -> c_int;
-
-pub type PaSimpleFreeFn = unsafe extern "C" fn(s: *mut PaSimple);
 pub type PaStrerrorFn = unsafe extern "C" fn(error: c_int) -> *const c_char;
 
 type PaMainloopNew = unsafe extern "C" fn() -> *mut PaMainloop;
@@ -83,6 +62,22 @@ type PaContextErrno = unsafe extern "C" fn(*const PaContext) -> c_int;
 type PaOperationGetState = unsafe extern "C" fn(*const PaOperation) -> c_int;
 type PaOperationCancel = unsafe extern "C" fn(*mut PaOperation);
 type PaOperationUnref = unsafe extern "C" fn(*mut PaOperation);
+type PaMainloopPrepare = unsafe extern "C" fn(*mut PaMainloop, c_int) -> c_int;
+type PaMainloopPoll = unsafe extern "C" fn(*mut PaMainloop) -> c_int;
+type PaMainloopDispatch = unsafe extern "C" fn(*mut PaMainloop) -> c_int;
+type PaStreamNew = unsafe extern "C" fn(
+    *mut PaContext,
+    *const c_char,
+    *const PaSampleSpec,
+    *const c_void,
+) -> *mut PaStream;
+type PaStreamConnectRecord =
+    unsafe extern "C" fn(*mut PaStream, *const c_char, *const PaBufferAttr, c_int) -> c_int;
+type PaStreamGetState = unsafe extern "C" fn(*const PaStream) -> c_int;
+type PaStreamPeek = unsafe extern "C" fn(*mut PaStream, *mut *const c_void, *mut usize) -> c_int;
+type PaStreamDrop = unsafe extern "C" fn(*mut PaStream) -> c_int;
+type PaStreamDisconnect = unsafe extern "C" fn(*mut PaStream) -> c_int;
+type PaStreamUnref = unsafe extern "C" fn(*mut PaStream);
 type PaProplistGets = unsafe extern "C" fn(*const PaProplist, *const c_char) -> *const c_char;
 
 type ServerInfoCallback = unsafe extern "C" fn(*mut PaContext, *const PaServerInfo, *mut c_void);
@@ -114,6 +109,10 @@ struct PaMainloopApi {
 }
 #[repr(C)]
 struct PaContext {
+    _private: [u8; 0],
+}
+#[repr(C)]
+struct PaStream {
     _private: [u8; 0],
 }
 #[repr(C)]
@@ -372,156 +371,220 @@ impl PulseRuntimeProbe {
     }
 }
 
-/// Loaded handle to `libpulse-simple.so.0` for passive read-only PCM recording.
-pub struct PulseSimpleLib {
-    _lib: Library,
-    pub pa_simple_new: PaSimpleNewFn,
-    pub pa_simple_read: PaSimpleReadFn,
-    pub pa_simple_free: PaSimpleFreeFn,
-    pub pa_strerror: PaStrerrorFn,
+/// A passive record-only stream (`pa_stream_connect_record`) on its own non-blocking mainloop.
+/// Unlike `pa_simple_read`, every wait is bounded, so a corked, suspended or silent source can
+/// never keep a reader thread (and with it the stream) alive after Stop.
+pub struct PulseRecordStream {
+    core: PulseCoreLib,
+    mainloop: *mut PaMainloop,
+    context: *mut PaContext,
+    stream: *mut PaStream,
+    pending: Vec<u8>,
 }
 
-impl PulseSimpleLib {
-    /// Load `libpulse-simple.so.0` at runtime; fails closed if unavailable.
-    pub fn load() -> VxResult<Self> {
-        // SAFETY: Loading standard system SONAME and resolving documented simple-API C symbols.
-        unsafe {
-            let lib = Library::new("libpulse-simple.so.0").map_err(|e| {
-                VxError::Audio(format!(
-                    "failed to dlopen libpulse-simple.so.0 (PipeWire-Pulse/PulseAudio runtime required): {e}"
-                ))
-            })?;
-            let pa_simple_new = *lib
-                .get::<PaSimpleNewFn>(b"pa_simple_new\0")
-                .map_err(|e| VxError::Audio(format!("missing symbol pa_simple_new: {e}")))?;
-            let pa_simple_read = *lib
-                .get::<PaSimpleReadFn>(b"pa_simple_read\0")
-                .map_err(|e| VxError::Audio(format!("missing symbol pa_simple_read: {e}")))?;
-            let pa_simple_free = *lib
-                .get::<PaSimpleFreeFn>(b"pa_simple_free\0")
-                .map_err(|e| VxError::Audio(format!("missing symbol pa_simple_free: {e}")))?;
-            let pa_strerror = *lib
-                .get::<PaStrerrorFn>(b"pa_strerror\0")
-                .map_err(|e| VxError::Audio(format!("missing symbol pa_strerror: {e}")))?;
-            Ok(Self {
-                _lib: lib,
-                pa_simple_new,
-                pa_simple_read,
-                pa_simple_free,
-                pa_strerror,
-            })
-        }
-    }
+// The opaque handles are created, used and freed by the one reader thread that owns this value.
+unsafe impl Send for PulseRecordStream {}
 
-    pub fn format_error(&self, code: c_int) -> String {
-        // SAFETY: pa_strerror returns a static NUL-terminated message for an error value.
-        unsafe {
-            let ptr = (self.pa_strerror)(code);
-            if ptr.is_null() {
-                format!("PulseAudio error code {code}")
-            } else {
-                CStr::from_ptr(ptr).to_string_lossy().into_owned()
-            }
-        }
-    }
-
-    /// Open an independent passive record stream on one named source.
-    pub fn open_record_stream(&self, source: &str, stream_name: &str) -> VxResult<PaSimpleStream> {
-        let app_name = CString::new("vxscribe").expect("static string has no NUL");
+impl PulseRecordStream {
+    /// Open s16le mono 16 kHz recording on one named source, waiting at most `timeout`.
+    pub fn open(source: &str, stream_name: &str, timeout: Duration) -> VxResult<Self> {
+        let core = PulseCoreLib::load().map_err(|e| VxError::Audio(e.to_string()))?;
         let source =
             CString::new(source).map_err(|_| VxError::Audio("source name contains NUL".into()))?;
         let stream_name = CString::new(stream_name)
             .map_err(|_| VxError::Audio("stream name contains NUL".into()))?;
-        let sample_spec = PaSampleSpec {
-            format: PA_SAMPLE_S16LE,
-            rate: 16_000,
-            channels: 1,
+        let mut this = Self {
+            core,
+            mainloop: ptr::null_mut(),
+            context: ptr::null_mut(),
+            stream: ptr::null_mut(),
+            pending: Vec::new(),
         };
-        // Default record fragsize is ~2 s (pipewire-pulse `pulse.default.frag`); the startup
-        // burst it causes runs the wall-clock tick mixer 2 s behind and loses the tail at stop.
-        let buffer_attr = PaBufferAttr {
-            maxlength: u32::MAX,
-            tlength: u32::MAX,
-            prebuf: u32::MAX,
-            minreq: u32::MAX,
-            fragsize: 640, // 20 ms of s16le mono at 16 kHz
-        };
-        let mut error = 0;
-        // SAFETY: Arguments match libpulse-simple ABI; direction is strictly PA_STREAM_RECORD.
-        let stream = unsafe {
-            (self.pa_simple_new)(
-                ptr::null(),
-                app_name.as_ptr(),
-                PA_STREAM_RECORD,
-                source.as_ptr(),
+        let deadline = Instant::now() + timeout;
+        // SAFETY: Each handle is created by its libpulse constructor and freed once in Drop.
+        unsafe {
+            this.mainloop = (this.core.mainloop_new)();
+            if this.mainloop.is_null() {
+                return Err(VxError::Audio("pa_mainloop_new returned null".into()));
+            }
+            let api = (this.core.mainloop_get_api)(this.mainloop);
+            let app_name = CString::new("vxscribe").expect("static string has no NUL");
+            this.context = (this.core.context_new)(api, app_name.as_ptr());
+            if this.context.is_null() {
+                return Err(VxError::Audio("pa_context_new returned null".into()));
+            }
+            if (this.core.context_connect)(this.context, ptr::null(), 0, ptr::null()) < 0 {
+                return Err(this.context_error("PulseAudio server connection failed"));
+            }
+            while (this.core.context_get_state)(this.context) != PA_CONTEXT_READY {
+                if matches!(
+                    (this.core.context_get_state)(this.context),
+                    PA_CONTEXT_FAILED | PA_CONTEXT_TERMINATED
+                ) {
+                    return Err(this.context_error("PulseAudio context failed"));
+                }
+                this.wait_events(deadline)?;
+                if Instant::now() >= deadline {
+                    return Err(VxError::Audio(
+                        "timed out connecting to the PulseAudio/PipeWire server".into(),
+                    ));
+                }
+            }
+            let sample_spec = PaSampleSpec {
+                format: PA_SAMPLE_S16LE,
+                rate: 16_000,
+                channels: 1,
+            };
+            this.stream = (this.core.stream_new)(
+                this.context,
                 stream_name.as_ptr(),
                 &sample_spec,
                 ptr::null(),
-                &buffer_attr,
-                &mut error,
-            )
-        };
-        if stream.is_null() {
-            return Err(VxError::Audio(format!(
-                "failed to open passive record source '{source:?}': {}",
-                self.format_error(error)
-            )));
-        }
-        Ok(PaSimpleStream {
-            stream,
-            read: self.pa_simple_read,
-            free: self.pa_simple_free,
-            strerror: self.pa_strerror,
-        })
-    }
-}
-
-/// A stream created only with `PA_STREAM_RECORD`. Move to one owner thread and drop there.
-pub struct PaSimpleStream {
-    stream: *mut PaSimple,
-    read: PaSimpleReadFn,
-    free: PaSimpleFreeFn,
-    strerror: PaStrerrorFn,
-}
-
-// libpulse's simple stream handle is an opaque pointer and all operations are synchronous.  It is
-// moved once into its owning reader thread and never accessed concurrently.
-unsafe impl Send for PaSimpleStream {}
-
-impl PaSimpleStream {
-    /// Read exactly the supplied PCM byte count, blocking until available or disconnected.
-    pub fn read(&mut self, bytes: &mut [u8]) -> Result<(), String> {
-        let mut error = 0;
-        // SAFETY: The buffer is valid and writable for the exact byte count requested.
-        let result = unsafe {
-            (self.read)(
-                self.stream,
-                bytes.as_mut_ptr().cast(),
-                bytes.len(),
-                &mut error,
-            )
-        };
-        if result < 0 {
-            // SAFETY: pa_strerror returns a static NUL-terminated string.
-            let ptr = unsafe { (self.strerror)(error) };
-            let message = if ptr.is_null() {
-                format!("PulseAudio error code {error}")
-            } else {
-                unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() }
+            );
+            if this.stream.is_null() {
+                return Err(this.context_error("pa_stream_new failed"));
+            }
+            // Default record fragsize is ~2 s (pipewire-pulse `pulse.default.frag`); the startup
+            // burst it causes runs the wall-clock tick mixer 2 s behind and loses the tail at stop.
+            let buffer_attr = PaBufferAttr {
+                maxlength: u32::MAX,
+                tlength: u32::MAX,
+                prebuf: u32::MAX,
+                minreq: u32::MAX,
+                fragsize: 640, // 20 ms of s16le mono at 16 kHz
             };
-            Err(message)
-        } else {
-            Ok(())
+            // The flags libpulse's own pa_simple_new passes for a record stream (simple.c).
+            if (this.core.stream_connect_record)(
+                this.stream,
+                source.as_ptr(),
+                &buffer_attr,
+                PA_STREAM_RECORD_FLAGS,
+            ) < 0
+            {
+                return Err(this.context_error(&format!(
+                    "failed to open passive record source '{source:?}'"
+                )));
+            }
+            loop {
+                match (this.core.stream_get_state)(this.stream) {
+                    PA_STREAM_READY => break,
+                    PA_STREAM_FAILED | PA_STREAM_TERMINATED => {
+                        return Err(this.context_error(&format!(
+                            "failed to open passive record source '{source:?}'"
+                        )));
+                    }
+                    _ => {}
+                }
+                if Instant::now() >= deadline {
+                    return Err(VxError::Audio(format!(
+                        "timed out opening passive record source '{source:?}'"
+                    )));
+                }
+                this.wait_events(deadline)?;
+            }
         }
+        Ok(this)
+    }
+
+    /// Fill `bytes` with PCM. `Ok(false)`: not enough arrived within `timeout` (what did is
+    /// kept for the next call). `Err`: the stream or server is gone.
+    pub fn read(&mut self, bytes: &mut [u8], timeout: Duration) -> Result<bool, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            while self.pending.len() < bytes.len() {
+                let mut data: *const c_void = ptr::null();
+                let mut len = 0usize;
+                // SAFETY: The stream is live; peek hands out a fragment valid until drop.
+                unsafe {
+                    if (self.core.stream_peek)(self.stream, &mut data, &mut len) < 0 {
+                        return Err(self
+                            .context_error("reading the record stream failed")
+                            .to_string());
+                    }
+                    if len == 0 {
+                        break;
+                    }
+                    if data.is_null() {
+                        self.pending.resize(self.pending.len() + len, 0); // a hole: silence
+                    } else {
+                        self.pending
+                            .extend_from_slice(std::slice::from_raw_parts(data.cast::<u8>(), len));
+                    }
+                    (self.core.stream_drop)(self.stream);
+                }
+            }
+            if self.pending.len() >= bytes.len() {
+                bytes.copy_from_slice(&self.pending[..bytes.len()]);
+                self.pending.drain(..bytes.len());
+                return Ok(true);
+            }
+            // SAFETY: Live handles; state getters have no side effects.
+            let (stream_state, context_state) = unsafe {
+                (
+                    (self.core.stream_get_state)(self.stream),
+                    (self.core.context_get_state)(self.context),
+                )
+            };
+            if stream_state != PA_STREAM_READY || context_state != PA_CONTEXT_READY {
+                return Err(self
+                    .context_error("the record stream was disconnected")
+                    .to_string());
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            self.wait_events(deadline).map_err(|e| e.to_string())?;
+        }
+    }
+
+    /// Dispatch server events, blocking at most until `deadline`.
+    fn wait_events(&mut self, deadline: Instant) -> VxResult<()> {
+        let wait_us = deadline
+            .saturating_duration_since(Instant::now())
+            .as_micros()
+            .min(c_int::MAX as u128) as c_int;
+        // SAFETY: The mainloop is live; prepare/poll/dispatch is pa_mainloop_iterate split so the
+        // poll gets a timeout.
+        let ok = unsafe {
+            (self.core.mainloop_prepare)(self.mainloop, wait_us) >= 0
+                && (self.core.mainloop_poll)(self.mainloop) >= 0
+                && (self.core.mainloop_dispatch)(self.mainloop) >= 0
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(VxError::Audio(
+                "PulseAudio mainloop iteration failed".into(),
+            ))
+        }
+    }
+
+    fn context_error(&self, what: &str) -> VxError {
+        let code = if self.context.is_null() {
+            0
+        } else {
+            // SAFETY: The context is live.
+            unsafe { (self.core.context_errno)(self.context) }
+        };
+        VxError::Audio(format!("{what}: {}", self.core.format_error(code)))
     }
 }
 
-impl Drop for PaSimpleStream {
+impl Drop for PulseRecordStream {
     fn drop(&mut self) {
-        if !self.stream.is_null() {
-            // SAFETY: The stream is valid and uniquely owned by this wrapper.
-            unsafe { (self.free)(self.stream) };
-            self.stream = ptr::null_mut();
+        // SAFETY: Every non-null handle is live and owned here; freed in reverse order.
+        unsafe {
+            if !self.stream.is_null() {
+                (self.core.stream_disconnect)(self.stream);
+                (self.core.stream_unref)(self.stream);
+            }
+            if !self.context.is_null() {
+                (self.core.context_disconnect)(self.context);
+                (self.core.context_unref)(self.context);
+            }
+            if !self.mainloop.is_null() {
+                (self.core.mainloop_free)(self.mainloop);
+            }
         }
     }
 }
@@ -532,6 +595,16 @@ struct PulseCoreLib {
     mainloop_get_api: PaMainloopGetApi,
     mainloop_iterate: PaMainloopIterate,
     mainloop_free: PaMainloopFree,
+    mainloop_prepare: PaMainloopPrepare,
+    mainloop_poll: PaMainloopPoll,
+    mainloop_dispatch: PaMainloopDispatch,
+    stream_new: PaStreamNew,
+    stream_connect_record: PaStreamConnectRecord,
+    stream_get_state: PaStreamGetState,
+    stream_peek: PaStreamPeek,
+    stream_drop: PaStreamDrop,
+    stream_disconnect: PaStreamDisconnect,
+    stream_unref: PaStreamUnref,
     context_new: PaContextNew,
     context_connect: PaContextConnect,
     context_get_state: PaContextGetState,
@@ -569,6 +642,16 @@ impl PulseCoreLib {
                 mainloop_get_api: sym!(PaMainloopGetApi, "pa_mainloop_get_api"),
                 mainloop_iterate: sym!(PaMainloopIterate, "pa_mainloop_iterate"),
                 mainloop_free: sym!(PaMainloopFree, "pa_mainloop_free"),
+                mainloop_prepare: sym!(PaMainloopPrepare, "pa_mainloop_prepare"),
+                mainloop_poll: sym!(PaMainloopPoll, "pa_mainloop_poll"),
+                mainloop_dispatch: sym!(PaMainloopDispatch, "pa_mainloop_dispatch"),
+                stream_new: sym!(PaStreamNew, "pa_stream_new"),
+                stream_connect_record: sym!(PaStreamConnectRecord, "pa_stream_connect_record"),
+                stream_get_state: sym!(PaStreamGetState, "pa_stream_get_state"),
+                stream_peek: sym!(PaStreamPeek, "pa_stream_peek"),
+                stream_drop: sym!(PaStreamDrop, "pa_stream_drop"),
+                stream_disconnect: sym!(PaStreamDisconnect, "pa_stream_disconnect"),
+                stream_unref: sym!(PaStreamUnref, "pa_stream_unref"),
                 context_new: sym!(PaContextNew, "pa_context_new"),
                 context_connect: sym!(PaContextConnect, "pa_context_connect"),
                 context_get_state: sym!(PaContextGetState, "pa_context_get_state"),
@@ -1043,6 +1126,55 @@ unsafe extern "C" fn sink_input_info_callback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run only against a private server with no real devices (`PULSE_SERVER=unix:...`):
+    /// `VX_PRIVATE_PULSE_SOURCE=<monitor> cargo test -p vx-audio -- --ignored private_server`.
+    /// Every read returns within its timeout whether the source delivers or not, and nothing of
+    /// ours is left on the server after drop.
+    #[test]
+    #[ignore = "needs a private PulseAudio/PipeWire server named by PULSE_SERVER"]
+    fn private_server_record_stream_reads_are_bounded_and_drop_releases_it() {
+        let source = std::env::var("VX_PRIVATE_PULSE_SOURCE").expect("VX_PRIVATE_PULSE_SOURCE");
+        let mut stream =
+            PulseRecordStream::open(&source, "VXScribe test", Duration::from_secs(5)).unwrap();
+        let ours = || {
+            PulseRuntimeProbe::inspect()
+                .unwrap()
+                .source_outputs
+                .iter()
+                .filter(|c| c.application_name.as_deref() == Some("vxscribe"))
+                .count()
+        };
+        assert_eq!(ours(), 1, "the record stream is visible while open");
+        let mut bytes = vec![0u8; 320];
+        let (mut full, mut empty, mut loud, mut slowest) = (0, 0, 0, Duration::ZERO);
+        let until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < until {
+            let started = Instant::now();
+            match stream.read(&mut bytes, Duration::from_millis(100)) {
+                Ok(true) => {
+                    full += 1;
+                    if bytes
+                        .chunks(2)
+                        .any(|p| i16::from_le_bytes([p[0], p[1]]).abs() > 1000)
+                    {
+                        loud += 1;
+                    }
+                }
+                Ok(false) => empty += 1,
+                Err(e) => panic!("read failed: {e}"),
+            }
+            slowest = slowest.max(started.elapsed());
+        }
+        eprintln!("full={full} empty={empty} loud={loud} slowest={slowest:?}");
+        assert!(
+            slowest < Duration::from_millis(250),
+            "a read waited {slowest:?}"
+        );
+        drop(stream);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(ours(), 0, "drop releases the record stream");
+    }
 
     #[test]
     fn live_probe_reports_library_and_server_state_without_mutation() {

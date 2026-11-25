@@ -19,7 +19,7 @@ use vx_core::{
 };
 
 use crate::encoder::{AudioEncoder, create_audio_encoder, right_channel_silence_metrics};
-use crate::pulse_ffi::{PaSimpleStream, PulseRuntimeProbe, PulseSimpleLib};
+use crate::pulse_ffi::{PulseRecordStream, PulseRuntimeProbe};
 
 const SAMPLE_RATE: u32 = 16_000;
 const FRAMES_PER_CHUNK: usize = 160; // 10 ms at 16 kHz
@@ -29,6 +29,8 @@ const OUTPUT_GRACE_TICKS: u64 = 3;
 const SYNC_INTERVAL_TICKS: u64 = 100;
 const RECONNECT_DELAY: Duration = Duration::from_millis(250);
 const INITIAL_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+/// The longest a reader waits for PCM before it looks at the stop flag again.
+const READ_TIMEOUT: Duration = Duration::from_millis(100);
 /// How often a running capture re-reads the OS defaults so it follows a device switch.
 const FOLLOW_DEFAULT_INTERVAL: Duration = if cfg!(test) {
     Duration::from_millis(100)
@@ -45,8 +47,10 @@ pub(crate) trait CaptureBackend: Send + Sync {
 }
 
 pub(crate) trait RecordStream: Send {
-    /// Fill `bytes` with PCM, blocking until available; `Err` when the stream is gone.
-    fn read(&mut self, bytes: &mut [u8]) -> Result<(), String>;
+    /// Fill `bytes` with PCM, waiting at most `timeout`: `Ok(false)` when too little arrived
+    /// (a paused or silent source), `Err` when the stream is gone. Never blocks longer, so Stop
+    /// always gets the reader thread back.
+    fn read(&mut self, bytes: &mut [u8], timeout: Duration) -> Result<bool, String>;
 }
 
 struct PulseBackend;
@@ -59,23 +63,15 @@ impl CaptureBackend for PulseBackend {
     }
 
     fn open(&self, source: &str, stream_name: &str) -> Result<Box<dyn RecordStream>, String> {
-        let lib = PulseSimpleLib::load().map_err(|error| error.to_string())?;
-        let stream = lib
-            .open_record_stream(source, stream_name)
-            .map_err(|error| error.to_string())?;
-        Ok(Box::new(PulseStream { stream, _lib: lib }))
+        PulseRecordStream::open(source, stream_name, INITIAL_STREAM_TIMEOUT / 2)
+            .map(|stream| Box::new(stream) as Box<dyn RecordStream>)
+            .map_err(|error| error.to_string())
     }
 }
 
-/// Field order matters: the stream is freed before its library handle is closed.
-struct PulseStream {
-    stream: PaSimpleStream,
-    _lib: PulseSimpleLib,
-}
-
-impl RecordStream for PulseStream {
-    fn read(&mut self, bytes: &mut [u8]) -> Result<(), String> {
-        self.stream.read(bytes)
+impl RecordStream for PulseRecordStream {
+    fn read(&mut self, bytes: &mut [u8], timeout: Duration) -> Result<bool, String> {
+        PulseRecordStream::read(self, bytes, timeout)
     }
 }
 
@@ -685,8 +681,9 @@ fn reader_loop(
                 }
             }
         }
-        match stream.read(&mut bytes) {
-            Ok(()) => {
+        match stream.read(&mut bytes, READ_TIMEOUT) {
+            Ok(false) => {} // nothing yet: look at the stop flag again
+            Ok(true) => {
                 let mut samples = Vec::with_capacity(FRAMES_PER_CHUNK);
                 for pair in bytes.as_chunks::<2>().0 {
                     samples.push(i16::from_le_bytes([pair[0], pair[1]]));
@@ -1344,6 +1341,7 @@ mod tests {
             Ok(Box::new(FakeStream {
                 value: fake_level(source),
                 next: Instant::now(),
+                paused: source == "paused",
                 open_streams: Arc::clone(&self.open_streams),
             }))
         }
@@ -1352,6 +1350,8 @@ mod tests {
     struct FakeStream {
         value: i16,
         next: Instant,
+        /// A corked or suspended source: it stays connected but never delivers a sample.
+        paused: bool,
         open_streams: Arc<std::sync::atomic::AtomicUsize>,
     }
 
@@ -1362,13 +1362,17 @@ mod tests {
     }
 
     impl RecordStream for FakeStream {
-        fn read(&mut self, bytes: &mut [u8]) -> Result<(), String> {
+        fn read(&mut self, bytes: &mut [u8], timeout: Duration) -> Result<bool, String> {
+            if self.paused {
+                thread::sleep(timeout);
+                return Ok(false);
+            }
             self.next += Duration::from_millis(TICK_MS);
             thread::sleep(self.next.saturating_duration_since(Instant::now()));
             for pair in bytes.as_chunks_mut::<2>().0 {
                 pair.copy_from_slice(&self.value.to_le_bytes());
             }
-            Ok(())
+            Ok(true)
         }
     }
 
@@ -1461,6 +1465,28 @@ mod tests {
         );
         assert!(capturer.active_session().await.is_none());
         assert!(staged_capture_sessions(&dir).is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn stop_returns_and_closes_every_stream_when_a_source_delivers_nothing() {
+        let dir = temp_dir("paused");
+        let backend = FakeBackend::new();
+        backend.defaults.lock().unwrap()[0] = "paused".into();
+        let capturer = NativeAudioCapturer::with_backend(backend.clone());
+        let session = Uuid::new_v4();
+        capturer
+            .start(test_config(session, dir.clone()))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let stopped = tokio::time::timeout(Duration::from_secs(5), capturer.stop(session)).await;
+        let artifact = stopped
+            .expect("Stop must return while the mic source delivers nothing")
+            .unwrap();
+        assert_eq!(backend.open_streams(), 0, "Stop releases both streams");
+        assert!(artifact.audio_path.exists());
+        assert!(capturer.active_session().await.is_none());
         let _ = fs::remove_dir_all(dir);
     }
 
