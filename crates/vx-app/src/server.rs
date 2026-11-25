@@ -386,6 +386,11 @@ async fn connect_account_handler(
         Ok(auth_url) => Ok(Json(json!({ "auth_url": auth_url })).into_response()),
         Err(err) => {
             tracing::warn!(provider = %req.provider, error = %err, "sign-in could not start");
+            if let VxError::MissingCredential { detail, .. } = &err {
+                // Shown as-is under the Connect buttons: the plain sentence, no error prefix.
+                let body = Json(json!({ "error": detail }));
+                return Ok((StatusCode::PRECONDITION_FAILED, body).into_response());
+            }
             Err(err.into())
         }
     }
@@ -792,7 +797,7 @@ pub(crate) mod tests {
 
     /// The desktop browser: loopback Host plus the owner token (`test_support::OWNER_TOKEN`).
     pub(crate) const LOCAL: &str = "Host: 127.0.0.1:47821\r\nAuthorization: Bearer test-owner-token-0123456789abcdefghijklmnopqrstuvwxyz\r\n";
-    const REMOTE: &str = "Host: cgdarkstar-ws.example.ts.net\r\n";
+    const REMOTE: &str = "Host: desktop.example.ts.net\r\n";
 
     pub(crate) fn multipart(file_name: &str, bytes: &[u8]) -> (String, Vec<u8>) {
         let mut body = format!(
@@ -1695,7 +1700,7 @@ pub(crate) mod tests {
         assert_eq!(status, 412, "{body}");
         let msg = json_of(&body)["error"].as_str().unwrap().to_owned();
         assert!(
-            msg.contains("Microsoft sign-in") && msg.contains("Settings"),
+            msg.starts_with("Microsoft sign-in") && msg.contains("Settings"),
             "{msg}"
         );
         assert!(

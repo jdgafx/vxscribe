@@ -564,7 +564,7 @@ fn parse_deepgram_response(
 }
 
 /// With multichannel + diarize Deepgram numbers speakers per channel from 0, so in stereo the
-/// channel decides: the mic (0) is Chris, remote voices are told apart within channel 1.
+/// channel decides: the mic (0) is the host, remote voices are told apart within channel 1.
 fn deepgram_speaker_id(channel: Option<u8>, speaker: Option<f64>) -> String {
     match (channel, speaker) {
         (Some(0), _) => "Channel 0".to_owned(),
@@ -967,7 +967,7 @@ mod tests {
             enable_multichannel: layout == ChannelLayout::StereoMicLeftMonitorRight,
             keyterms: vec![
                 "Acme Roofing".into(),
-                "Sarah & Chris".into(),
+                "Sarah & Alex".into(),
                 "acme roofing".into(),
             ],
         }
@@ -988,13 +988,13 @@ mod tests {
         assert_eq!(find("smart_format"), ["true"]);
         assert_eq!(find("paragraphs"), ["true"]);
         assert_eq!(find("utterances"), ["true"]);
-        assert_eq!(find("keyterm"), ["Acme Roofing", "Sarah & Chris"]);
+        assert_eq!(find("keyterm"), ["Acme Roofing", "Sarah & Alex"]);
         let encoded = reqwest::Url::parse_with_params(DEEPGRAM_LISTEN_URL, &query).unwrap();
         let pairs = encoded.query_pairs().collect::<Vec<_>>();
         assert!(
             pairs
                 .iter()
-                .any(|(k, v)| k == "keyterm" && v == "Sarah & Chris")
+                .any(|(k, v)| k == "keyterm" && v == "Sarah & Alex")
         );
     }
 
@@ -1034,7 +1034,7 @@ mod tests {
                 "channels": [{"detected_language": "en-US", "alternatives": [{"transcript": "Hello there."}]}],
                 "utterances": [
                     {"start": 0.1, "end": 1.2, "channel_index": 0, "speaker": 0, "confidence": 0.97, "transcript": "Hello."},
-                    {"start": 1.4, "end": 2.4, "channel_index": 1, "speaker": 1, "confidence": 0.92, "transcript": "Hi, Chris."}
+                    {"start": 1.4, "end": 2.4, "channel_index": 1, "speaker": 1, "confidence": 0.92, "transcript": "Hi, Alex."}
                 ]
             }
         });
@@ -1051,7 +1051,7 @@ mod tests {
         assert_eq!(t.segments[0].speaker_id, "Channel 0");
         assert_eq!(t.segments[1].speaker_id, "Channel 1 Speaker 1");
         assert_eq!(t.segments[1].channel, Some(1));
-        assert_eq!(t.segments[1].text, "Hi, Chris.");
+        assert_eq!(t.segments[1].text, "Hi, Alex.");
     }
 
     #[test]
@@ -1059,7 +1059,7 @@ mod tests {
         // Multichannel + diarize: Deepgram restarts speaker numbering per channel.
         let utterances = json!({"results": {"channels": [{}, {}], "utterances": [
             {"start": 0.1, "end": 1.0, "channel": 0, "speaker": 0, "transcript": "Morning, team."},
-            {"start": 1.2, "end": 2.0, "channel": 1, "speaker": 0, "transcript": "Hi Chris."},
+            {"start": 1.2, "end": 2.0, "channel": 1, "speaker": 0, "transcript": "Hi Alex."},
             {"start": 2.2, "end": 3.0, "channel": 1, "speaker": 1, "transcript": "Hello from me too."}
         ]}});
         let words = json!({"results": {"channels": [
@@ -1075,7 +1075,7 @@ mod tests {
             )
             .unwrap();
             let ids: Vec<_> = t.segments.iter().map(|s| s.speaker_id.as_str()).collect();
-            assert_eq!(ids[0], "Channel 0", "the mic channel is Chris: {ids:?}");
+            assert_eq!(ids[0], "Channel 0", "the mic channel is the host: {ids:?}");
             assert_ne!(
                 ids[0], ids[1],
                 "mic and remote must not share a label: {ids:?}"

@@ -18,10 +18,10 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(12 * 60 * 60);
 /// Serializes load -> modify -> save of `secrets.json` across concurrent sign-ins.
 pub(crate) static SECRETS_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Application (client) ID of VXScribe's Microsoft Entra app: a public client (no secret),
-/// multi-tenant + personal accounts, redirect `http://localhost/callback`. Empty until that app
-/// is registered: paste its ID here and Connect Microsoft works with no setup.
-pub const MICROSOFT_CLIENT_ID: &str = "";
+/// Application (client) ID of VXScribe's Microsoft Entra app "Universal VXScribe": a public
+/// client (no secret), any organization + personal accounts, redirect `http://localhost/callback`.
+/// A public identifier, so it lives in the source.
+pub const MICROSOFT_CLIENT_ID: &str = "35a9fd5f-7806-4e5a-8b5c-26192e37771d";
 
 /// Sign-in apps built into this binary; Settings › Sign-in apps (or the environment) override
 /// them. Google's values come from the build environment, never from the repository:

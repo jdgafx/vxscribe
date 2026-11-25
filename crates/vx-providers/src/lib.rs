@@ -2,7 +2,7 @@
 //! refreshers, and smart creative meeting naming + structured notes generation.
 //!
 //! Default stack:
-//! - STT: Deepgram (`nova-3` default, auto-discovering Chris's `DEEPGRAM_API_KEY`).
+//! - STT: Deepgram (`nova-3` default, auto-discovering an existing `DEEPGRAM_API_KEY`).
 //! - LLM: OpenRouter (with OpenAI, Anthropic, Gemini, and optional local CLI hook).
 
 pub mod catalog;
