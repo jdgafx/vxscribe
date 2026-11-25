@@ -270,10 +270,20 @@ pub fn tray_status(
             format!("{idle_body}."),
         );
     }
-    match meetings
-        .iter()
-        .find(|m| matches!(m.status, MeetingStatus::Completed | MeetingStatus::Failed))
-    {
+    match meetings.iter().find(|m| {
+        matches!(
+            m.status,
+            MeetingStatus::Completed | MeetingStatus::Failed | MeetingStatus::NoSpeech
+        )
+    }) {
+        // Nothing to act on: a recording with no words in it leaves the tray idle.
+        Some(m) if m.status == MeetingStatus::NoSpeech => status(
+            idle.into(),
+            format!(
+                "Last recording ({}) had no speech in it.",
+                at(&m.updated_at)
+            ),
+        ),
         Some(m)
             if m.status == MeetingStatus::Failed
                 || m.error_message
@@ -477,12 +487,24 @@ mod tests {
             "{saved}"
         );
 
-        m.status = MeetingStatus::Failed;
+        m.status = MeetingStatus::NoSpeech;
         m.error_message = Some("No speech was heard in this recording.".into());
+        state.db.upsert_meeting(&m).unwrap();
+        let silent = said(&mut tray, current_status(&state).await);
+        assert!(
+            silent.starts_with("VXScribe: idle, listening for meetings (mic not in use)")
+                && silent.contains("had no speech in it"),
+            "no speech is not something to act on: {silent}"
+        );
+
+        m.status = MeetingStatus::Failed;
+        m.error_message = Some("provider deepgram request failed: HTTP 401".into());
         state.db.upsert_meeting(&m).unwrap();
         let failed = said(&mut tray, current_status(&state).await);
         assert!(
-            failed.starts_with("VXScribe: needs attention: No speech was heard in this recording."),
+            failed.starts_with(
+                "VXScribe: needs attention: provider deepgram request failed: HTTP 401"
+            ),
             "{failed}"
         );
 

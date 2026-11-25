@@ -424,6 +424,8 @@ pub enum MeetingStatus {
     Publishing,
     Completed,
     Failed,
+    /// Transcribed, and no words were heard: nothing to act on, not a failure.
+    NoSpeech,
 }
 
 impl MeetingStatus {
@@ -436,6 +438,7 @@ impl MeetingStatus {
             Self::Publishing => "publishing",
             Self::Completed => "completed",
             Self::Failed => "failed",
+            Self::NoSpeech => "no_speech",
         }
     }
 
@@ -447,6 +450,7 @@ impl MeetingStatus {
             "summarizing" => Self::Summarizing,
             "publishing" => Self::Publishing,
             "completed" => Self::Completed,
+            "no_speech" => Self::NoSpeech,
             _ => Self::Failed,
         }
     }

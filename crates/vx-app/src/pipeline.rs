@@ -185,6 +185,18 @@ impl Pipeline {
             }
             return Ok(true);
         }
+        // No words heard: the meeting simply had no speech. Not a failure, nothing to retry.
+        if matches!(&err, VxError::Refused(m) if m == vx_providers::stt::NO_SPEECH) {
+            self.state.db.complete_job(job.id, None, false)?;
+            tracing::info!(job_id = %job.id, kind = job.kind.as_str(), "no speech heard; meeting kept as no-speech");
+            if let Some(mut meeting) = self.meeting_opt(&job)? {
+                meeting.status = MeetingStatus::NoSpeech;
+                meeting.error_message = Some(vx_providers::stt::NO_SPEECH.into());
+                meeting.updated_at = Utc::now();
+                self.state.db.upsert_meeting(&meeting)?;
+            }
+            return Ok(true);
+        }
         let message = err.to_string();
         // Bad input never fixes itself; network and provider errors may.
         let retry = !matches!(
@@ -771,7 +783,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_recording_with_no_words_says_so_once_and_is_not_retried() {
+    async fn a_recording_with_no_words_is_kept_as_no_speech_not_failed_and_is_not_retried() {
         let (state, root) = test_support::test_state();
         recording::start_recording(&state).await.unwrap();
         let meeting = recording::stop_recording(&state).await.unwrap();
@@ -784,7 +796,7 @@ mod tests {
         };
         assert!(pipeline.run_next().await.unwrap());
         let m = state.db.get_meeting(meeting.id).unwrap().unwrap();
-        assert_eq!(m.status, MeetingStatus::Failed);
+        assert_eq!(m.status, MeetingStatus::NoSpeech);
         assert_eq!(
             m.error_message.as_deref(),
             Some("No speech was heard in this recording.")

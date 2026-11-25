@@ -304,6 +304,7 @@ if (android) {
 const STATUS_TEXT = {
   recording: "Recording", captured: "Queued for transcription", transcribing: "Transcribing",
   summarizing: "Writing notes", publishing: "Uploading to Drive", completed: "Done", failed: "Failed",
+  no_speech: "No speech heard",
 };
 // "Done" only once it is in Drive; a meeting kept on this computer says so (the reason is in error_message).
 // shortcut: keyed on the text meetings.rs writes when a delete stops part way; add a `deleting`
@@ -427,7 +428,7 @@ async function showMeeting(id) {
         return li;
       })
     : [row("No transcript yet.", "muted")]));
-  if (!["completed", "failed"].includes(m.status)) meetingTimer = setTimeout(() => route(), 5000);
+  if (!["completed", "failed", "no_speech"].includes(m.status)) meetingTimer = setTimeout(() => route(), 5000);
 }
 
 $("meeting-retry").addEventListener("click", async (event) => {
