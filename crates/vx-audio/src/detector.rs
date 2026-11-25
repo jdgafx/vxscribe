@@ -8,7 +8,9 @@ use async_trait::async_trait;
 use chrono::Utc;
 use vx_core::{DetectedMeeting, MeetingDetector, VxError, VxResult};
 
-use crate::pulse_ffi::{PulseAudioClient, PulseRuntimeProbe};
+#[cfg(test)]
+use crate::pulse_ffi::PulseSource;
+use crate::pulse_ffi::{PulseAudioClient, PulseRuntimeProbe, PulseSnapshot};
 
 const CHROME_DEBUG_PORTS: [u16; 2] = [9222, 9223];
 const DEVTOOLS_TIMEOUT: Duration = Duration::from_millis(150);
@@ -45,34 +47,15 @@ impl MeetingDetector for BotlessMeetingDetector {
             }
         };
 
-        let microphone_source_indices = snapshot
-            .sources
-            .iter()
-            .filter(|source| source.monitor_of_sink_name.is_none())
-            .map(|source| source.index)
-            .collect::<std::collections::HashSet<_>>();
-        let active_mic_clients = snapshot
+        let live = |c: &PulseAudioClient| !c.corked && !is_vxscribe(c);
+        if !snapshot
             .source_outputs
             .iter()
-            .filter(|client| {
-                !client.corked
-                    && !is_vxscribe(client)
-                    && microphone_source_indices.contains(&client.device_index)
-            })
-            .map(display_client_name)
-            .collect::<Vec<_>>();
-        let active_playback_clients = snapshot
-            .sink_inputs
-            .iter()
-            .filter(|client| !client.corked && !is_vxscribe(client))
-            .map(display_client_name)
-            .collect::<Vec<_>>();
-        let mic_present = !active_mic_clients.is_empty();
-        let playback_present = !active_playback_clients.is_empty();
-        if !mic_present && !playback_present {
+            .chain(&snapshot.sink_inputs)
+            .any(live)
+        {
             return Ok(None);
         }
-
         let tab = match tokio::task::spawn_blocking(read_chrome_meeting_tab).await {
             Ok(tab) => tab,
             Err(error) => {
@@ -80,57 +63,112 @@ impl MeetingDetector for BotlessMeetingDetector {
                 None
             }
         };
-
-        let client_names = snapshot
-            .source_outputs
-            .iter()
-            .chain(snapshot.sink_inputs.iter())
-            .filter(|client| !client.corked && !is_vxscribe(client))
-            .flat_map(|client| {
-                [
-                    Some(client.application_name.as_deref().unwrap_or_default()),
-                    Some(client.process_binary.as_deref().unwrap_or_default()),
-                    Some(client.stream_name.as_str()),
-                ]
-            })
-            .flatten()
-            .collect::<Vec<_>>();
-        let client_app = client_names
-            .iter()
-            .find_map(|name| classify_meeting_app(name));
-        let tab_app = tab
-            .as_ref()
-            .and_then(|tab| classify_meeting_app(&format!("{} {}", tab.title, tab.url)));
-        let app_name = tab_app.or(client_app);
-        let Some(app_name) = app_name else {
-            return Ok(None);
-        };
-
-        // A matching browser call tab is strong evidence; client names alone need both active
-        // capture and playback to avoid reporting a passive app launch as a meeting.
-        let confidence = if tab.is_some() && tab_app.is_some() {
-            if mic_present && playback_present {
-                0.98
-            } else {
-                0.90
-            }
-        } else if mic_present && playback_present {
-            0.82
-        } else if mic_present {
-            0.68
-        } else {
-            0.58
-        };
-        Ok(Some(DetectedMeeting {
-            app_name: app_name.to_string(),
-            window_title: tab.as_ref().map(|tab| tab.title.clone()),
-            chrome_tab_title: tab.as_ref().map(|tab| tab.title.clone()),
-            active_mic_clients,
-            active_playback_clients,
-            confidence,
-            detected_at: Utc::now(),
-        }))
+        Ok(assess(&snapshot, tab.as_ref()))
     }
+}
+
+/// Decide from one stream list (and a meeting tab, when a DevTools port shows one).
+///
+/// The signal that is there for every browser and every call app: one application both
+/// capturing a microphone (a live, uncorked capture on a source that is not a speakers monitor)
+/// and playing audio. A video or music plays without capturing; dictation captures without
+/// playing; dictation in one app while a video plays in another is two applications.
+fn assess(snapshot: &PulseSnapshot, tab: Option<&BrowserMeetingTab>) -> Option<DetectedMeeting> {
+    let microphone_source_indices = snapshot
+        .sources
+        .iter()
+        .filter(|source| source.monitor_of_sink_name.is_none())
+        .map(|source| source.index)
+        .collect::<std::collections::HashSet<_>>();
+    let live_mics = snapshot
+        .source_outputs
+        .iter()
+        .filter(|client| {
+            !client.corked
+                && !is_vxscribe(client)
+                && microphone_source_indices.contains(&client.device_index)
+        })
+        .collect::<Vec<_>>();
+    let live_playback = snapshot
+        .sink_inputs
+        .iter()
+        .filter(|client| !client.corked && !is_vxscribe(client))
+        .collect::<Vec<_>>();
+    let mic_present = !live_mics.is_empty();
+    let playback_present = !live_playback.is_empty();
+    if !mic_present && !playback_present {
+        return None;
+    }
+    // The playback stream of an app that also captures the mic, e.g. Chrome's "Google Chrome"
+    // next to its "Google Chrome input".
+    let two_way = live_playback
+        .iter()
+        .find(|play| live_mics.iter().any(|mic| same_app(mic, play)));
+
+    let client_names = snapshot
+        .source_outputs
+        .iter()
+        .chain(snapshot.sink_inputs.iter())
+        .filter(|client| !client.corked && !is_vxscribe(client))
+        .flat_map(|client| {
+            [
+                client.application_name.as_deref().unwrap_or_default(),
+                client.process_binary.as_deref().unwrap_or_default(),
+                client.stream_name.as_str(),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let client_app = client_names
+        .iter()
+        .find_map(|name| classify_meeting_app(name));
+    let tab_app = tab.and_then(|tab| classify_meeting_app(&format!("{} {}", tab.title, tab.url)));
+    let app_name = tab_app
+        .or(client_app)
+        .map(str::to_string)
+        .or_else(|| two_way.map(|play| display_client_name(play)))?;
+
+    // A matching browser call tab is strong evidence; client names alone need both active
+    // capture and playback to avoid reporting a passive app launch as a meeting.
+    let confidence = if tab_app.is_some() {
+        if mic_present && playback_present {
+            0.98
+        } else {
+            0.90
+        }
+    } else if two_way.is_some() {
+        0.88
+    } else if client_app.is_some() && mic_present && playback_present {
+        0.82
+    } else if mic_present {
+        0.68
+    } else {
+        0.58
+    };
+    Some(DetectedMeeting {
+        app_name,
+        window_title: tab.map(|tab| tab.title.clone()),
+        chrome_tab_title: tab.map(|tab| tab.title.clone()),
+        active_mic_clients: live_mics.iter().map(|c| display_client_name(c)).collect(),
+        active_playback_clients: live_playback
+            .iter()
+            .map(|c| display_client_name(c))
+            .collect(),
+        confidence,
+        detected_at: Utc::now(),
+    })
+}
+
+/// Same program: its binary when the server reports one, else its name without Chrome's
+/// " input" suffix.
+fn same_app(a: &PulseAudioClient, b: &PulseAudioClient) -> bool {
+    if let (Some(x), Some(y)) = (&a.process_binary, &b.process_binary) {
+        return !x.is_empty() && x.eq_ignore_ascii_case(y);
+    }
+    let name = |c: &PulseAudioClient| {
+        let n = c.application_name.as_deref().unwrap_or_default().trim();
+        n.strip_suffix(" input").unwrap_or(n).to_ascii_lowercase()
+    };
+    !name(a).is_empty() && name(a) == name(b)
 }
 
 fn is_vxscribe(client: &PulseAudioClient) -> bool {
@@ -499,5 +537,118 @@ mod tests {
         assert_eq!(tabs.len(), 1);
         assert_eq!(tabs[0].title, "Meet \"Planning\" 🚀");
         assert_eq!(tabs[0].url, "https://meet.google.com/abc");
+    }
+
+    /// Streams as the live check listed them (`runs/live-chrome-call.txt`): Chrome's capture is
+    /// "Google Chrome input" / "RecordStream", its playback "Google Chrome" / "Playback".
+    fn stream(app: &str, binary: &str, name: &str, device: u32, corked: bool) -> PulseAudioClient {
+        PulseAudioClient {
+            client_index: 1,
+            device_index: device,
+            stream_name: name.into(),
+            application_name: Some(app.into()),
+            process_binary: Some(binary.into()),
+            process_id: Some("217".into()),
+            corked,
+        }
+    }
+
+    const MIC: u32 = 59;
+    const MONITOR: u32 = 39;
+
+    fn snapshot(mics: Vec<PulseAudioClient>, plays: Vec<PulseAudioClient>) -> PulseSnapshot {
+        PulseSnapshot {
+            server_name: None,
+            server_version: None,
+            default_source_name: None,
+            default_sink_name: None,
+            default_monitor_name: None,
+            sources: vec![
+                PulseSource {
+                    index: MIC,
+                    name: "mic".into(),
+                    monitor_of_sink_name: None,
+                },
+                PulseSource {
+                    index: MONITOR,
+                    name: "speakers.monitor".into(),
+                    monitor_of_sink_name: Some("speakers".into()),
+                },
+            ],
+            sinks: vec![],
+            source_outputs: mics,
+            sink_inputs: plays,
+        }
+    }
+
+    fn chrome_mic(corked: bool) -> PulseAudioClient {
+        stream("Google Chrome input", "chrome", "RecordStream", MIC, corked)
+    }
+
+    fn chrome_playback() -> PulseAudioClient {
+        stream("Google Chrome", "chrome", "Playback", 52, false)
+    }
+
+    #[test]
+    fn a_call_in_a_browser_tab_is_a_meeting_without_any_debug_port() {
+        let m = assess(
+            &snapshot(vec![chrome_mic(false)], vec![chrome_playback()]),
+            None,
+        )
+        .expect("a browser call");
+        assert!(m.confidence >= 0.8, "{m:?}");
+        assert_eq!(m.app_name, "Google Chrome");
+        // Muted (Chrome keeps the capture open and uncorked): still the same meeting.
+        assert!(
+            assess(
+                &snapshot(vec![chrome_mic(false)], vec![chrome_playback()]),
+                None
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn a_video_or_music_in_the_browser_is_not_a_meeting() {
+        let only_playback = assess(&snapshot(vec![], vec![chrome_playback()]), None);
+        assert!(
+            only_playback.as_ref().is_none_or(|m| m.confidence < 0.8),
+            "{only_playback:?}"
+        );
+        // A corked capture (a page that opened the mic and paused it) is not live.
+        let corked = assess(
+            &snapshot(vec![chrome_mic(true)], vec![chrome_playback()]),
+            None,
+        );
+        assert!(
+            corked.as_ref().is_none_or(|m| m.confidence < 0.8),
+            "{corked:?}"
+        );
+    }
+
+    #[test]
+    fn dictation_holding_the_mic_while_the_browser_plays_a_video_is_not_a_meeting() {
+        let dictation = stream(
+            "ALSA plug-in [python3]",
+            "python3",
+            "ALSA Capture",
+            MIC,
+            false,
+        );
+        let m = assess(&snapshot(vec![dictation], vec![chrome_playback()]), None);
+        assert!(m.as_ref().is_none_or(|m| m.confidence < 0.8), "{m:?}");
+    }
+
+    #[test]
+    fn a_browser_recording_the_speakers_monitor_is_not_a_meeting() {
+        let monitor = stream(
+            "Google Chrome input",
+            "chrome",
+            "RecordStream",
+            MONITOR,
+            false,
+        );
+        let m = assess(&snapshot(vec![monitor], vec![chrome_playback()]), None);
+        assert!(m.as_ref().is_none_or(|m| m.confidence < 0.8), "{m:?}");
     }
 }
