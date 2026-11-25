@@ -213,20 +213,20 @@ pub fn readiness(state: &AppState, config: &AppConfig, secrets: &SecretStore) ->
     let mut missing = Vec::new();
     if !stt {
         missing.push(format!(
-            "a {} key, for the transcript (Settings › Providers)",
+            "{} API key, for the transcript (Settings › Providers)",
             label(config.default_stt_vendor)
         ));
     }
     if !llm {
         missing.push(format!(
-            "a {} key, for the notes (Settings › Providers)",
+            "{} API key, for the notes (Settings › Providers)",
             label(config.default_llm_vendor)
         ));
     }
     if !drive && !google_app {
-        missing.push("a Google sign-in app (Settings › Sign-in apps): this copy of VXScribe was built without one, so Connect Google cannot work until one is added; then a Google account for Drive".to_string());
+        missing.push("Google sign-in app (Settings › Sign-in apps): this copy of VXScribe was built without one, so Connect Google cannot work until one is added; then a Google account for Drive".to_string());
     } else if !drive {
-        missing.push("a Google account for Drive (Connect Google)".to_string());
+        missing.push("Google account for Drive (Connect Google)".to_string());
     }
     let recording_now = if !stt {
         "A recording made now is kept on this computer and waits; it is transcribed and finished by itself once the transcript key is saved."
