@@ -143,6 +143,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 db,
                 Arc::new(NativeAudioCapturer::new()),
             ));
+            let recovered = recording::recover_interrupted_recordings(&state).await;
+            if recovered > 0 {
+                tracing::info!(recovered, "finalized and queued interrupted recordings");
+            }
 
             vx_app::pipeline::Pipeline {
                 state: state.clone(),
