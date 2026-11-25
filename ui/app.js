@@ -306,8 +306,12 @@ const STATUS_TEXT = {
   summarizing: "Writing notes", publishing: "Uploading to Drive", completed: "Done", failed: "Failed",
 };
 // "Done" only once it is in Drive; a meeting kept on this computer says so (the reason is in error_message).
-const localOnly = (m) => m.status === "completed" && !m.drive_folder_url;
-const statusText = (m) => (localOnly(m) ? "Saved on this computer only, not uploaded" : STATUS_TEXT[m.status] || m.status);
+// shortcut: keyed on the text meetings.rs writes when a delete stops part way; add a `deleting`
+// field to MeetingRecord if that text ever changes.
+const halfDeleted = (m) => !!m.error_message?.startsWith("Delete did not finish");
+const localOnly = (m) => m.status === "completed" && !m.drive_folder_url && !halfDeleted(m);
+const statusText = (m) => (halfDeleted(m) ? "Delete did not finish"
+  : localOnly(m) ? "Saved on this computer only, not uploaded" : STATUS_TEXT[m.status] || m.status);
 const clock = (sec) => {
   const s = Math.max(0, Math.round(sec || 0));
   const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = String(s % 60).padStart(2, "0");
@@ -388,7 +392,7 @@ async function showMeeting(id) {
   const drive = $("meeting-drive");
   drive.hidden = !m.drive_folder_url?.startsWith("https://");
   if (!drive.hidden) drive.href = m.drive_folder_url;
-  $("meeting-retry").hidden = android || !(m.status === "failed" || localOnly(m));
+  $("meeting-retry").hidden = android || halfDeleted(m) || !(m.status === "failed" || localOnly(m));
   $("meeting-retry").textContent = localOnly(m) ? "Upload to Drive" : "Retry";
   $("meeting-retry").dataset.id = m.id;
   // The 5 s refresh re-renders this page; an open confirmation for the same meeting stays open.

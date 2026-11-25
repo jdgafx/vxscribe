@@ -184,3 +184,4 @@ a {
 
 /* Something a recording made now still needs. */
 .card.attention { border-color: #b45309; grid-column: 1 / -1; }
+#meeting-error { display: block; border-radius: 8px; padding: 0.45rem 0.7rem; }
