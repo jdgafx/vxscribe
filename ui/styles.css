@@ -155,3 +155,7 @@ dialog#wizard::backdrop { background: rgb(2 6 23 / 0.75); }
   .default-row { grid-template-columns: 1fr; }
   .providers { grid-template-columns: 1fr; }
 }
+
+a {
+  color: var(--accent);
+}
