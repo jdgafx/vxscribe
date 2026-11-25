@@ -1010,6 +1010,13 @@ mod tests {
         let (status, body) = send(addr, "GET", "/api/settings", LOCAL, b"").await;
         assert_eq!(status, 200);
         assert!(body.contains("\"first_run\":true"), "{body}");
+        // No text-to-speech anywhere: not in the API, not in the Settings/wizard script.
+        assert!(
+            !body.contains("tts") && !body.contains("ElevenLabs"),
+            "{body}"
+        );
+        let (_, js) = send(addr, "GET", "/settings.js", LOCAL, b"").await;
+        assert!(js.contains("Speech-to-text") && !js.contains("tts") && !js.contains("Voice"));
         assert!(body.contains("\"vendor\":\"local_whisper\""), "{body}");
 
         // An existing OAuth token must survive a key save (both live in secrets.json).
@@ -1162,6 +1169,7 @@ mod tests {
         for bad in [
             &br#"{"stt":{"vendor":"eleven_labs","model":"x"}}"#[..],
             br#"{"stt":{"vendor":"local_whisper","model":"large-v3-turbo"}}"#,
+            br#"{"llm":{"vendor":"eleven_labs","model":"eleven_multilingual_v2"}}"#,
             br#"{"llm":{"vendor":"local_cli","model":"bash"}}"#,
             br#"{"llm":{"vendor":"open_router","model":"  "}}"#,
             br#"{"work_domains":["not a domain"]}"#,
@@ -1179,6 +1187,8 @@ mod tests {
             &br#"{"capability":"llm","vendor":"deepgram"}"#[..],
             br#"{"capability":"stt","vendor":"deepgram","api_key":"has space"}"#,
             br#"{"capability":"stt","vendor":"local_whisper"}"#,
+            br#"{"capability":"tts","vendor":"open_ai"}"#,
+            br#"{"capability":"tts","vendor":"eleven_labs"}"#,
         ] {
             assert_eq!(
                 send(addr, "POST", "/api/providers/test", &local, bad)

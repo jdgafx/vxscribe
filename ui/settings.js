@@ -1,7 +1,7 @@
 // Settings › Providers and the first-run setup wizard (desktop owner only).
 // Uses `api`, `$`, `android`, `connectAccount` from app.js. Every API string goes in via textContent.
 
-const CAPS = { stt: "Speech-to-text", llm: "Meeting notes", tts: "Voice" };
+const CAPS = { stt: "Speech-to-text", llm: "Meeting notes" };
 let settings = null;
 let catalog = [];
 
@@ -273,7 +273,7 @@ function renderSummary() {
   if (!settings) return;
   const s = settings;
   $("providers-summary").textContent =
-    `Speech: ${label(s.stt.vendor)} (${s.stt.model}) · Notes: ${label(s.llm.vendor)} (${s.llm.model}) · Voice: ${label(s.tts.vendor)}`;
+    `Speech: ${label(s.stt.vendor)} (${s.stt.model}) · Notes: ${label(s.llm.vendor)} (${s.llm.model})`;
 }
 
 async function showSettings() {
