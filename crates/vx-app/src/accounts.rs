@@ -19,7 +19,8 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(12 * 60 * 60);
 pub(crate) static SECRETS_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Application (client) ID of VXScribe's Microsoft Entra app "Universal VXScribe": a public
-/// client (no secret), any organization + personal accounts, redirect `http://localhost/callback`.
+/// client (no secret), any organization + personal accounts, redirects `http://127.0.0.1/callback`
+/// (what this app sends) and `http://localhost/callback` (older builds).
 /// A public identifier, so it lives in the source.
 pub const MICROSOFT_CLIENT_ID: &str = "35a9fd5f-7806-4e5a-8b5c-26192e37771d";
 
