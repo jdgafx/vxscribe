@@ -544,6 +544,65 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Records the notes system prompt, then answers like [`FakeLlm`].
+    struct PromptLlm(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl LlmProvider for PromptLlm {
+        fn vendor(&self) -> ProviderVendor {
+            ProviderVendor::OpenRouter
+        }
+        fn default_model(&self) -> &str {
+            "fake"
+        }
+        async fn complete(&self, request: LlmRequest) -> VxResult<LlmResponse> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(request.messages[0].content.clone());
+            FakeLlm.complete(request).await
+        }
+        async fn generate_meeting_notes(
+            &self,
+            transcript: &Transcript,
+            calendar_event: Option<&CalendarEvent>,
+            model_override: Option<&str>,
+            host_name: Option<&str>,
+        ) -> VxResult<MeetingNotes> {
+            MeetingNotesGenerator::generate(
+                self,
+                transcript,
+                calendar_event,
+                model_override,
+                host_name,
+            )
+            .await
+        }
+    }
+
+    /// The name saved in Settings is the one the notes prompt uses for the person recording.
+    #[tokio::test]
+    async fn notes_name_the_host_from_settings() {
+        let (state, root) = test_support::test_state();
+        state.config.write().unwrap().host_name = Some("Sam".into());
+        recording::start_recording(&state).await.unwrap();
+        recording::stop_recording(&state).await.unwrap();
+        let llm = Arc::new(PromptLlm(Default::default()));
+        let pipeline = Pipeline {
+            state: state.clone(),
+            stt: Some(Arc::new(FakeStt)),
+            llm: Some(llm.clone()),
+            calendar: None,
+            drive: None,
+        };
+        assert!(pipeline.run_next().await.unwrap()); // transcribe
+        assert!(pipeline.run_next().await.unwrap()); // summarize
+        let prompts = llm.0.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("notes for Sam") && prompts[0].contains("Channel 0 is Sam"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// Fails like a provider outage (retryable), never succeeds.
     struct DownStt;
 

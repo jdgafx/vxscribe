@@ -245,7 +245,8 @@ function hostNameRow() {
       status.textContent = err.message;
     }
   } }, "Save");
-  return el("div", { class: "default-row" }, el("strong", {}, "Your name in notes"), input, save, status);
+  // Same columns as the provider rows above: label, field, (no model), Save, status.
+  return el("div", { class: "default-row" }, el("strong", {}, "Your name in notes"), input, el("span"), save, status);
 }
 
 function renderProviders() {
