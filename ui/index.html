@@ -98,6 +98,32 @@
       </section>
     </main>
 
+    <main class="settings meeting" id="view-meeting" hidden>
+      <section class="card">
+        <a href="#" class="btn ghost" id="meeting-back">‹ Meeting Library</a>
+        <h2 id="meeting-title" class="meeting-title"></h2>
+        <dl id="meeting-facts" class="facts"></dl>
+        <p id="meeting-error" class="pill bad" hidden></p>
+        <div class="controls">
+          <a id="meeting-drive" class="btn" target="_blank" rel="noopener" hidden>Open in Drive</a>
+          <button type="button" id="meeting-retry" class="btn primary" hidden>Retry</button>
+          <span id="meeting-retry-status" class="muted" role="status"></span>
+        </div>
+      </section>
+      <section class="card">
+        <h2>Speakers</h2>
+        <ul id="meeting-speakers" class="list"></ul>
+      </section>
+      <section class="card">
+        <h2>Summary</h2>
+        <div id="meeting-summary" class="prose"></div>
+      </section>
+      <section class="card">
+        <h2>Transcript</h2>
+        <ol id="meeting-transcript" class="transcript"></ol>
+      </section>
+    </main>
+
     <dialog id="wizard" aria-labelledby="wizard-title">
       <div class="wizard-head">
         <p id="wizard-step" class="muted"></p>

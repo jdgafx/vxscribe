@@ -49,12 +49,6 @@ async function loadHealth() {
 
 async function loadMeetings() {
   const list = $("meetings-list");
-  const row = (text, cls) => {
-    const li = document.createElement("li");
-    if (cls) li.className = cls;
-    li.textContent = text;
-    return li;
-  };
   try {
     const items = await api("/api/meetings");
     // textContent only: titles come from filenames, calendars and LLMs (untrusted).
@@ -62,7 +56,9 @@ async function loadMeetings() {
       ...(items.length
         ? items.map((m) => {
             const li = row(` · ${m.status}`);
-            const title = document.createElement("strong");
+            const title = document.createElement("a");
+            title.href = `#meeting=${encodeURIComponent(m.id)}`;
+            title.className = "meeting-link";
             title.textContent = m.title;
             li.prepend(title);
             if (m.drive_folder_url?.startsWith("https://")) {
@@ -188,12 +184,157 @@ if (android) {
   $("btn-phone-stop").addEventListener("click", () => android.stopRecording());
 }
 
+// ---------- Meeting page (#meeting=<id>) ----------
+
+const STATUS_TEXT = {
+  recording: "Recording", captured: "Queued for transcription", transcribing: "Transcribing",
+  summarizing: "Writing notes", publishing: "Uploading to Drive", completed: "Done", failed: "Failed",
+};
+const clock = (sec) => {
+  const s = Math.max(0, Math.round(sec || 0));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = String(s % 60).padStart(2, "0");
+  return h ? `${h}:${String(m).padStart(2, "0")}:${r}` : `${m}:${r}`;
+};
+const speakerOf = (seg) => seg.speaker_name || seg.speaker_id || "Unknown";
+
+// Markdown from the notes step, shown as headings, bullets and paragraphs via textContent only.
+function renderNotes(md) {
+  const box = $("meeting-summary");
+  if (!md) return box.replaceChildren(row("No notes yet.", "muted"));
+  const out = [];
+  let list = null;
+  for (const raw of md.split("\n")) {
+    const line = raw.trim();
+    const heading = line.match(/^(#{1,6})\s+(.*)$/);
+    const bullet = line.match(/^(?:[-*]|\d+\.)\s+(.*)$/);
+    if (bullet) {
+      if (!list) out.push((list = document.createElement("ul")));
+      const li = document.createElement("li");
+      li.textContent = bullet[1].replace(/\*\*/g, "");
+      list.append(li);
+      continue;
+    }
+    list = null;
+    if (!line) continue;
+    const node = document.createElement(heading ? (heading[1].length <= 2 ? "h3" : "h4") : "p");
+    node.textContent = (heading ? heading[2] : line).replace(/\*\*/g, "");
+    out.push(node);
+  }
+  box.replaceChildren(...out);
+}
+
+function row(text, cls) {
+  const li = document.createElement("li");
+  if (cls) li.className = cls;
+  li.textContent = text;
+  return li;
+}
+
+let meetingTimer = null;
+async function showMeeting(id) {
+  clearTimeout(meetingTimer);
+  for (const v of ["view-home", "view-settings"]) $(v).hidden = true;
+  $("view-meeting").hidden = false;
+  let m;
+  try {
+    m = await api(`/api/meetings/${encodeURIComponent(id)}`);
+  } catch (err) {
+    $("meeting-title").textContent = `Unable to load this meeting: ${err.message}`;
+    return;
+  }
+  if (location.hash !== `#meeting=${encodeURIComponent(id)}`) return; // navigated away meanwhile
+  $("meeting-title").textContent = m.title;
+  document.title = `${m.title} · VXScribe`;
+  let transcript = null;
+  try { transcript = m.transcript_json ? JSON.parse(m.transcript_json) : null; } catch {}
+  const segments = transcript?.segments || [];
+  const started = new Date(m.started_at);
+  const duration = m.duration_ms ? m.duration_ms / 1000 : transcript?.duration_sec;
+  const facts = [
+    ["Date", started.toLocaleString([], { dateStyle: "medium", timeStyle: "short" })],
+    ["Length", duration ? clock(duration) : "—"],
+    ["Status", STATUS_TEXT[m.status] || m.status],
+    ["Calendar", m.calendar_event_id ? "Matched a calendar event" : "No calendar match"],
+    ["Drive", m.drive_folder_url ? "Published" : m.target_account_id ? "Not uploaded yet" : "Local only"],
+    ["Source", m.source],
+  ];
+  $("meeting-facts").replaceChildren(...facts.flatMap(([k, v]) => {
+    const dt = document.createElement("dt"), dd = document.createElement("dd");
+    dt.textContent = k;
+    dd.textContent = v;
+    return [dt, dd];
+  }));
+  $("meeting-error").hidden = !m.error_message;
+  $("meeting-error").textContent = m.error_message || "";
+  const drive = $("meeting-drive");
+  drive.hidden = !m.drive_folder_url?.startsWith("https://");
+  if (!drive.hidden) drive.href = m.drive_folder_url;
+  $("meeting-retry").hidden = android || m.status !== "failed";
+  $("meeting-retry").dataset.id = m.id;
+
+  const counts = new Map();
+  for (const seg of segments) {
+    const name = speakerOf(seg);
+    const c = counts.get(name) || { lines: 0, sec: 0 };
+    c.lines += 1;
+    c.sec += Math.max(0, (seg.end_sec || 0) - (seg.start_sec || 0));
+    counts.set(name, c);
+  }
+  $("meeting-speakers").replaceChildren(...(counts.size
+    ? [...counts].sort((a, b) => b[1].sec - a[1].sec)
+        .map(([name, c]) => row(`${name} · ${c.lines} lines · ${clock(c.sec)} talking`))
+    : [row("No transcript yet.", "muted")]));
+  renderNotes(m.summary_md);
+  $("meeting-transcript").replaceChildren(...(segments.length
+    ? segments.map((seg) => {
+        const li = document.createElement("li");
+        const time = document.createElement("span");
+        time.className = "ts";
+        time.textContent = clock(seg.start_sec);
+        const who = document.createElement("strong");
+        who.textContent = `${speakerOf(seg)}: `;
+        li.append(time, who, seg.text);
+        return li;
+      })
+    : [row("No transcript yet.", "muted")]));
+  if (!["completed", "failed"].includes(m.status)) meetingTimer = setTimeout(() => route(), 5000);
+}
+
+$("meeting-retry").addEventListener("click", async (event) => {
+  const btn = event.currentTarget;
+  btn.disabled = true;
+  $("meeting-retry-status").textContent = "Queuing…";
+  try {
+    await api(`/api/meetings/${encodeURIComponent(btn.dataset.id)}/retry`, { method: "POST" });
+    $("meeting-retry-status").textContent = "Queued. This page updates as it runs.";
+    await route();
+  } catch (err) {
+    $("meeting-retry-status").textContent = err.message;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+function route() {
+  const id = new URLSearchParams(location.hash.slice(1)).get("meeting");
+  if (id) return showMeeting(id);
+  clearTimeout(meetingTimer);
+  document.title = "Universal VXScribe";
+  if (!$("view-meeting").hidden) {
+    $("view-meeting").hidden = true;
+    $("view-home").hidden = false;
+    loadMeetings();
+  }
+}
+window.addEventListener("hashchange", route);
+
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("/sw.js").catch(() => {});
 }
 
 loadHealth();
 loadMeetings();
+route();
 if (!android) {
   loadAccounts();
   setInterval(loadAccounts, 5000);

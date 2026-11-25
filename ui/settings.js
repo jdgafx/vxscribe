@@ -277,6 +277,8 @@ function renderSummary() {
 }
 
 async function showSettings() {
+  $("view-meeting").hidden = true;
+  if (location.hash) history.replaceState(null, "", location.pathname + location.search);
   $("view-home").hidden = true;
   $("view-settings").hidden = false;
   $("nav-home").removeAttribute("aria-current");
@@ -288,6 +290,8 @@ async function showSettings() {
 }
 
 function showHome() {
+  $("view-meeting").hidden = true;
+  if (location.hash) history.replaceState(null, "", location.pathname + location.search);
   $("view-settings").hidden = true;
   $("view-home").hidden = false;
   $("nav-settings").removeAttribute("aria-current");

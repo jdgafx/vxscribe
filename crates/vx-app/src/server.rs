@@ -145,6 +145,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let protected = Router::new()
         .route("/api/health", get(health_handler))
         .route("/api/meetings", get(list_meetings_handler))
+        .route("/api/meetings/{id}", get(get_meeting_handler))
+        .route("/api/meetings/{id}/retry", post(retry_meeting_handler))
         .route("/api/record/start", post(record_start_handler))
         .route("/api/record/stop", post(record_stop_handler))
         .route("/api/models", get(list_models_handler))
@@ -221,10 +223,76 @@ async fn health_handler(
     }))
 }
 
+/// The library list; transcripts (megabytes for a long meeting) only come with one meeting.
 async fn list_meetings_handler(
     State(state): State<Arc<AppState>>,
 ) -> ApiResult<Json<Vec<MeetingRecord>>> {
-    Ok(Json(state.db.list_meetings(100)?))
+    let mut meetings = state.db.list_meetings(100)?;
+    for m in &mut meetings {
+        m.transcript_json = None;
+    }
+    Ok(Json(meetings))
+}
+
+fn find_meeting(state: &AppState, id: &str) -> ApiResult<MeetingRecord> {
+    let id = Uuid::parse_str(id).map_err(|_| VxError::InvalidInput("bad meeting id".into()))?;
+    Ok(state
+        .db
+        .get_meeting(id)?
+        .ok_or_else(|| VxError::NotFound(format!("meeting {id}")))?)
+}
+
+async fn get_meeting_handler(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> ApiResult<Json<MeetingRecord>> {
+    Ok(Json(find_meeting(&state, &id)?))
+}
+
+/// Re-queue a failed meeting at the first step it is missing (transcript, notes, Drive).
+async fn retry_meeting_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> ApiResult<Json<MeetingRecord>> {
+    require_local_owner(&caller)?;
+    let mut meeting = find_meeting(&state, &id)?;
+    if meeting.status != MeetingStatus::Failed {
+        return Err(ApiError::Conflict("only a failed meeting can be retried"));
+    }
+    use vx_core::{ChannelLayout, JobKind};
+    let (kind, payload, status) = if meeting.transcript_json.is_none() {
+        // shortcut: desktop captures are assumed stereo mic|monitor (the capture's own layout
+        // lives only in the first job's payload); store it on the meeting if mono captures appear.
+        let layout = if meeting.source == "desktop" {
+            ChannelLayout::StereoMicLeftMonitorRight
+        } else {
+            ChannelLayout::MonoExternal
+        };
+        let payload = json!({ "layout": layout }).to_string();
+        (JobKind::Transcribe, payload, MeetingStatus::Captured)
+    } else if meeting.folder_name.is_none()
+        || meeting.target_account_id.is_none()
+        || meeting.drive_folder_url.is_some()
+    {
+        // shortcut: the matched calendar event is not stored, so retried notes have no invite
+        // context; keep the event on the meeting record when that matters.
+        (JobKind::Summarize, "{}".into(), MeetingStatus::Summarizing)
+    } else {
+        (
+            JobKind::PublishDrive,
+            "{}".into(),
+            MeetingStatus::Publishing,
+        )
+    };
+    meeting.status = status;
+    meeting.error_message = None;
+    meeting.updated_at = Utc::now();
+    state.db.upsert_meeting(&meeting)?;
+    crate::pipeline::enqueue(&state.db, meeting.id, kind, payload)?;
+    tracing::info!(meeting_id = %meeting.id, kind = kind.as_str(), "meeting retry queued");
+    meeting.transcript_json = None;
+    Ok(Json(meeting))
 }
 
 async fn record_start_handler(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
@@ -854,6 +922,82 @@ mod tests {
                 .0,
             409
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn meeting_page_api_shows_one_meeting_and_retries_a_failed_one() {
+        let (addr, state, root) = spawn_app().await;
+        let mut m = recording::new_meeting(
+            Uuid::new_v4(),
+            "Acme pilot".into(),
+            "android:P".into(),
+            vx_core::AccountProfile::Personal,
+            Utc::now(),
+        );
+        m.status = MeetingStatus::Failed;
+        m.transcript_json = Some(r#"{"segments":[],"full_text":"hello"}"#.into());
+        m.error_message = Some("LLM down".into());
+        state.db.upsert_meeting(&m).unwrap();
+        let one = format!("/api/meetings/{}", m.id);
+
+        let (status, body) = send(addr, "GET", "/api/meetings", LOCAL, b"").await;
+        assert_eq!(status, 200);
+        assert!(
+            body.contains("Acme pilot") && !body.contains("full_text"),
+            "{body}"
+        );
+        let (status, body) = send(addr, "GET", &one, LOCAL, b"").await;
+        assert_eq!(status, 200);
+        assert!(body.contains("full_text"), "{body}");
+        let missing = format!("/api/meetings/{}", Uuid::new_v4());
+        assert_eq!(send(addr, "GET", &missing, LOCAL, b"").await.0, 404);
+        assert_eq!(
+            send(addr, "GET", "/api/meetings/nope", LOCAL, b"").await.0,
+            400
+        );
+        let other_user = "Host: 127.0.0.1:47821\r\n";
+        assert_eq!(send(addr, "GET", &one, other_user, b"").await.0, 401);
+
+        // Transcript present, no notes yet -> Summarize again.
+        let retry = format!("{one}/retry");
+        let (status, body) = send(addr, "POST", &retry, LOCAL, b"").await;
+        assert_eq!(status, 200, "{body}");
+        let job = state.db.claim_next_job().unwrap().expect("retry queued");
+        assert_eq!(
+            (job.kind, job.meeting_id),
+            (vx_core::JobKind::Summarize, Some(m.id))
+        );
+        let now = state.db.get_meeting(m.id).unwrap().unwrap();
+        assert_eq!(now.status, MeetingStatus::Summarizing);
+        assert!(now.error_message.is_none());
+        // Not failed any more: a second click must not queue a duplicate.
+        assert_eq!(send(addr, "POST", &retry, LOCAL, b"").await.0, 409);
+
+        // No transcript -> Transcribe; a phone upload is mono.
+        let mut m2 = now.clone();
+        m2.status = MeetingStatus::Failed;
+        m2.transcript_json = None;
+        state.db.upsert_meeting(&m2).unwrap();
+        assert_eq!(send(addr, "POST", &retry, LOCAL, b"").await.0, 200);
+        let job = state.db.claim_next_job().unwrap().expect("retry queued");
+        assert_eq!(job.kind, vx_core::JobKind::Transcribe);
+        assert!(
+            job.payload_json.contains("mono_external"),
+            "{}",
+            job.payload_json
+        );
+
+        // Notes written, routed, not in Drive yet -> PublishDrive.
+        let mut m3 = m2.clone();
+        m3.status = MeetingStatus::Failed;
+        m3.transcript_json = Some("{}".into());
+        m3.folder_name = Some("2026-11-24_19-26 — Acme".into());
+        m3.target_account_id = Some(Uuid::new_v4());
+        state.db.upsert_meeting(&m3).unwrap();
+        assert_eq!(send(addr, "POST", &retry, LOCAL, b"").await.0, 200);
+        let job = state.db.claim_next_job().unwrap().expect("retry queued");
+        assert_eq!(job.kind, vx_core::JobKind::PublishDrive);
         let _ = std::fs::remove_dir_all(root);
     }
 
