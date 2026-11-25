@@ -192,7 +192,7 @@ async function renderAccounts(list) {
     } }, "Remove");
     // Signed in before VXScribe asked only for its own Drive files (`drive.file`).
     const older = a.full_drive_access ? el("p", { class: "muted" },
-      "Signed in with an older VXScribe that could see all of your Drive. It keeps working. Reconnect to limit VXScribe to the folders it creates (it then starts a new VXScribe folder).") : null;
+      "Signed in with an older VXScribe that could see all of your Drive. It keeps working. Reconnect to limit VXScribe to the files and folders it created.") : null;
     return el("li", { class: "account" },
       el("div", { class: "account-head" }, el("strong", {}, a.email), " ",
         el("span", { class: "muted" }, KIND_TEXT[a.kind] || a.kind)), older,
