@@ -7,7 +7,7 @@ use crate::error::VxResult;
 use crate::types::{
     AudioLevels, CalendarEvent, CaptureArtifact, CaptureConfig, ConnectedAccount, DetectedMeeting,
     DriveInboxFile, LlmRequest, LlmResponse, MeetingNotes, ModelCatalogEntry, ProviderVendor,
-    PublishBundle, PublishedMeetingLinks, SttRequest, Transcript, TtsRequest, TtsResponse,
+    PublishBundle, PublishedMeetingLinks, SttRequest, Transcript,
 };
 
 /// Native in-process passive audio capture (L=Mic, R=Speaker Monitor) without virtual sinks.
@@ -42,15 +42,6 @@ pub trait SttProvider: Send + Sync {
     fn vendor(&self) -> ProviderVendor;
     fn default_model(&self) -> &str;
     async fn transcribe(&self, request: SttRequest) -> VxResult<Transcript>;
-}
-
-/// Pluggable Text-to-Speech provider (Deepgram Aura, OpenAI TTS, ElevenLabs, Gemini, OpenRouter).
-/// Owned and implemented by `vx-providers`.
-#[async_trait]
-pub trait TtsProvider: Send + Sync {
-    fn vendor(&self) -> ProviderVendor;
-    fn default_model(&self) -> &str;
-    async fn synthesize(&self, request: TtsRequest) -> VxResult<TtsResponse>;
 }
 
 /// Pluggable LLM provider for smart creative folder naming, speaker mapping, and structured notes.

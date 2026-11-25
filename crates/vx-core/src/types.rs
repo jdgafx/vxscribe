@@ -240,24 +240,6 @@ pub struct Transcript {
     pub created_at: DateTime<Utc>,
 }
 
-/// Request sent to a `TtsProvider`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TtsRequest {
-    pub text: String,
-    pub model_id: Option<String>,
-    pub voice: Option<String>,
-    pub output_format: AudioFormat,
-}
-
-/// Synthesized audio response from a `TtsProvider`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TtsResponse {
-    pub provider: ProviderVendor,
-    pub model_id: String,
-    pub mime_type: String,
-    pub audio_bytes: Vec<u8>,
-}
-
 /// Chat message for `LlmProvider`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmMessage {

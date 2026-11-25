@@ -18,6 +18,6 @@ pub use db::Database;
 pub use error::{VxError, VxResult};
 pub use traits::{
     AudioCapturer, CalendarProvider, DrivePublisher, LlmProvider, MeetingDetector,
-    ModelCatalogRefresher, SttProvider, TtsProvider,
+    ModelCatalogRefresher, SttProvider,
 };
 pub use types::*;

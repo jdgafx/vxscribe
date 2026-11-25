@@ -75,36 +75,6 @@ pub(crate) async fn response_json<T: DeserializeOwned>(
     })
 }
 
-pub(crate) async fn response_bytes(
-    response: Response,
-    vendor: ProviderVendor,
-) -> VxResult<(Vec<u8>, String)> {
-    let status = response.status();
-    if !status.is_success() {
-        return Err(status_error(vendor, status));
-    }
-    let mime = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream")
-        .split(';')
-        .next()
-        .unwrap_or("application/octet-stream")
-        .to_owned();
-    let bytes = response.bytes().await.map_err(|_| VxError::Provider {
-        provider: vendor.as_str().to_owned(),
-        detail: "could not read provider response".to_owned(),
-    })?;
-    if bytes.is_empty() {
-        return Err(VxError::Provider {
-            provider: vendor.as_str().to_owned(),
-            detail: "provider returned empty audio".to_owned(),
-        });
-    }
-    Ok((bytes.to_vec(), mime))
-}
-
 /// Largest file each vendor takes in one request. Deepgram and AssemblyAI get the file streamed
 /// from disk; the others get it whole (multipart or base64 JSON), so it is read into memory.
 pub(crate) const MAX_STREAMED_AUDIO: u64 = 2_000_000_000; // Deepgram: 2 GB per file
