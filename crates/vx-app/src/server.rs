@@ -33,9 +33,13 @@ pub struct AppState {
     pub secrets: RwLock<SecretStore>,
     pub db: Database,
     pub capturer: Arc<dyn AudioCapturer>,
+    /// Required (with a loopback peer and Host) for [`Caller::LocalOwner`].
+    pub owner_token: String,
     /// Serializes start/stop so two clicks (UI + tray) cannot race the capturer.
     pub record_lock: tokio::sync::Mutex<()>,
     /// Last Settings "Test" result per provider and capability (memory only; never holds keys).
+    /// Idempotent upload ids being written right now (a retry racing its original gets 409).
+    pub uploads_in_flight: std::sync::Mutex<std::collections::HashSet<Uuid>>,
     pub provider_tests: std::sync::Mutex<
         std::collections::HashMap<
             (vx_core::ProviderVendor, vx_core::ModelCapability),
@@ -52,7 +56,13 @@ impl AppState {
         db: Database,
         capturer: Arc<dyn AudioCapturer>,
     ) -> Self {
+        let owner_token = crate::auth::load_or_create_owner_token(&paths).unwrap_or_else(|err| {
+            // Fail closed: nobody can act as the owner until the config dir is writable.
+            tracing::error!(error = %err, "cannot save the owner token; the desktop UI is locked");
+            uuid::Uuid::new_v4().to_string() + &uuid::Uuid::new_v4().to_string()
+        });
         Self {
+            owner_token,
             paths,
             config: RwLock::new(config),
             secrets: RwLock::new(secrets),
@@ -60,6 +70,7 @@ impl AppState {
             capturer,
             record_lock: tokio::sync::Mutex::new(()),
             provider_tests: Default::default(),
+            uploads_in_flight: Default::default(),
         }
     }
 }
@@ -68,6 +79,7 @@ impl AppState {
 pub enum ApiError {
     Vx(VxError),
     Forbidden(&'static str),
+    Conflict(&'static str),
 }
 
 impl From<VxError> for ApiError {
@@ -87,6 +99,9 @@ impl IntoResponse for ApiError {
         let err = match self {
             Self::Forbidden(msg) => {
                 return (StatusCode::FORBIDDEN, Json(json!({ "error": msg }))).into_response();
+            }
+            Self::Conflict(msg) => {
+                return (StatusCode::CONFLICT, Json(json!({ "error": msg }))).into_response();
             }
             Self::Vx(err) => err,
         };
@@ -110,16 +125,28 @@ pub(crate) type ApiResult<T> = Result<T, ApiError>;
 
 /// Phone call/voice recordings are small; 1 GiB leaves room for long meetings.
 const MAX_UPLOAD_BYTES: usize = 1 << 30;
-const UPLOAD_EXTENSIONS: &[&str] = &[
-    "flac", "wav", "ogg", "opus", "m4a", "mp4", "aac", "mp3", "amr", "3gp", "webm",
-];
 
-/// Routes under `/api` and `/ws` require a [`Caller`] (loopback owner or paired device).
+/// The containers Transcribe can send to STT. Anything else is refused at upload with a clear
+/// error instead of being stored and failing later.
+fn upload_format(ext: &str) -> Option<AudioFormat> {
+    match ext {
+        "flac" => Some(AudioFormat::Flac),
+        "wav" => Some(AudioFormat::Wav),
+        "ogg" | "opus" => Some(AudioFormat::OggOpus),
+        "m4a" | "mp4" => Some(AudioFormat::M4a),
+        _ => None,
+    }
+}
+
+/// Routes under `/api` and `/ws` require a [`Caller`] (loopback owner with the owner token, or a
+/// paired device).
 /// The UI shell and the APK download stay public so an unpaired phone can bootstrap.
 pub fn build_router(state: Arc<AppState>) -> Router {
     let protected = Router::new()
         .route("/api/health", get(health_handler))
         .route("/api/meetings", get(list_meetings_handler))
+        .route("/api/meetings/{id}", get(get_meeting_handler))
+        .route("/api/meetings/{id}/retry", post(retry_meeting_handler))
         .route("/api/record/start", post(record_start_handler))
         .route("/api/record/stop", post(record_stop_handler))
         .route("/api/models", get(list_models_handler))
@@ -128,6 +155,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/devices", get(list_devices_handler))
         .route("/api/accounts", get(list_accounts_handler))
         .route("/api/accounts/connect", post(connect_account_handler))
+        .route(
+            "/api/accounts/client",
+            post(settings::save_oauth_client).delete(settings::remove_oauth_client),
+        )
         .route(
             "/api/settings",
             get(settings::get_settings).post(settings::update_settings),
@@ -192,10 +223,76 @@ async fn health_handler(
     }))
 }
 
+/// The library list; transcripts (megabytes for a long meeting) only come with one meeting.
 async fn list_meetings_handler(
     State(state): State<Arc<AppState>>,
 ) -> ApiResult<Json<Vec<MeetingRecord>>> {
-    Ok(Json(state.db.list_meetings(100)?))
+    let mut meetings = state.db.list_meetings(100)?;
+    for m in &mut meetings {
+        m.transcript_json = None;
+    }
+    Ok(Json(meetings))
+}
+
+fn find_meeting(state: &AppState, id: &str) -> ApiResult<MeetingRecord> {
+    let id = Uuid::parse_str(id).map_err(|_| VxError::InvalidInput("bad meeting id".into()))?;
+    Ok(state
+        .db
+        .get_meeting(id)?
+        .ok_or_else(|| VxError::NotFound(format!("meeting {id}")))?)
+}
+
+async fn get_meeting_handler(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> ApiResult<Json<MeetingRecord>> {
+    Ok(Json(find_meeting(&state, &id)?))
+}
+
+/// Re-queue a failed meeting at the first step it is missing (transcript, notes, Drive).
+async fn retry_meeting_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> ApiResult<Json<MeetingRecord>> {
+    require_local_owner(&caller)?;
+    let mut meeting = find_meeting(&state, &id)?;
+    if meeting.status != MeetingStatus::Failed {
+        return Err(ApiError::Conflict("only a failed meeting can be retried"));
+    }
+    use vx_core::{ChannelLayout, JobKind};
+    let (kind, payload, status) = if meeting.transcript_json.is_none() {
+        // shortcut: desktop captures are assumed stereo mic|monitor (the capture's own layout
+        // lives only in the first job's payload); store it on the meeting if mono captures appear.
+        let layout = if meeting.source == "desktop" {
+            ChannelLayout::StereoMicLeftMonitorRight
+        } else {
+            ChannelLayout::MonoExternal
+        };
+        let payload = json!({ "layout": layout }).to_string();
+        (JobKind::Transcribe, payload, MeetingStatus::Captured)
+    } else if meeting.folder_name.is_none()
+        || meeting.target_account_id.is_none()
+        || meeting.drive_folder_url.is_some()
+    {
+        // shortcut: the matched calendar event is not stored, so retried notes have no invite
+        // context; keep the event on the meeting record when that matters.
+        (JobKind::Summarize, "{}".into(), MeetingStatus::Summarizing)
+    } else {
+        (
+            JobKind::PublishDrive,
+            "{}".into(),
+            MeetingStatus::Publishing,
+        )
+    };
+    meeting.status = status;
+    meeting.error_message = None;
+    meeting.updated_at = Utc::now();
+    state.db.upsert_meeting(&meeting)?;
+    crate::pipeline::enqueue(&state.db, meeting.id, kind, payload)?;
+    tracing::info!(meeting_id = %meeting.id, kind = kind.as_str(), "meeting retry queued");
+    meeting.transcript_json = None;
+    Ok(Json(meeting))
 }
 
 async fn record_start_handler(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
@@ -286,13 +383,66 @@ async fn connect_account_handler(
     Ok(Json(json!({ "auth_url": auth_url })).into_response())
 }
 
+/// With an `Idempotency-Key`, the meeting id is derived from (caller, key), so a retry whose
+/// first attempt was stored (but whose response was lost) gets the same meeting back.
+fn upload_id(caller: &Caller, headers: &axum::http::HeaderMap) -> ApiResult<Uuid> {
+    let Some(key) = headers.get("idempotency-key") else {
+        return Ok(Uuid::new_v4());
+    };
+    let key = key
+        .to_str()
+        .ok()
+        .filter(|k| {
+            (1..=200).contains(&k.len())
+                && k.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+        })
+        .ok_or_else(|| {
+            VxError::InvalidInput("Idempotency-Key must be 1-200 of A-Z a-z 0-9 . _ : -".into())
+        })?;
+    let scope = match caller {
+        Caller::LocalOwner => "owner".to_string(),
+        Caller::Device(d) => d.id.to_string(),
+    };
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(format!("vx-upload\n{scope}\n{key}"));
+    let bytes: [u8; 16] = digest[..16].try_into().expect("sha256 is 32 bytes");
+    Ok(uuid::Builder::from_sha1_bytes(bytes).into_uuid())
+}
+
+/// Removes an upload id from [`AppState::uploads_in_flight`] however the handler returns.
+struct InFlight<'a>(&'a AppState, Uuid);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.0.uploads_in_flight.lock() {
+            set.remove(&self.1);
+        }
+    }
+}
+
 /// Multipart `file` field from the Android watcher/recorder (or desktop drag-drop). The stored
 /// name is server-generated; the client filename is only used for its extension and a title.
 async fn upload_handler(
     State(state): State<Arc<AppState>>,
     Extension(caller): Extension<Caller>,
+    headers: axum::http::HeaderMap,
     mut multipart: Multipart,
 ) -> ApiResult<Json<MeetingRecord>> {
+    let id = upload_id(&caller, &headers)?;
+    let fresh = state
+        .uploads_in_flight
+        .lock()
+        .map_err(|_| VxError::Config("upload lock poisoned".into()))?
+        .insert(id);
+    if !fresh {
+        return Err(ApiError::Conflict(
+            "this upload is still being received; retry shortly",
+        ));
+    }
+    let _in_flight = InFlight(&state, id);
+    if let Some(existing) = state.db.get_meeting(id)? {
+        return Ok(Json(existing)); // a retry of an upload we already stored and queued
+    }
     let bad = |e: axum::extract::multipart::MultipartError| VxError::InvalidInput(e.to_string());
     while let Some(field) = multipart.next_field().await.map_err(bad)? {
         if field.name() != Some("file") {
@@ -303,12 +453,13 @@ async fn upload_handler(
             .extension()
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase)
-            .filter(|e| UPLOAD_EXTENSIONS.contains(&e.as_str()))
-            .ok_or_else(|| {
-                VxError::InvalidInput(format!("unsupported audio file {file_name:?}"))
-            })?;
+            .unwrap_or_default();
+        let format = upload_format(&ext).ok_or_else(|| {
+            VxError::InvalidInput(format!(
+                "unsupported audio file {file_name:?}: upload FLAC, WAV, Ogg/Opus, M4A or MP4"
+            ))
+        })?;
 
-        let id = Uuid::new_v4();
         tokio::fs::create_dir_all(&state.paths.recordings_dir).await?;
         let path = state.paths.recordings_dir.join(format!("{id}.{ext}"));
         let byte_size = match write_field(field, &path).await {
@@ -342,15 +493,7 @@ async fn upload_handler(
         let mut meeting = recording::new_meeting(id, title, source, profile, now);
         meeting.status = MeetingStatus::Captured;
         meeting.audio_path = Some(path);
-        meeting.audio_format = match ext.as_str() {
-            "flac" => Some(AudioFormat::Flac),
-            "wav" => Some(AudioFormat::Wav),
-            "ogg" | "opus" => Some(AudioFormat::OggOpus),
-            "m4a" | "mp4" => Some(AudioFormat::M4a),
-            // shortcut: aac/mp3/amr/3gp/webm are stored but not typed, so Transcribe fails them;
-            // add variants (Deepgram accepts these containers too) when a client sends them.
-            _ => None,
-        };
+        meeting.audio_format = Some(format);
         meeting.ended_at = Some(now);
         state.db.upsert_meeting(&meeting)?;
         recording::enqueue_transcribe(&state.db, id, vx_core::ChannelLayout::MonoExternal)?;
@@ -512,7 +655,8 @@ mod tests {
         (text[9..12].parse().unwrap(), text)
     }
 
-    const LOCAL: &str = "Host: 127.0.0.1:47821\r\n";
+    /// The desktop browser: loopback Host plus the owner token (`test_support::OWNER_TOKEN`).
+    const LOCAL: &str = "Host: 127.0.0.1:47821\r\nAuthorization: Bearer test-owner-token-0123456789abcdefghijklmnopqrstuvwxyz\r\n";
     const REMOTE: &str = "Host: cgdarkstar-ws.example.ts.net\r\n";
 
     fn multipart(file_name: &str, bytes: &[u8]) -> (String, Vec<u8>) {
@@ -542,6 +686,31 @@ mod tests {
         assert!(body.contains("\"caller\":\"local\""));
 
         assert_eq!(send(addr, "GET", "/api/health", REMOTE, b"").await.0, 401);
+        // Another local account reaches loopback with a loopback Host, but has no owner token.
+        let other_user = "Host: 127.0.0.1:47821\r\n";
+        for (method, path) in [("GET", "/api/meetings"), ("POST", "/api/record/start")] {
+            assert_eq!(
+                send(addr, method, path, other_user, b"").await.0,
+                401,
+                "{path}"
+            );
+        }
+        let wrong = format!(
+            "{other_user}Authorization: Bearer {}x\r\n",
+            &crate::test_support::OWNER_TOKEN[1..]
+        );
+        assert_eq!(send(addr, "GET", "/api/meetings", &wrong, b"").await.0, 401);
+        // The owner token alone is not enough from a remote peer's Host (tailscale serve).
+        let remote_owner = format!(
+            "{REMOTE}Authorization: Bearer {}\r\n",
+            crate::test_support::OWNER_TOKEN
+        );
+        assert_eq!(
+            send(addr, "GET", "/api/meetings", &remote_owner, b"")
+                .await
+                .0,
+            401
+        );
         let csrf = format!("{LOCAL}Origin: https://evil.example\r\n");
         assert_eq!(
             send(addr, "POST", "/api/record/start", &csrf, b"").await.0,
@@ -556,7 +725,11 @@ mod tests {
         let ws = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
                   Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: http://127.0.0.1:47821\r\n";
         let mut stream = TcpStream::connect(addr).await.unwrap();
-        let handshake = format!("GET /ws/levels HTTP/1.1\r\n{LOCAL}{ws}\r\n");
+        // Browsers cannot set headers on a WebSocket, so the UI sends the owner token as `?token=`.
+        let handshake = format!(
+            "GET /ws/levels?token={} HTTP/1.1\r\n{other_user}{ws}\r\n",
+            crate::test_support::OWNER_TOKEN
+        );
         stream.write_all(handshake.as_bytes()).await.unwrap();
         let mut head = [0u8; 12];
         stream.read_exact(&mut head).await.unwrap();
@@ -652,6 +825,25 @@ mod tests {
                 .0,
             400
         );
+        // Formats Transcribe cannot send are refused up front, not stored and failed later.
+        for name in [
+            "call.mp3",
+            "call.amr",
+            "call.3gp",
+            "call.webm",
+            "call.aac",
+            "noext",
+        ] {
+            let (ct, body) = multipart(name, b"ID3audio");
+            let (status, text) =
+                send(addr, "POST", "/api/upload", &format!("{auth}{ct}"), &body).await;
+            assert_eq!(status, 400, "{name}");
+            assert!(
+                text.contains("upload FLAC, WAV, Ogg/Opus, M4A or MP4"),
+                "{text}"
+            );
+        }
+        assert!(state.db.list_meetings(10).unwrap().is_empty());
         let (ct, body) = multipart("Call with Bob.m4a", b"");
         assert_eq!(
             send(addr, "POST", "/api/upload", &format!("{auth}{ct}"), &body)
@@ -688,6 +880,124 @@ mod tests {
             .unwrap()
             .expect("transcribe job queued");
         assert_eq!(job.meeting_id, Some(m.id));
+
+        // The phone retries after a lost response: same key -> same meeting, no second job.
+        let keyed = format!("{auth}{ct}Idempotency-Key: media:42\r\n");
+        let (status, first) = send(addr, "POST", "/api/upload", &keyed, &body).await;
+        assert_eq!(status, 200, "{first}");
+        let (status, again) = send(addr, "POST", "/api/upload", &keyed, &body).await;
+        assert_eq!(status, 200, "{again}");
+        let id_of = |raw: &str| {
+            let json: serde_json::Value =
+                serde_json::from_str(&raw[raw.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+            json["id"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(id_of(&first), id_of(&again));
+        assert_eq!(state.db.list_meetings(10).unwrap().len(), 2);
+        assert!(state.db.claim_next_job().unwrap().is_some());
+        assert!(
+            state.db.claim_next_job().unwrap().is_none(),
+            "retry queued a second job"
+        );
+        // A different key is a different recording; a malformed key is refused.
+        let other = format!("{auth}{ct}Idempotency-Key: media:43\r\n");
+        let (_, third) = send(addr, "POST", "/api/upload", &other, &body).await;
+        assert_ne!(id_of(&third), id_of(&first));
+        let bad_key = format!("{auth}{ct}Idempotency-Key: has space\r\n");
+        assert_eq!(
+            send(addr, "POST", "/api/upload", &bad_key, &body).await.0,
+            400
+        );
+        // A retry racing its still-running original is told to come back, not duplicated.
+        let mut h = axum::http::HeaderMap::new();
+        h.insert("idempotency-key", "file:x.m4a:9".parse().unwrap());
+        let Ok(racing) = upload_id(&Caller::LocalOwner, &h) else {
+            panic!("valid key")
+        };
+        state.uploads_in_flight.lock().unwrap().insert(racing);
+        let owner_keyed = format!("{LOCAL}{ct}Idempotency-Key: file:x.m4a:9\r\n");
+        assert_eq!(
+            send(addr, "POST", "/api/upload", &owner_keyed, &body)
+                .await
+                .0,
+            409
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn meeting_page_api_shows_one_meeting_and_retries_a_failed_one() {
+        let (addr, state, root) = spawn_app().await;
+        let mut m = recording::new_meeting(
+            Uuid::new_v4(),
+            "Acme pilot".into(),
+            "android:P".into(),
+            vx_core::AccountProfile::Personal,
+            Utc::now(),
+        );
+        m.status = MeetingStatus::Failed;
+        m.transcript_json = Some(r#"{"segments":[],"full_text":"hello"}"#.into());
+        m.error_message = Some("LLM down".into());
+        state.db.upsert_meeting(&m).unwrap();
+        let one = format!("/api/meetings/{}", m.id);
+
+        let (status, body) = send(addr, "GET", "/api/meetings", LOCAL, b"").await;
+        assert_eq!(status, 200);
+        assert!(
+            body.contains("Acme pilot") && !body.contains("full_text"),
+            "{body}"
+        );
+        let (status, body) = send(addr, "GET", &one, LOCAL, b"").await;
+        assert_eq!(status, 200);
+        assert!(body.contains("full_text"), "{body}");
+        let missing = format!("/api/meetings/{}", Uuid::new_v4());
+        assert_eq!(send(addr, "GET", &missing, LOCAL, b"").await.0, 404);
+        assert_eq!(
+            send(addr, "GET", "/api/meetings/nope", LOCAL, b"").await.0,
+            400
+        );
+        let other_user = "Host: 127.0.0.1:47821\r\n";
+        assert_eq!(send(addr, "GET", &one, other_user, b"").await.0, 401);
+
+        // Transcript present, no notes yet -> Summarize again.
+        let retry = format!("{one}/retry");
+        let (status, body) = send(addr, "POST", &retry, LOCAL, b"").await;
+        assert_eq!(status, 200, "{body}");
+        let job = state.db.claim_next_job().unwrap().expect("retry queued");
+        assert_eq!(
+            (job.kind, job.meeting_id),
+            (vx_core::JobKind::Summarize, Some(m.id))
+        );
+        let now = state.db.get_meeting(m.id).unwrap().unwrap();
+        assert_eq!(now.status, MeetingStatus::Summarizing);
+        assert!(now.error_message.is_none());
+        // Not failed any more: a second click must not queue a duplicate.
+        assert_eq!(send(addr, "POST", &retry, LOCAL, b"").await.0, 409);
+
+        // No transcript -> Transcribe; a phone upload is mono.
+        let mut m2 = now.clone();
+        m2.status = MeetingStatus::Failed;
+        m2.transcript_json = None;
+        state.db.upsert_meeting(&m2).unwrap();
+        assert_eq!(send(addr, "POST", &retry, LOCAL, b"").await.0, 200);
+        let job = state.db.claim_next_job().unwrap().expect("retry queued");
+        assert_eq!(job.kind, vx_core::JobKind::Transcribe);
+        assert!(
+            job.payload_json.contains("mono_external"),
+            "{}",
+            job.payload_json
+        );
+
+        // Notes written, routed, not in Drive yet -> PublishDrive.
+        let mut m3 = m2.clone();
+        m3.status = MeetingStatus::Failed;
+        m3.transcript_json = Some("{}".into());
+        m3.folder_name = Some("2026-11-24_19-26 — Acme".into());
+        m3.target_account_id = Some(Uuid::new_v4());
+        state.db.upsert_meeting(&m3).unwrap();
+        assert_eq!(send(addr, "POST", &retry, LOCAL, b"").await.0, 200);
+        let job = state.db.claim_next_job().unwrap().expect("retry queued");
+        assert_eq!(job.kind, vx_core::JobKind::PublishDrive);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -700,6 +1010,13 @@ mod tests {
         let (status, body) = send(addr, "GET", "/api/settings", LOCAL, b"").await;
         assert_eq!(status, 200);
         assert!(body.contains("\"first_run\":true"), "{body}");
+        // No text-to-speech anywhere: not in the API, not in the Settings/wizard script.
+        assert!(
+            !body.contains("tts") && !body.contains("ElevenLabs"),
+            "{body}"
+        );
+        let (_, js) = send(addr, "GET", "/settings.js", LOCAL, b"").await;
+        assert!(js.contains("Speech-to-text") && !js.contains("tts") && !js.contains("Voice"));
         assert!(body.contains("\"vendor\":\"local_whisper\""), "{body}");
 
         // An existing OAuth token must survive a key save (both live in secrets.json).
@@ -765,6 +1082,59 @@ mod tests {
                 .is_none()
         );
 
+        // The OAuth app behind "Connect Google" is set from the UI, shown masked only.
+        let client_id = "123456789-abcdefgh.apps.googleusercontent.com";
+        let client_secret = "GOCSPX-test_secret_5678";
+        let req = format!(
+            r#"{{"provider":"google","client_id":"{client_id}","client_secret":"{client_secret}"}}"#
+        );
+        let (status, body) =
+            send(addr, "POST", "/api/accounts/client", &local, req.as_bytes()).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            !body.contains(client_id) && !body.contains(client_secret),
+            "echoed: {body}"
+        );
+        assert!(
+            body.contains("••••.com") && body.contains("••••5678"),
+            "{body}"
+        );
+        let saved = SecretStore::load(&state.paths).unwrap();
+        assert_eq!(saved.get_api_key("GOOGLE_CLIENT_ID"), Some(client_id));
+        assert_eq!(
+            saved.get_api_key("GOOGLE_CLIENT_SECRET"),
+            Some(client_secret)
+        );
+        assert!(
+            saved.get_oauth_token("acct-1").is_some(),
+            "OAuth token was lost"
+        );
+        let google = crate::accounts::provider_config("google", &state.paths).unwrap();
+        assert_eq!(google.client_id, client_id);
+        let (_, body) = send(addr, "GET", "/api/settings", LOCAL, b"").await;
+        assert!(!body.contains(client_id) && !body.contains(client_secret));
+        let (status, _) = send(
+            addr,
+            "POST",
+            "/api/accounts/client",
+            &local,
+            br#"{"provider":"yahoo","client_id":"abcdefghijklmnop"}"#,
+        )
+        .await;
+        assert_eq!(status, 400);
+        let (status, _) = send(
+            addr,
+            "DELETE",
+            "/api/accounts/client",
+            &local,
+            br#"{"provider":"google"}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let saved = SecretStore::load(&state.paths).unwrap();
+        assert!(saved.get_api_key("GOOGLE_CLIENT_ID").is_none());
+        assert!(saved.get_api_key("GOOGLE_CLIENT_SECRET").is_none());
+
         for bad in [
             r#"{"vendor":"assembly_ai","api_key":"two words"}"#,
             r#"{"vendor":"local_cli","api_key":"abcdefghijklmnop"}"#,
@@ -799,6 +1169,7 @@ mod tests {
         for bad in [
             &br#"{"stt":{"vendor":"eleven_labs","model":"x"}}"#[..],
             br#"{"stt":{"vendor":"local_whisper","model":"large-v3-turbo"}}"#,
+            br#"{"llm":{"vendor":"eleven_labs","model":"eleven_multilingual_v2"}}"#,
             br#"{"llm":{"vendor":"local_cli","model":"bash"}}"#,
             br#"{"llm":{"vendor":"open_router","model":"  "}}"#,
             br#"{"work_domains":["not a domain"]}"#,
@@ -816,6 +1187,8 @@ mod tests {
             &br#"{"capability":"llm","vendor":"deepgram"}"#[..],
             br#"{"capability":"stt","vendor":"deepgram","api_key":"has space"}"#,
             br#"{"capability":"stt","vendor":"local_whisper"}"#,
+            br#"{"capability":"tts","vendor":"open_ai"}"#,
+            br#"{"capability":"tts","vendor":"eleven_labs"}"#,
         ] {
             assert_eq!(
                 send(addr, "POST", "/api/providers/test", &local, bad)
@@ -853,6 +1226,16 @@ mod tests {
             ),
             ("POST", "/api/providers/key", key),
             ("DELETE", "/api/providers/key", br#"{"vendor":"deepgram"}"#),
+            (
+                "POST",
+                "/api/accounts/client",
+                br#"{"provider":"google","client_id":"abcdefghijklmnop"}"#,
+            ),
+            (
+                "DELETE",
+                "/api/accounts/client",
+                br#"{"provider":"google"}"#,
+            ),
             (
                 "POST",
                 "/api/providers/test",

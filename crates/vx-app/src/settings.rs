@@ -1,4 +1,4 @@
-//! Settings > Providers and the first-run wizard: which speech-to-text, notes and voice providers
+//! Settings > Providers and the first-run wizard: which speech-to-text and notes providers
 //! exist, whether each has a key (never the key itself), saving keys to `secrets.json`, a real tiny
 //! Test request per provider, and saving the defaults to `config.json`.
 
@@ -12,9 +12,9 @@ use serde_json::{Value, json};
 use vx_core::{
     AccountProfile, AppConfig, AudioFormat, ChannelLayout, LlmMessage, LlmProvider, LlmRequest,
     ModelCapability, ProviderVendor, SecretKeySource, SecretStore, SttProvider, SttRequest,
-    TtsProvider, TtsRequest, VxError, VxResult, provider_key_name,
+    VxError, VxResult, provider_key_name,
 };
-use vx_providers::{LlmRouter, SttRouter, TtsRouter};
+use vx_providers::{LlmRouter, SttRouter};
 
 use crate::auth::Caller;
 use crate::server::{ApiResult, AppState, require_local_owner};
@@ -25,31 +25,22 @@ struct ProviderInfo {
     /// Default model per capability; `None` means the provider does not offer it.
     stt: Option<&'static str>,
     llm: Option<&'static str>,
-    tts: Option<&'static str>,
     /// Why a listed provider cannot be selected yet.
     unavailable: Option<&'static str>,
 }
 
 const PROVIDERS: &[ProviderInfo] = &[
-    p(
-        ProviderVendor::Deepgram,
-        "Deepgram",
-        Some("nova-3"),
-        None,
-        Some("aura-2-thalia-en"),
-    ),
+    p(ProviderVendor::Deepgram, "Deepgram", Some("nova-3"), None),
     p(
         ProviderVendor::OpenAi,
         "OpenAI",
         Some("gpt-4o-transcribe"),
         Some("gpt-4.1-mini"),
-        Some("gpt-4o-mini-tts"),
     ),
     p(
         ProviderVendor::Groq,
         "Groq",
         Some("whisper-large-v3-turbo"),
-        None,
         None,
     ),
     p(
@@ -57,42 +48,30 @@ const PROVIDERS: &[ProviderInfo] = &[
         "AssemblyAI",
         Some("universal-2"),
         None,
-        None,
     ),
     p(
         ProviderVendor::Gemini,
         "Google Gemini",
         Some("gemini-2.5-flash"),
         Some("gemini-2.5-flash"),
-        Some("gemini-2.5-flash-preview-tts"),
     ),
     p(
         ProviderVendor::OpenRouter,
         "OpenRouter",
         Some("google/gemini-2.5-flash"),
         Some("openai/gpt-4.1-mini"),
-        Some("openai/gpt-4o-audio-preview"),
     ),
     p(
         ProviderVendor::Anthropic,
         "Anthropic",
         None,
         Some("claude-sonnet-4-5"),
-        None,
-    ),
-    p(
-        ProviderVendor::ElevenLabs,
-        "ElevenLabs",
-        None,
-        None,
-        Some("eleven_multilingual_v2"),
     ),
     p(
         ProviderVendor::LocalCli,
         "Claude / Codex plan (CLI)",
         None,
         Some("claude"),
-        None,
     ),
     ProviderInfo {
         unavailable: Some("Local whisper.cpp is not built into this version yet."),
@@ -100,7 +79,6 @@ const PROVIDERS: &[ProviderInfo] = &[
             ProviderVendor::LocalWhisper,
             "Local whisper.cpp",
             Some("large-v3-turbo"),
-            None,
             None,
         )
     },
@@ -111,30 +89,29 @@ const fn p(
     label: &'static str,
     stt: Option<&'static str>,
     llm: Option<&'static str>,
-    tts: Option<&'static str>,
 ) -> ProviderInfo {
     ProviderInfo {
         vendor,
         label,
         stt,
         llm,
-        tts,
         unavailable: None,
     }
 }
 
-fn info(vendor: ProviderVendor) -> &'static ProviderInfo {
+/// Speech-to-text and notes providers only: the recorder has no text-to-speech.
+fn info(vendor: ProviderVendor) -> VxResult<&'static ProviderInfo> {
     PROVIDERS
         .iter()
         .find(|p| p.vendor == vendor)
-        .expect("every vendor is listed")
+        .ok_or_else(|| VxError::InvalidInput(format!("{} is not offered", vendor.as_str())))
 }
 
 fn default_model(info: &ProviderInfo, cap: ModelCapability) -> Option<&'static str> {
     match cap {
         ModelCapability::Stt => info.stt,
         ModelCapability::Llm => info.llm,
-        ModelCapability::Tts => info.tts,
+        ModelCapability::Tts => None,
     }
 }
 
@@ -174,11 +151,41 @@ fn key_status(secrets: &SecretStore, vendor: ProviderVendor) -> Value {
     }
 }
 
+/// The OAuth app each "Connect" button signs in with: (provider, client id name, secret name).
+/// Same names `accounts::provider_config` reads, in `secrets.json` or the environment.
+const OAUTH_CLIENTS: &[(&str, &str, Option<&str>)] = &[
+    ("google", "GOOGLE_CLIENT_ID", Some("GOOGLE_CLIENT_SECRET")),
+    ("microsoft", "MS_CLIENT_ID", None),
+];
+
+fn oauth_client(provider: &str) -> VxResult<(&'static str, Option<&'static str>)> {
+    OAUTH_CLIENTS
+        .iter()
+        .find(|(p, ..)| *p == provider)
+        .map(|(_, id, secret)| (*id, *secret))
+        .ok_or_else(|| {
+            VxError::InvalidInput(format!(
+                "unknown provider {provider:?}; expected google or microsoft"
+            ))
+        })
+}
+
+/// Configured or not, and only ever masked.
+fn named_secret_status(secrets: &SecretStore, name: &str) -> Value {
+    let saved = secrets.get_api_key(name).map(|v| ("saved", v.to_owned()));
+    let env = || std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    match saved.or_else(|| env().map(|v| ("environment", v))) {
+        Some((source, v)) => {
+            json!({ "configured": true, "source": source, "masked": mask_key(&v) })
+        }
+        None => json!({ "configured": false, "source": null }),
+    }
+}
+
 fn caps_json(config: &AppConfig) -> Value {
     json!({
         "stt": { "vendor": config.default_stt_vendor, "model": config.default_stt_model },
         "llm": { "vendor": config.default_llm_vendor, "model": config.default_llm_model },
-        "tts": { "vendor": config.default_tts_vendor, "model": config.default_tts_model },
     })
 }
 
@@ -206,7 +213,7 @@ fn view(state: &AppState) -> VxResult<Value> {
             json!({
                 "vendor": v,
                 "label": p.label,
-                "models": { "stt": p.stt, "llm": p.llm, "tts": p.tts },
+                "models": { "stt": p.stt, "llm": p.llm },
                 "needs_key": provider_key_name(v).is_some(),
                 "key_name": provider_key_name(v),
                 "unavailable": p.unavailable,
@@ -221,6 +228,17 @@ fn view(state: &AppState) -> VxResult<Value> {
     out["default_profile"] = json!(config.default_profile);
     out["work_domains"] = json!(config.work_domains);
     out["providers"] = json!(providers);
+    out["oauth_clients"] = OAUTH_CLIENTS
+        .iter()
+        .map(|(provider, id, secret)| {
+            json!({
+                "provider": provider,
+                "client_id_name": id,
+                "client_id": named_secret_status(&secrets, id),
+                "client_secret": secret.map(|s| named_secret_status(&secrets, s)),
+            })
+        })
+        .collect();
     Ok(out)
 }
 
@@ -252,7 +270,7 @@ fn clean_key(raw: &str) -> VxResult<String> {
 
 fn key_name(vendor: ProviderVendor) -> VxResult<&'static str> {
     provider_key_name(vendor).ok_or_else(|| {
-        VxError::InvalidInput(format!("{} does not use an API key", info(vendor).label))
+        VxError::InvalidInput(format!("{} does not use an API key", vendor.as_str()))
     })
 }
 
@@ -312,6 +330,62 @@ pub async fn remove_key(
 }
 
 #[derive(Deserialize)]
+pub struct OAuthClientRequest {
+    provider: String,
+    #[serde(default)]
+    client_id: Option<String>,
+    /// Google desktop clients have one; empty or absent removes a previously saved one.
+    #[serde(default)]
+    client_secret: Option<String>,
+}
+
+pub async fn save_oauth_client(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Json(req): Json<OAuthClientRequest>,
+) -> ApiResult<Json<Value>> {
+    require_local_owner(&caller)?;
+    let (id_name, secret_name) = oauth_client(&req.provider)?;
+    let id = clean_key(req.client_id.as_deref().unwrap_or_default())?;
+    let secret = match req.client_secret.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() && secret_name.is_some() => Some(clean_key(s)?),
+        _ => None,
+    };
+    update_secrets(&state, |s| {
+        s.set_api_key(id_name, id);
+        if let Some(name) = secret_name {
+            match secret {
+                Some(v) => s.set_api_key(name, v),
+                None => {
+                    s.remove_api_key(name);
+                }
+            }
+        }
+    })
+    .await?;
+    tracing::info!(provider = %req.provider, "OAuth client saved");
+    Ok(Json(view(&state)?))
+}
+
+pub async fn remove_oauth_client(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Json(req): Json<OAuthClientRequest>,
+) -> ApiResult<Json<Value>> {
+    require_local_owner(&caller)?;
+    let (id_name, secret_name) = oauth_client(&req.provider)?;
+    update_secrets(&state, |s| {
+        s.remove_api_key(id_name);
+        if let Some(name) = secret_name {
+            s.remove_api_key(name);
+        }
+    })
+    .await?;
+    tracing::info!(provider = %req.provider, "OAuth client removed");
+    Ok(Json(view(&state)?))
+}
+
+#[derive(Deserialize)]
 pub struct TestRequest {
     capability: ModelCapability,
     vendor: ProviderVendor,
@@ -326,7 +400,7 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(90);
 /// 3 s of speech ("Testing, one, two, three."), 16 kHz mono FLAC.
 const TEST_CLIP: &[u8] = include_bytes!("../assets/provider-test.flac");
 
-/// Runs one real, tiny request (a 3 s spoken clip, a one-word reply, or one spoken word).
+/// Runs one real, tiny request (a 3 s spoken clip or a one-word reply).
 /// A failed test is a normal answer (`ok: false`), not an HTTP error.
 pub async fn test_provider(
     State(state): State<Arc<AppState>>,
@@ -334,7 +408,7 @@ pub async fn test_provider(
     Json(req): Json<TestRequest>,
 ) -> ApiResult<Json<Value>> {
     require_local_owner(&caller)?;
-    let p = info(req.vendor);
+    let p = info(req.vendor)?;
     let cap = req.capability;
     let fallback = default_model(p, cap).ok_or_else(|| {
         VxError::InvalidInput(format!("{} does not offer {}", p.label, cap_name(cap)))
@@ -402,7 +476,7 @@ fn current_model(state: &AppState, cap: ModelCapability, vendor: ProviderVendor)
     let (v, m) = match cap {
         ModelCapability::Stt => (c.default_stt_vendor, &c.default_stt_model),
         ModelCapability::Llm => (c.default_llm_vendor, &c.default_llm_model),
-        ModelCapability::Tts => (c.default_tts_vendor, &c.default_tts_model),
+        ModelCapability::Tts => return None,
     };
     (v == vendor).then(|| m.clone())
 }
@@ -463,26 +537,9 @@ async fn run_test(
             let said: String = reply.content.trim().chars().take(40).collect();
             Ok(format!("Model replied: {said}"))
         }
-        ModelCapability::Tts => {
-            let mut tts = TtsRouter::new(vendor, model);
-            if let Some(k) = key {
-                tts = tts.with_api_key(k);
-            }
-            let audio = tts
-                .synthesize(TtsRequest {
-                    text: "OK".into(),
-                    model_id: None,
-                    // ElevenLabs has no default voice; this is its stock "Rachel" voice.
-                    voice: (vendor == ProviderVendor::ElevenLabs)
-                        .then(|| "21m00Tcm4TlvDq8gINrM".into()),
-                    output_format: AudioFormat::Wav,
-                })
-                .await?;
-            Ok(format!(
-                "Spoke a test word ({} bytes of audio).",
-                audio.audio_bytes.len()
-            ))
-        }
+        ModelCapability::Tts => Err(VxError::InvalidInput(
+            "text-to-speech is not part of VXScribe".into(),
+        )),
     }
 }
 
@@ -509,7 +566,6 @@ pub struct Choice {
 pub struct SettingsUpdate {
     stt: Option<Choice>,
     llm: Option<Choice>,
-    tts: Option<Choice>,
     default_profile: Option<AccountProfile>,
     work_domains: Option<Vec<String>>,
 }
@@ -523,7 +579,7 @@ fn choice(
     cap: ModelCapability,
     set: fn(&mut AppConfig, ProviderVendor, String),
 ) -> VxResult<Apply> {
-    let p = info(c.vendor);
+    let p = info(c.vendor)?;
     if default_model(p, cap).is_none() {
         return Err(VxError::InvalidInput(format!(
             "{} does not offer {}",
@@ -558,12 +614,6 @@ pub async fn update_settings(
         changes.push(choice(c, ModelCapability::Llm, |cfg, v, m| {
             cfg.default_llm_vendor = v;
             cfg.default_llm_model = m;
-        })?);
-    }
-    if let Some(c) = req.tts {
-        changes.push(choice(c, ModelCapability::Tts, |cfg, v, m| {
-            cfg.default_tts_vendor = v;
-            cfg.default_tts_model = m;
         })?);
     }
     if let Some(profile) = req.default_profile {
@@ -626,7 +676,6 @@ mod tests {
             Groq,
             AssemblyAi,
             Gemini,
-            ElevenLabs,
             LocalWhisper,
             LocalCli,
         ] {
@@ -636,6 +685,20 @@ mod tests {
                 "{v:?}"
             );
         }
+    }
+
+    #[test]
+    fn no_provider_offers_text_to_speech() {
+        assert!(
+            PROVIDERS
+                .iter()
+                .all(|p| p.vendor != ProviderVendor::ElevenLabs)
+        );
+        assert!(
+            PROVIDERS
+                .iter()
+                .all(|p| default_model(p, ModelCapability::Tts).is_none())
+        );
     }
 
     #[test]

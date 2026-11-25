@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
@@ -38,6 +39,16 @@ enum Command {
     Doctor,
     /// Generate and install `~/.config/systemd/user/vxscribe.service`.
     InstallSystemd,
+    /// Open the dashboard in the browser, signed in as the desktop owner.
+    Open {
+        /// Print the path of the launch page (it holds the owner token; 0600) instead of opening it.
+        #[arg(long)]
+        print: bool,
+    },
+}
+
+unsafe extern "C" {
+    fn umask(mask: u32) -> u32; // mode_t is u32 on Linux
 }
 
 #[tokio::main]
@@ -49,8 +60,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cli = Cli::parse();
+    // Recordings, transcripts, notes and the database are private whatever the session umask:
+    // everything this process creates is 0600 / 0700.
+    // SAFETY: umask(2) only swaps this process's file-mode creation mask; it cannot fail.
+    unsafe { umask(0o077) };
     let paths = XdgPaths::resolve()?;
     paths.ensure_dirs()?;
+    // Data written by an older build under a looser umask stays reachable only through these.
+    for dir in [&paths.data_dir, &paths.state_dir] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
 
     match cli.command.unwrap_or(Command::Serve {
         bind: None,
@@ -77,6 +96,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::InstallSystemd => {
             let unit_path = systemd::install_user_unit()?;
             println!("Installed systemd user unit at {}", unit_path.display());
+        }
+        Command::Open { print } => {
+            let config = AppConfig::load_or_default(&paths)?;
+            let port = config.bind_addr.parse::<SocketAddr>()?.port();
+            let ui_url = format!("http://127.0.0.1:{port}");
+            let token = vx_app::auth::load_or_create_owner_token(&paths)?;
+            if print {
+                println!(
+                    "{}",
+                    vx_app::auth::write_open_page(&paths, &ui_url, &token)?.display()
+                );
+            } else {
+                vx_app::tray::open_dashboard(&paths, &ui_url, &token);
+            }
         }
         Command::Serve {
             bind,

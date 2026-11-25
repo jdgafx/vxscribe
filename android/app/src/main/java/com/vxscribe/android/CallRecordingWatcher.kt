@@ -44,7 +44,7 @@ class CallRecordingWatcher(ctx: Context, params: WorkerParameters) : Worker(ctx,
                 if (done.contains(key)) continue
                 val name = c.getString(1) ?: "recording_$id.m4a"
                 val uri = ContentUris.withAppendedId(collection, id)
-                when (Uploader.upload(pairing, name, Uploader.contentBody(resolver, uri, c.getString(2)))) {
+                when (Uploader.upload(pairing, name, Uploader.contentBody(resolver, uri, c.getString(2)), "media:$id")) {
                     UploadResult.OK, UploadResult.REJECTED -> done.edit().putBoolean(key, true).apply()
                     UploadResult.RETRY -> retry = true
                     UploadResult.UNAUTHORIZED -> return Result.failure()

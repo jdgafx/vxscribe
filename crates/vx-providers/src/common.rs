@@ -105,14 +105,58 @@ pub(crate) async fn response_bytes(
     Ok((bytes.to_vec(), mime))
 }
 
-pub(crate) async fn read_audio(path: &Path) -> VxResult<Vec<u8>> {
-    let bytes = tokio::fs::read(path)
+/// Largest file each vendor takes in one request. Deepgram and AssemblyAI get the file streamed
+/// from disk; the others get it whole (multipart or base64 JSON), so it is read into memory.
+pub(crate) const MAX_STREAMED_AUDIO: u64 = 2_000_000_000; // Deepgram: 2 GB per file
+pub(crate) const MAX_UPLOAD_AUDIO: u64 = 25_000_000; // OpenAI and Groq: 25 MB per upload
+/// Gemini: 20 MB per inline request, and base64 adds a third.
+pub(crate) const MAX_INLINE_AUDIO: u64 = 14_000_000;
+
+/// Refuses an empty file, or one over the vendor's limit with a non-retried error that says what to
+/// do, before anything is read into memory or sent.
+pub(crate) async fn audio_len(path: &Path, vendor: ProviderVendor, max: u64) -> VxResult<u64> {
+    let len = tokio::fs::metadata(path)
         .await
-        .map_err(|_| VxError::Audio("could not read audio file".to_owned()))?;
-    if bytes.is_empty() {
+        .map_err(|_| VxError::Audio("could not read audio file".to_owned()))?
+        .len();
+    if len == 0 {
         return Err(VxError::Audio("audio file is empty".to_owned()));
     }
-    Ok(bytes)
+    if len > max {
+        // shortcut: no audio splitting (compressed audio needs a decoder to cut cleanly); add
+        // chunked uploads for these vendors if long meetings must go through them.
+        return Err(VxError::InvalidInput(format!(
+            "the recording is {} MB but {} takes at most {} MB per file; choose Deepgram or \
+             AssemblyAI for long meetings in Settings, then Retry",
+            len.div_ceil(1_000_000),
+            vendor.as_str(),
+            max / 1_000_000
+        )));
+    }
+    Ok(len)
+}
+
+pub(crate) async fn read_audio(path: &Path, vendor: ProviderVendor, max: u64) -> VxResult<Vec<u8>> {
+    audio_len(path, vendor, max).await?;
+    tokio::fs::read(path)
+        .await
+        .map_err(|_| VxError::Audio("could not read audio file".to_owned()))
+}
+
+/// Attach the file as a body read from disk while it uploads, with its exact Content-Length
+/// (a bare file stream would go out chunked).
+pub(crate) async fn stream_audio(
+    request: reqwest::RequestBuilder,
+    path: &Path,
+    vendor: ProviderVendor,
+) -> VxResult<reqwest::RequestBuilder> {
+    let len = audio_len(path, vendor, MAX_STREAMED_AUDIO).await?;
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|_| VxError::Audio("could not read audio file".to_owned()))?;
+    Ok(request
+        .header(reqwest::header::CONTENT_LENGTH, len)
+        .body(reqwest::Body::from(file)))
 }
 
 pub(crate) fn audio_content_type(format: vx_core::AudioFormat) -> &'static str {
@@ -134,6 +178,66 @@ pub(crate) fn parse_json_content(content: &str) -> VxResult<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn long_recordings_are_refused_up_front_where_the_vendor_cannot_take_them() {
+        let path = std::env::temp_dir().join(format!("vx-long-{}.ogg", std::process::id()));
+        // ~3 hours of Opus at 24 kbps, sparse: no disk or memory is used.
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(32_400_000).unwrap();
+        let err = read_audio(&path, ProviderVendor::OpenAi, MAX_UPLOAD_AUDIO)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, VxError::InvalidInput(_)), "{err}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("33 MB") && msg.contains("at most 25 MB"),
+            "{msg}"
+        );
+        let err = read_audio(&path, ProviderVendor::Gemini, MAX_INLINE_AUDIO).await;
+        assert!(matches!(err, Err(VxError::InvalidInput(_))));
+        file.set_len(0).unwrap();
+        let req = reqwest::Client::new().post("http://127.0.0.1:9/");
+        assert!(matches!(
+            stream_audio(req, &path, ProviderVendor::Deepgram).await,
+            Err(VxError::Audio(_))
+        ));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn streamed_audio_is_sent_with_its_length_not_chunked() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let path = std::env::temp_dir().join(format!("vx-stream-{}.ogg", std::process::id()));
+        std::fs::write(&path, vec![7u8; 300_000]).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 65536];
+            while buf.len() < 300_000 {
+                let n = sock.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&buf[..buf.len().min(2000)]).to_ascii_lowercase()
+        });
+        let req = reqwest::Client::new().post(format!("http://{addr}/listen"));
+        let req = stream_audio(req, &path, ProviderVendor::Deepgram)
+            .await
+            .unwrap();
+        assert!(req.send().await.unwrap().status().is_success());
+        let head = server.await.unwrap();
+        assert!(head.contains("content-length: 300000"), "{head}");
+        assert!(!head.contains("transfer-encoding"), "{head}");
+        let _ = std::fs::remove_file(path);
+    }
 
     #[tokio::test]
     async fn a_server_that_never_answers_times_out() {

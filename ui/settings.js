@@ -1,7 +1,7 @@
 // Settings › Providers and the first-run setup wizard (desktop owner only).
 // Uses `api`, `$`, `android`, `connectAccount` from app.js. Every API string goes in via textContent.
 
-const CAPS = { stt: "Speech-to-text", llm: "Meeting notes", tts: "Voice" };
+const CAPS = { stt: "Speech-to-text", llm: "Meeting notes" };
 let settings = null;
 let catalog = [];
 
@@ -156,6 +156,59 @@ function keyBox(p, cap, { getModel, manage = false, testOnly = false, onChange }
   return box;
 }
 
+// OAuth app ("client") a Connect button signs in with. Saved values come back masked only.
+const CLIENT_LABEL = { google: "Google", microsoft: "Microsoft" };
+const clientState = (s) => (!s?.configured ? "not set" : `${s.source === "environment" ? "from the environment" : "saved"} ${s.masked}`);
+
+function clientBox(c, onChange) {
+  const name = CLIENT_LABEL[c.provider];
+  const line = el("p", { class: "muted key-line" });
+  const draw = (cur) => {
+    line.textContent = `Client ID ${clientState(cur.client_id)}` +
+      (cur.client_secret ? ` · Client secret ${clientState(cur.client_secret)}` : "");
+  };
+  draw(c);
+  const field = (label, type) => el("input", { type, class: "input", autocomplete: "off", spellcheck: "false",
+    placeholder: label, "aria-label": `${name} ${label}` });
+  const id = field("Client ID", "text");
+  const secret = c.client_secret ? field("Client secret", "password") : null;
+  const result = el("p", { class: "test-result", role: "status" });
+  const done = (data, msg) => {
+    settings = data;
+    draw(settings.oauth_clients.find((x) => x.provider === c.provider));
+    result.replaceChildren(el("span", { class: "pill" }, msg));
+    onChange?.();
+  };
+  const save = el("button", { type: "button", class: "btn primary" }, "Save");
+  save.addEventListener("click", async () => {
+    if (!id.value.trim()) return id.focus();
+    try {
+      const data = await jsonPost("/api/accounts/client",
+        { provider: c.provider, client_id: id.value.trim(), client_secret: secret?.value.trim() || null });
+      id.value = "";
+      if (secret) secret.value = "";
+      done(data, `Saved. Connect ${name} now works.`);
+    } catch (err) {
+      result.replaceChildren(el("span", { class: "pill bad" }, err.message));
+    }
+  });
+  const remove = el("button", { type: "button", class: "btn ghost" }, "Remove");
+  remove.addEventListener("click", async () => {
+    try {
+      done(await jsonPost("/api/accounts/client", { provider: c.provider }, "DELETE"), "Removed.");
+    } catch (err) {
+      result.replaceChildren(el("span", { class: "pill bad" }, err.message));
+    }
+  });
+  return el("article", { class: "provider" },
+    el("div", { class: "provider-head" }, el("h3", {}, `${name} sign-in app`)),
+    el("div", { class: "key-box" }, line, id, secret, el("div", { class: "controls" }, save, remove), result));
+}
+
+function renderClients() {
+  $("clients-list").replaceChildren(...(settings.oauth_clients || []).map((c) => clientBox(c)));
+}
+
 // ---------- Settings page ----------
 
 function renderDefaults() {
@@ -220,10 +273,12 @@ function renderSummary() {
   if (!settings) return;
   const s = settings;
   $("providers-summary").textContent =
-    `Speech: ${label(s.stt.vendor)} (${s.stt.model}) · Notes: ${label(s.llm.vendor)} (${s.llm.model}) · Voice: ${label(s.tts.vendor)}`;
+    `Speech: ${label(s.stt.vendor)} (${s.stt.model}) · Notes: ${label(s.llm.vendor)} (${s.llm.model})`;
 }
 
 async function showSettings() {
+  $("view-meeting").hidden = true;
+  if (location.hash) history.replaceState(null, "", location.pathname + location.search);
   $("view-home").hidden = true;
   $("view-settings").hidden = false;
   $("nav-home").removeAttribute("aria-current");
@@ -231,9 +286,12 @@ async function showSettings() {
   await Promise.all([loadSettings(), loadCatalog()]);
   renderDefaults();
   renderProviders();
+  renderClients();
 }
 
 function showHome() {
+  $("view-meeting").hidden = true;
+  if (location.hash) history.replaceState(null, "", location.pathname + location.search);
   $("view-settings").hidden = true;
   $("view-home").hidden = false;
   $("nav-settings").removeAttribute("aria-current");
@@ -312,8 +370,12 @@ async function accountsStep() {
     await connectAccount(provider, status);
     setTimeout(load, 4000);
   } }, text);
+  // Connect needs the OAuth app first; ask for it here unless it is already set.
+  const clients = (settings.oauth_clients || []).filter((c) => !c.client_id.configured).map((c) => clientBox(c));
   return el("div", {},
     el("p", { class: "muted" }, "Connect your calendar and Drive once. Microsoft is optional. You can skip this and connect later from the Recorder page."),
+    clients.length ? el("p", { class: "muted" }, "Each Connect button needs the Client ID of your own OAuth app (Google Cloud console › Credentials › Desktop app; Microsoft Entra › App registrations). Paste it once:") : null,
+    ...clients,
     el("div", { class: "controls" }, btn("google", "Connect Google"), btn("microsoft", "Connect Microsoft")),
     status, list);
 }

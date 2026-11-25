@@ -91,6 +91,37 @@
         <p class="muted">Keys are saved only in <code>secrets.json</code> on this computer (owner-only file). A saved key is never shown again; you see its last 4 characters.</p>
         <div id="providers-list" class="providers"></div>
       </section>
+      <section class="card">
+        <h2>Sign-in apps</h2>
+        <p class="muted">The OAuth app (Client ID) that Connect Google / Connect Microsoft signs in with. Saved in <code>secrets.json</code> and shown masked only.</p>
+        <div id="clients-list" class="providers"></div>
+      </section>
+    </main>
+
+    <main class="settings meeting" id="view-meeting" hidden>
+      <section class="card">
+        <a href="#" class="btn ghost" id="meeting-back">‹ Meeting Library</a>
+        <h2 id="meeting-title" class="meeting-title"></h2>
+        <dl id="meeting-facts" class="facts"></dl>
+        <p id="meeting-error" class="pill bad" hidden></p>
+        <div class="controls">
+          <a id="meeting-drive" class="btn" target="_blank" rel="noopener" hidden>Open in Drive</a>
+          <button type="button" id="meeting-retry" class="btn primary" hidden>Retry</button>
+          <span id="meeting-retry-status" class="muted" role="status"></span>
+        </div>
+      </section>
+      <section class="card">
+        <h2>Speakers</h2>
+        <ul id="meeting-speakers" class="list"></ul>
+      </section>
+      <section class="card">
+        <h2>Summary</h2>
+        <div id="meeting-summary" class="prose"></div>
+      </section>
+      <section class="card">
+        <h2>Transcript</h2>
+        <ol id="meeting-transcript" class="transcript"></ol>
+      </section>
     </main>
 
     <dialog id="wizard" aria-labelledby="wizard-title">

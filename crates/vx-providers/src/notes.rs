@@ -5,12 +5,17 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use vx_core::{
     ActionItem, CalendarEvent, LlmMessage, LlmProvider, LlmRequest, LlmResponse, MeetingNotes,
-    ProviderVendor, SpeakerMapping, Transcript, VxError, VxResult,
+    ProviderVendor, SpeakerMapping, Transcript, TranscriptSegment, VxError, VxResult,
 };
 
 use crate::common;
 
 const MAX_FOLDER_NAME_CHARS: usize = 180;
+/// Transcript JSON per notes request (~30k tokens): inside every offered model's context with
+/// room for the reply. A longer meeting is noted part by part, then the parts are merged.
+const MAX_TRANSCRIPT_CHARS: usize = 120_000;
+/// About 12 hours of talk. Past that the meeting is refused instead of billed open-endedly.
+const MAX_PARTS: usize = 12;
 
 /// Smart meeting folder naming and structured Markdown generation.
 pub struct MeetingNotesGenerator;
@@ -23,7 +28,45 @@ impl MeetingNotesGenerator {
         model_override: Option<&str>,
     ) -> VxResult<MeetingNotes> {
         let model = model_override.filter(|m| !m.trim().is_empty());
-        let request = notes_request(transcript, calendar_event, model);
+        let parts = split_segments(&transcript.segments, MAX_TRANSCRIPT_CHARS);
+        if parts.len() <= 1 {
+            let request = notes_request(transcript, calendar_event, model);
+            let response = llm.complete(request).await?;
+            return notes_from_response(response, transcript, calendar_event);
+        }
+        if parts.len() > MAX_PARTS {
+            return Err(VxError::InvalidInput(format!(
+                "the transcript is too long for meeting notes ({} parts; at most {MAX_PARTS})",
+                parts.len()
+            )));
+        }
+        let mut partials = Vec::with_capacity(parts.len());
+        for (i, segments) in parts.iter().enumerate() {
+            let part = Transcript {
+                segments: segments.to_vec(),
+                full_text: String::new(),
+                ..transcript.clone()
+            };
+            let mut request = notes_request(&part, calendar_event, model);
+            request.messages[1].content = format!(
+                "This is part {} of {} of one long meeting, in order; write notes for this part only.\n{}",
+                i + 1,
+                parts.len(),
+                request.messages[1].content
+            );
+            let response = llm.complete(request).await?;
+            let value = common::parse_json_content(&response.content)?;
+            // Same schema check as the final notes, so a bad part fails here, not in the merge.
+            serde_json::from_value::<NotesPayload>(value.clone()).map_err(|_| {
+                VxError::Provider {
+                    provider: response.provider.as_str().to_owned(),
+                    detail: "meeting notes response did not match the required JSON schema"
+                        .to_owned(),
+                }
+            })?;
+            partials.push(value);
+        }
+        let request = merge_request(transcript, calendar_event, model, &partials);
         let response = llm.complete(request).await?;
         notes_from_response(response, transcript, calendar_event)
     }
@@ -47,6 +90,89 @@ impl MeetingNotesGenerator {
     }
 }
 
+/// Consecutive runs of segments whose JSON stays under `budget` characters each.
+fn split_segments(segments: &[TranscriptSegment], budget: usize) -> Vec<&[TranscriptSegment]> {
+    let mut parts = Vec::new();
+    let (mut start, mut used) = (0, 0);
+    for (i, segment) in segments.iter().enumerate() {
+        let size = segment_json(segment).to_string().len() + 1;
+        if used + size > budget && i > start {
+            parts.push(&segments[start..i]);
+            (start, used) = (i, 0);
+        }
+        used += size;
+    }
+    if start < segments.len() {
+        parts.push(&segments[start..]);
+    }
+    parts
+}
+
+fn segment_json(s: &TranscriptSegment) -> Value {
+    json!({
+        "start_sec":s.start_sec,
+        "end_sec":s.end_sec,
+        "channel":s.channel,
+        "speaker_id":s.speaker_id,
+        "speaker_name":s.speaker_name,
+        "text":s.text,
+        "confidence":s.confidence,
+    })
+}
+
+fn calendar_json(calendar_event: Option<&CalendarEvent>) -> Value {
+    json!(calendar_event.map(|event| json!({
+        "title": event.title,
+        "organizer": {"name":event.organizer_name, "email":event.organizer_email},
+        "attendees": event.attendees.iter().map(|a| json!({"name":a.display_name,"email":a.email,"response_status":a.response_status})).collect::<Vec<_>>(),
+        "description": event.description,
+        "start_time": event.start_time,
+        "end_time": event.end_time,
+        "meeting_url": event.meeting_url,
+    })))
+}
+
+fn meeting_date_time(transcript: &Transcript, calendar_event: Option<&CalendarEvent>) -> Value {
+    calendar_event
+        .map(|e| json!({"start":e.start_time,"end":e.end_time}))
+        .unwrap_or_else(|| json!({"transcript_created_at":transcript.created_at}))
+}
+
+/// One set of notes for the whole meeting from the notes of its parts (no transcript text).
+fn merge_request(
+    transcript: &Transcript,
+    calendar_event: Option<&CalendarEvent>,
+    model_override: Option<&str>,
+    partials: &[Value],
+) -> LlmRequest {
+    let mut speakers: Vec<(&str, Option<u8>)> = Vec::new();
+    for s in &transcript.segments {
+        if !speakers.contains(&(s.speaker_id.as_str(), s.channel)) {
+            speakers.push((s.speaker_id.as_str(), s.channel));
+        }
+    }
+    let context = json!({
+        "calendar_event": calendar_json(calendar_event),
+        "meeting_date_time": meeting_date_time(transcript, calendar_event),
+        "duration_sec": transcript.duration_sec,
+        "speakers": speakers.iter().map(|(id, ch)| json!({"speaker_id":id,"channel":ch})).collect::<Vec<_>>(),
+        "partial_notes": partials,
+    });
+    let mut request = notes_request(
+        &Transcript {
+            segments: Vec::new(),
+            full_text: String::new(),
+            ..transcript.clone()
+        },
+        calendar_event,
+        model_override,
+    );
+    request.messages[1].content = format!(
+        "These are notes for the consecutive parts of one long meeting, in order. Merge them into notes for the whole meeting: one title, one executive summary and one folder_name for the whole meeting; keep every distinct decision, action item, fact and open question once; speaker_map may only use speaker_id values listed under speakers. Preserve uncertainty instead of guessing.\n{context}"
+    );
+    request
+}
+
 pub(crate) fn notes_request(
     transcript: &Transcript,
     calendar_event: Option<&CalendarEvent>,
@@ -54,31 +180,15 @@ pub(crate) fn notes_request(
 ) -> LlmRequest {
     let system = r#"You create accurate, useful notes for Chris from a real meeting transcript. Ground every statement in the calendar context or transcript; never invent decisions, owners, dates, names, numbers, or follow-ups. Use readable names only when a voice can be confidently matched to a person named in the invite or transcript. Channel 0 is Chris. Unmatched speakers must retain a plain label such as Speaker 1. Produce a scannable, specific folder_name that explains the meeting topic at a glance (not a generic phrase), without the date prefix. Return exactly one JSON object with these required fields: title (string), executive_summary (string, a crisp TL;DR), folder_name (string, descriptive topic), key_decisions (array of strings), action_items (array of objects with owner, task, due where due is a string or null), key_facts_numbers (array of strings), open_questions_followups (array of strings), speaker_map (array of objects with raw_speaker_id, resolved_name, role_or_org string or null, confidence equal to high/medium/low). Return no prose outside JSON."#;
     let context = json!({
-        "calendar_event": calendar_event.map(|event| json!({
-            "title": event.title,
-            "organizer": {"name":event.organizer_name, "email":event.organizer_email},
-            "attendees": event.attendees.iter().map(|a| json!({"name":a.display_name,"email":a.email,"response_status":a.response_status})).collect::<Vec<_>>(),
-            "description": event.description,
-            "start_time": event.start_time,
-            "end_time": event.end_time,
-            "meeting_url": event.meeting_url,
-        })),
-        "meeting_date_time": calendar_event.map(|e| json!({"start":e.start_time,"end":e.end_time})).unwrap_or_else(|| json!({"transcript_created_at":transcript.created_at})),
+        "calendar_event": calendar_json(calendar_event),
+        "meeting_date_time": meeting_date_time(transcript, calendar_event),
         "transcript": {
             "provider": transcript.provider.as_str(),
             "model_id": transcript.model_id,
             "language": transcript.language,
             "duration_sec": transcript.duration_sec,
             // Segments carry every word; adding full_text would send the transcript twice.
-            "segments": transcript.segments.iter().map(|s| json!({
-                "start_sec":s.start_sec,
-                "end_sec":s.end_sec,
-                "channel":s.channel,
-                "speaker_id":s.speaker_id,
-                "speaker_name":s.speaker_name,
-                "text":s.text,
-                "confidence":s.confidence,
-            })).collect::<Vec<_>>(),
+            "segments": transcript.segments.iter().map(segment_json).collect::<Vec<_>>(),
         }
     });
     LlmRequest {
@@ -575,6 +685,113 @@ mod tests {
                 {"raw_speaker_id":"Speaker 1","resolved_name":"Sarah Lee","role_or_org":"Account lead","confidence":"high"}
             ]
         })
+    }
+
+    /// Answers every request with valid notes and keeps what it was sent.
+    struct RecordingLlm(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl LlmProvider for RecordingLlm {
+        fn vendor(&self) -> ProviderVendor {
+            ProviderVendor::OpenRouter
+        }
+        fn default_model(&self) -> &str {
+            "fake"
+        }
+        async fn complete(&self, request: LlmRequest) -> VxResult<LlmResponse> {
+            let user = request.messages[1].content.clone();
+            let mut calls = self.0.lock().unwrap();
+            calls.push(user);
+            let mut notes = payload();
+            notes["title"] = json!(format!("Notes {}", calls.len()));
+            Ok(LlmResponse {
+                provider: ProviderVendor::OpenRouter,
+                model_id: "fake".into(),
+                content: notes.to_string(),
+                input_tokens: None,
+                output_tokens: None,
+            })
+        }
+        async fn generate_meeting_notes(
+            &self,
+            transcript: &Transcript,
+            calendar_event: Option<&CalendarEvent>,
+            model_override: Option<&str>,
+        ) -> VxResult<MeetingNotes> {
+            MeetingNotesGenerator::generate(self, transcript, calendar_event, model_override).await
+        }
+    }
+
+    /// Three hours of two people talking: a segment every 5 seconds.
+    fn three_hour_transcript() -> Transcript {
+        let mut t = transcript();
+        t.duration_sec = 3.0 * 3600.0;
+        t.segments = (0..2160)
+            .map(|i| TranscriptSegment {
+                index: i,
+                start_sec: i as f64 * 5.0,
+                end_sec: i as f64 * 5.0 + 4.5,
+                channel: Some((i % 2) as u8),
+                speaker_id: if i % 2 == 0 { "Channel 0" } else { "Speaker 1" }.into(),
+                speaker_name: None,
+                text: format!("Line {i}: we went over the rollout budget, the Denver office and the next steps."),
+                confidence: Some(0.9),
+            })
+            .collect();
+        t.full_text = t
+            .segments
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        t
+    }
+
+    #[tokio::test]
+    async fn a_three_hour_transcript_is_noted_in_bounded_parts_then_merged() {
+        let transcript = three_hour_transcript();
+        let llm = RecordingLlm(Default::default());
+        let notes = MeetingNotesGenerator::generate(&llm, &transcript, None, None)
+            .await
+            .unwrap();
+        let calls = llm.0.lock().unwrap();
+        assert!(calls.len() >= 3, "{} requests", calls.len());
+        for (i, call) in calls.iter().enumerate() {
+            assert!(
+                call.len() <= MAX_TRANSCRIPT_CHARS + 5_000,
+                "request {i} is {} chars",
+                call.len()
+            );
+        }
+        // Every segment is noted exactly once across the parts.
+        for i in [0, 1079, 2159] {
+            let line = format!("Line {i}: ");
+            assert_eq!(
+                calls.iter().filter(|c| c.contains(&line)).count(),
+                1,
+                "{line}"
+            );
+        }
+        let merge = calls.last().unwrap();
+        assert!(merge.contains("partial_notes") && !merge.contains("Line 5: "));
+        assert_eq!(notes.title, format!("Notes {}", calls.len()));
+        // The speaker map is checked against the whole meeting's speakers.
+        assert_eq!(notes.speaker_map.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_transcript_past_the_part_limit_is_refused_before_any_request() {
+        let mut transcript = three_hour_transcript();
+        let more = transcript.segments.clone();
+        for _ in 0..5 {
+            transcript.segments.extend(more.iter().cloned());
+        }
+        let llm = RecordingLlm(Default::default());
+        let err = MeetingNotesGenerator::generate(&llm, &transcript, None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, VxError::InvalidInput(_)), "{err}");
+        assert!(llm.0.lock().unwrap().is_empty());
     }
 
     #[test]

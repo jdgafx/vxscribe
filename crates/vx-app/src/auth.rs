@@ -1,4 +1,7 @@
+use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Json;
@@ -6,8 +9,11 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use rand::RngCore;
 use serde_json::json;
-use vx_core::PairedDevice;
+use vx_core::{PairedDevice, VxResult, XdgPaths};
 
 use crate::pairing::verify_bearer_token;
 use crate::server::{ApiError, AppState};
@@ -15,7 +21,8 @@ use crate::server::{ApiError, AppState};
 /// Who is calling the API; inserted as a request extension by [`require_caller`].
 #[derive(Debug, Clone)]
 pub enum Caller {
-    /// The desktop owner, talking to the daemon over loopback.
+    /// The desktop owner: over loopback AND holding the owner token (another local account can
+    /// reach loopback too, but cannot read the token file).
     LocalOwner,
     /// A paired phone authenticated by its 256-bit bearer token.
     Device(PairedDevice),
@@ -46,6 +53,58 @@ fn is_loopback_authority(authority: &str) -> bool {
         || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+/// `<config>/owner_token`, 0600 inside the 0700 config dir. Created on first use.
+pub fn load_or_create_owner_token(paths: &XdgPaths) -> VxResult<String> {
+    let path = paths.config_dir.join("owner_token");
+    if let Ok(saved) = std::fs::read_to_string(&path) {
+        let saved = saved.trim();
+        if saved.len() >= 43 {
+            return Ok(saved.to_owned());
+        }
+    }
+    std::fs::create_dir_all(&paths.config_dir)?;
+    std::fs::set_permissions(&paths.config_dir, std::fs::Permissions::from_mode(0o700))?;
+    let mut raw = [0u8; 32];
+    rand::rng().fill_bytes(&mut raw);
+    let token = URL_SAFE_NO_PAD.encode(raw);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)?;
+    file.write_all(token.as_bytes())?;
+    Ok(token)
+}
+
+/// A 0600 page (in the 0700 config dir) that forwards the browser to the UI with the owner token in the URL fragment
+/// (never sent to the server, never in `xdg-open`'s world-readable argv). The UI keeps it and
+/// strips it from the address bar.
+pub fn write_open_page(paths: &XdgPaths, ui_url: &str, token: &str) -> VxResult<PathBuf> {
+    let path = paths.config_dir.join("open.html");
+    let target = format!("{ui_url}/#token={token}");
+    let page = format!(
+        "<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=\"0;url={target}\">\
+         <title>Opening VXScribe</title><a href=\"{target}\">Open VXScribe</a>"
+    );
+    let _ = std::fs::remove_file(&path); // recreate so the 0600 mode always applies
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    file.write_all(page.as_bytes())?;
+    Ok(path)
+}
+
+fn same_secret(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0, |acc, (x, y)| acc | (x ^ y))
+            == 0
+}
+
 fn bearer_token(req: &Request) -> Option<&str> {
     let from_header = req
         .headers()
@@ -68,7 +127,8 @@ pub async fn require_caller(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let caller = if is_local_owner(peer, req.headers()) {
+    let owner = bearer_token(&req).is_some_and(|t| same_secret(t, &state.owner_token));
+    let caller = if owner && is_local_owner(peer, req.headers()) {
         Caller::LocalOwner
     } else {
         match bearer_token(&req).map(|t| verify_bearer_token(&state.db, t)) {
@@ -101,6 +161,26 @@ mod tests {
     }
 
     const LOOPBACK: &str = "127.0.0.1:50000";
+
+    #[test]
+    fn owner_token_is_private_and_stable_and_the_launch_page_keeps_it_off_argv() {
+        let (state, root) = crate::test_support::test_state();
+        let mut paths = state.paths.clone();
+        paths.config_dir = root.join("fresh-config");
+        let token = load_or_create_owner_token(&paths).unwrap();
+        assert_eq!(URL_SAFE_NO_PAD.decode(&token).unwrap().len(), 32);
+        assert_eq!(load_or_create_owner_token(&paths).unwrap(), token);
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&paths.config_dir.join("owner_token")), 0o600);
+        assert_eq!(mode(&paths.config_dir), 0o700);
+
+        let page = write_open_page(&paths, "http://127.0.0.1:47821", &token).unwrap();
+        assert_eq!(mode(&page), 0o600);
+        assert!(!page.to_string_lossy().contains(&token));
+        let html = std::fs::read_to_string(&page).unwrap();
+        assert!(html.contains(&format!("http://127.0.0.1:47821/#token={token}")));
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn loopback_owner_rules() {

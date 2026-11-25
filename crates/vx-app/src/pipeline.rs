@@ -295,7 +295,12 @@ impl Pipeline {
         let bundle = PublishBundle {
             meeting_id: meeting.id,
             account_id: Uuid::nil(), // local only; Drive routing picks the account later
-            folder_name: notes.folder_name.clone(),
+            // A re-run (crash after the folder was written, or Retry) updates the same local and
+            // Drive folder; a new LLM name would orphan the first one.
+            folder_name: meeting
+                .folder_name
+                .clone()
+                .unwrap_or_else(|| notes.folder_name.clone()),
             summary_md: notes.markdown_body.clone(),
             transcript_md: MeetingNotesGenerator::render_transcript_markdown_with_notes(
                 &transcript,
@@ -732,10 +737,91 @@ mod tests {
         }
     }
 
+    /// Names the folder differently on every call, like a real LLM can.
+    struct RenamingLlm(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl LlmProvider for RenamingLlm {
+        fn vendor(&self) -> ProviderVendor {
+            ProviderVendor::OpenRouter
+        }
+        fn default_model(&self) -> &str {
+            "fake"
+        }
+        async fn complete(&self, request: LlmRequest) -> VxResult<LlmResponse> {
+            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut response = FakeLlm.complete(request).await?;
+            response.content = response
+                .content
+                .replace("Receptionist Launch Date", &format!("Take {n}"));
+            Ok(response)
+        }
+        async fn generate_meeting_notes(
+            &self,
+            transcript: &Transcript,
+            calendar_event: Option<&CalendarEvent>,
+            model_override: Option<&str>,
+        ) -> VxResult<MeetingNotes> {
+            MeetingNotesGenerator::generate(self, transcript, calendar_event, model_override).await
+        }
+    }
+
     #[tokio::test]
-    async fn meeting_is_named_from_its_calendar_event_and_published_to_the_routed_drive() {
+    async fn summarize_rerun_updates_the_same_folder_instead_of_renaming_it() {
         let (state, root) = test_support::test_state();
-        let personal = ConnectedAccount {
+        state.db.upsert_account(&personal_account()).unwrap();
+        recording::start_recording(&state).await.unwrap();
+        let meeting = recording::stop_recording(&state).await.unwrap();
+        let drive = Arc::new(FlakyDrive::default());
+        let pipeline = Pipeline {
+            state: state.clone(),
+            stt: Some(Arc::new(FakeStt)),
+            llm: Some(Arc::new(RenamingLlm(Default::default()))),
+            calendar: None,
+            drive: Some(drive.clone()),
+        };
+        assert!(pipeline.run_next().await.unwrap()); // transcribe
+        assert!(pipeline.run_next().await.unwrap()); // summarize -> "Take 0"
+        let first = state
+            .db
+            .get_meeting(meeting.id)
+            .unwrap()
+            .unwrap()
+            .folder_name;
+        assert!(first.as_deref().unwrap().ends_with("Take 0"), "{first:?}");
+        // The daemon dies after the folder was written; the Summarize job runs again.
+        enqueue(&state.db, meeting.id, JobKind::Summarize, "{}".into()).unwrap();
+        let later = Utc::now() + chrono::Duration::hours(1);
+        for _ in 0..3 {
+            let job = state.db.claim_next_job_at(later).unwrap().expect("job");
+            match job.kind {
+                JobKind::Summarize => pipeline.summarize(&job).await.unwrap(),
+                JobKind::PublishDrive => {
+                    let _ = pipeline.publish(&job).await;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+            state.db.complete_job(job.id, None, false).unwrap();
+        }
+        let m = state.db.get_meeting(meeting.id).unwrap().unwrap();
+        assert_eq!(
+            m.folder_name, first,
+            "the re-run renamed the meeting folder"
+        );
+        let dirs: Vec<_> = std::fs::read_dir(pipeline.meetings_root())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_dir())
+            .collect();
+        assert_eq!(dirs.len(), 1, "one local folder per meeting");
+        let calls = drive.0.lock().unwrap();
+        assert!(calls.len() >= 2);
+        assert!(calls.iter().all(|b| Some(&b.folder_name) == first.as_ref()));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn personal_account() -> ConnectedAccount {
+        ConnectedAccount {
             id: Uuid::new_v4(),
             label: "me@gmail.com".into(),
             email: "me@gmail.com".into(),
@@ -747,7 +833,13 @@ mod tests {
             drive_enabled: true,
             mail_invite_lookup_enabled: false,
             connected_at: Utc::now(),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn meeting_is_named_from_its_calendar_event_and_published_to_the_routed_drive() {
+        let (state, root) = test_support::test_state();
+        let personal = personal_account();
         state.db.upsert_account(&personal).unwrap();
         recording::start_recording(&state).await.unwrap();
         let meeting = recording::stop_recording(&state).await.unwrap();
