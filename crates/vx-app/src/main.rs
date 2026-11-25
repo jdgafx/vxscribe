@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
@@ -46,6 +47,10 @@ enum Command {
     },
 }
 
+unsafe extern "C" {
+    fn umask(mask: u32) -> u32; // mode_t is u32 on Linux
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -55,8 +60,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cli = Cli::parse();
+    // Recordings, transcripts, notes and the database are private whatever the session umask:
+    // everything this process creates is 0600 / 0700.
+    // SAFETY: umask(2) only swaps this process's file-mode creation mask; it cannot fail.
+    unsafe { umask(0o077) };
     let paths = XdgPaths::resolve()?;
     paths.ensure_dirs()?;
+    // Data written by an older build under a looser umask stays reachable only through these.
+    for dir in [&paths.data_dir, &paths.state_dir] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
 
     match cli.command.unwrap_or(Command::Serve {
         bind: None,
