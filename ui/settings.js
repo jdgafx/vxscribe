@@ -229,7 +229,26 @@ function renderDefaults() {
       }
     });
     return el("div", { class: "default-row" }, el("strong", {}, CAPS[cap]), select, field, save, status);
-  }), hostNameRow());
+  }), hostNameRow(), autoDetectRow());
+}
+
+// Record a meeting without a press when one starts; stop when it ends.
+function autoDetectRow() {
+  const box = el("input", { type: "checkbox", id: "auto-detect", checked: !!settings.auto_detect_meetings });
+  const status = el("span", { class: "muted", role: "status" });
+  box.addEventListener("change", async () => {
+    try {
+      settings = await jsonPost("/api/settings", { auto_detect_meetings: box.checked });
+      status.textContent = settings.auto_detect_meetings
+        ? "On. A Zoom, Teams, Meet or Webex call that starts is recorded, and stops when it ends."
+        : "Off. Press Start Recording yourself.";
+    } catch (err) {
+      box.checked = !box.checked;
+      status.textContent = err.message;
+    }
+  });
+  return el("div", { class: "default-row" }, el("strong", {}, "Record meetings automatically"),
+    el("label", { class: "check" }, box, " When a call starts"), el("span"), el("span"), status);
 }
 
 // What notes call the person recording (Channel 0). Empty: "the host".

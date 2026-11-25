@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
-use vx_audio::{NativeAudioCapturer, PulseRuntimeProbe};
+use vx_audio::{BotlessMeetingDetector, NativeAudioCapturer, PulseRuntimeProbe};
 use vx_core::{AppConfig, Database, SecretStore, XdgPaths, discover_deepgram_api_key};
 
 use vx_app::server::{AppState, build_router};
@@ -156,6 +156,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 drive: None,
             }
             .spawn();
+            vx_app::autodetect::spawn(state.clone(), Arc::new(BotlessMeetingDetector::new()));
 
             if !no_tray {
                 // Desktop browser must use a loopback Host to be trusted as the local owner.

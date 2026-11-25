@@ -38,7 +38,16 @@ impl AudioCapturer for FakeCapturer {
         let audio_path = config
             .output_dir
             .join(format!("{session_id}.{}", config.format.extension()));
-        std::fs::write(&audio_path, b"OggS-fake")?;
+        // One second of a generated 440 Hz tone (mic left, monitor right); never a real device.
+        let tone: Vec<i16> = (0..16_000)
+            .flat_map(|i| {
+                let v =
+                    ((i as f32 * 440.0 * std::f32::consts::TAU / 16_000.0).sin() * 8000.0) as i16;
+                [v, v / 2]
+            })
+            .collect();
+        let byte_size =
+            vx_audio::encode_interleaved_i16(&audio_path, config.format, 16_000, 2, &tone)?;
         let now = Utc::now();
         Ok(CaptureArtifact {
             session_id,
@@ -48,7 +57,7 @@ impl AudioCapturer for FakeCapturer {
             channels: 2,
             layout: ChannelLayout::StereoMicLeftMonitorRight,
             duration_ms: 1000,
-            byte_size: 9,
+            byte_size,
             started_at: now,
             ended_at: now,
             device_switches: 0,

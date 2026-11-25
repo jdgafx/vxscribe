@@ -4,6 +4,7 @@
 
 pub mod accounts;
 pub mod auth;
+pub mod autodetect;
 pub mod meetings;
 pub mod pairing;
 pub mod pipeline;

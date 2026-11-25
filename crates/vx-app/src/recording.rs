@@ -54,6 +54,11 @@ fn config_snapshot(state: &AppState) -> VxResult<vx_core::AppConfig> {
 }
 
 pub async fn start_recording(state: &AppState) -> VxResult<Uuid> {
+    start_recording_titled(state, None).await
+}
+
+/// Start capture; `title` names the meeting (auto-detection passes the app it saw).
+pub async fn start_recording_titled(state: &AppState, title: Option<String>) -> VxResult<Uuid> {
     let _guard = state.record_lock.lock().await;
     if let Some(active) = state.capturer.active_session().await {
         return Err(VxError::InvalidInput(format!(
@@ -78,7 +83,7 @@ pub async fn start_recording(state: &AppState) -> VxResult<Uuid> {
     let now = Utc::now();
     let mut meeting = new_meeting(
         session_id,
-        format!("Recording {}", now.format("%Y-%m-%d %H:%M UTC")),
+        title.unwrap_or_else(|| format!("Recording {}", now.format("%Y-%m-%d %H:%M UTC"))),
         "desktop".into(),
         config.default_profile,
         now,

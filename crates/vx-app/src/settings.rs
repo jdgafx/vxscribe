@@ -230,6 +230,7 @@ fn view(state: &AppState) -> VxResult<Value> {
     out["default_profile"] = json!(config.default_profile);
     out["work_domains"] = json!(config.work_domains);
     out["host_name"] = json!(config.host_name);
+    out["auto_detect_meetings"] = json!(config.auto_detect_meetings);
     out["providers"] = json!(providers);
     let builtin = &state.oauth_builtin;
     out["oauth_clients"] = OAUTH_CLIENTS
@@ -586,6 +587,7 @@ pub struct SettingsUpdate {
     work_domains: Option<Vec<String>>,
     /// Empty clears it.
     host_name: Option<String>,
+    auto_detect_meetings: Option<bool>,
 }
 
 static CONFIG_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -636,6 +638,9 @@ pub async fn update_settings(
     }
     if let Some(profile) = req.default_profile {
         changes.push(Box::new(move |cfg| cfg.default_profile = profile));
+    }
+    if let Some(on) = req.auto_detect_meetings {
+        changes.push(Box::new(move |cfg| cfg.auto_detect_meetings = on));
     }
     if let Some(name) = req.host_name {
         let name: String = name
