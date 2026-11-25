@@ -347,13 +347,15 @@ impl Pipeline {
         meeting.title = notes.title;
         meeting.folder_name = dir.file_name().map(|n| n.to_string_lossy().into_owned());
         meeting.summary_md = Some(notes.markdown_body);
-        meeting.error_message = None;
         meeting.ended_at.get_or_insert_with(Utc::now);
         meeting.profile = route.profile;
         meeting.target_account_id = route.target_account_id;
         if meeting.target_account_id.is_none() {
+            // Completed, but the message says it stayed here and how to upload it.
+            meeting.error_message = Some(local_only_reason(&accounts).into());
             return self.save(&mut meeting, MeetingStatus::Completed);
         }
+        meeting.error_message = None;
         self.save(&mut meeting, MeetingStatus::Publishing)?;
         enqueue(
             &self.state.db,
@@ -405,6 +407,18 @@ impl Pipeline {
         meeting.drive_folder_url = Some(links.folder_url);
         meeting.error_message = None;
         self.save(&mut meeting, MeetingStatus::Completed)
+    }
+}
+
+/// Why a finished meeting stayed on this computer, as the meeting page shows it.
+pub fn local_only_reason(accounts: &[vx_core::ConnectedAccount]) -> &'static str {
+    if accounts.is_empty() {
+        "Saved on this computer only, not uploaded: no Google account is connected. Connect one \
+         under Calendar & Drive Accounts, then press Upload to Drive."
+    } else {
+        "Saved on this computer only, not uploaded: none of the connected accounts uploads to \
+         Google Drive. Connect a Google account under Calendar & Drive Accounts, then press \
+         Upload to Drive."
     }
 }
 
@@ -985,6 +999,31 @@ mod tests {
         let calls = drive.0.lock().unwrap();
         assert!(calls.len() >= 2);
         assert!(calls.iter().all(|b| Some(&b.folder_name) == first.as_ref()));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_meeting_with_no_drive_account_says_it_was_not_uploaded_and_why() {
+        let (state, root) = test_support::test_state();
+        recording::start_recording(&state).await.unwrap();
+        let meeting = recording::stop_recording(&state).await.unwrap();
+        let pipeline = Pipeline {
+            state: state.clone(),
+            stt: Some(Arc::new(FakeStt)),
+            llm: Some(Arc::new(FakeLlm)),
+            calendar: None,
+            drive: None,
+        };
+        assert!(pipeline.run_next().await.unwrap()); // transcribe
+        assert!(pipeline.run_next().await.unwrap()); // summarize
+        let m = state.db.get_meeting(meeting.id).unwrap().unwrap();
+        assert_eq!(m.status, MeetingStatus::Completed);
+        assert!(m.drive_folder_url.is_none() && m.folder_name.is_some());
+        let why = m.error_message.unwrap_or_default();
+        assert!(
+            why.contains("not uploaded") && why.contains("no Google account is connected"),
+            "{why}"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

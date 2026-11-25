@@ -326,11 +326,34 @@ async fn retry_meeting_handler(
 ) -> ApiResult<Json<MeetingRecord>> {
     require_local_owner(&caller)?;
     let mut meeting = find_meeting(&state, &id)?;
-    if meeting.status != MeetingStatus::Failed {
+    use vx_core::JobKind;
+    let local_only = meeting.status == MeetingStatus::Completed
+        && meeting.drive_folder_url.is_none()
+        && meeting.folder_name.is_some();
+    if meeting.status != MeetingStatus::Failed && !local_only {
         return Err(ApiError::Conflict("only a failed meeting can be retried"));
     }
-    use vx_core::JobKind;
-    let (kind, payload, status) = if meeting.transcript_json.is_none() {
+    let (kind, payload, status) = if local_only {
+        // Saved here only: route again now that an account may be connected, then upload.
+        let accounts = state.db.list_accounts()?;
+        let route = {
+            let c = state.config.read().unwrap();
+            vx_cloud::AccountRouter::new(c.work_domains.clone(), c.default_profile)
+        }
+        .resolve(&accounts, None, meeting.target_account_id);
+        let Some(target) = route.target_account_id else {
+            return Err(ApiError::Conflict(crate::pipeline::local_only_reason(
+                &accounts,
+            )));
+        };
+        meeting.target_account_id = Some(target);
+        meeting.profile = route.profile;
+        (
+            JobKind::PublishDrive,
+            "{}".into(),
+            MeetingStatus::Publishing,
+        )
+    } else if meeting.transcript_json.is_none() {
         if let Some(why) = cut_off_recording(&meeting) {
             return Err(VxError::InvalidInput(why).into());
         }
@@ -1412,6 +1435,55 @@ pub(crate) mod tests {
         assert_eq!(send(addr, "POST", &retry, LOCAL, b"").await.0, 200);
         let job = state.db.claim_next_job().unwrap().expect("retry queued");
         assert_eq!(job.kind, vx_core::JobKind::PublishDrive);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_local_only_meeting_is_uploaded_on_retry_once_a_drive_account_exists() {
+        let (addr, state, root) = spawn_app().await;
+        let mut m = recording::new_meeting(
+            Uuid::new_v4(),
+            "Acme pilot".into(),
+            "desktop".into(),
+            vx_core::AccountProfile::Personal,
+            Utc::now(),
+        );
+        m.status = MeetingStatus::Completed;
+        m.transcript_json = Some("{}".into());
+        m.folder_name = Some("2026-11-24_19-26 — Acme".into());
+        m.error_message = Some(crate::pipeline::local_only_reason(&[]).into());
+        state.db.upsert_meeting(&m).unwrap();
+        let retry = format!("/api/meetings/{}/retry", m.id);
+
+        // Still nowhere to upload: say why, queue nothing.
+        let (status, body) = send(addr, "POST", &retry, LOCAL, b"").await;
+        assert_eq!(status, 409, "{body}");
+        assert!(body.contains("no Google account is connected"), "{body}");
+        assert!(state.db.claim_next_job().unwrap().is_none());
+
+        let account = test_account(
+            "me@gmail.com",
+            vx_core::CloudAccountKind::GooglePersonal,
+            vx_core::AccountProfile::Personal,
+        );
+        state.db.upsert_account(&account).unwrap();
+        let (status, body) = send(addr, "POST", &retry, LOCAL, b"").await;
+        assert_eq!(status, 200, "{body}");
+        let job = state.db.claim_next_job().unwrap().expect("upload queued");
+        assert_eq!(
+            (job.kind, job.meeting_id),
+            (vx_core::JobKind::PublishDrive, Some(m.id))
+        );
+        let now = state.db.get_meeting(m.id).unwrap().unwrap();
+        assert_eq!(now.status, MeetingStatus::Publishing);
+        assert_eq!(now.target_account_id, Some(account.id));
+        assert!(now.error_message.is_none());
+        // Already uploaded: nothing to retry.
+        let mut done = now.clone();
+        done.status = MeetingStatus::Completed;
+        done.drive_folder_url = Some("https://drive.google.com/drive/folders/F1".into());
+        state.db.upsert_meeting(&done).unwrap();
+        assert_eq!(send(addr, "POST", &retry, LOCAL, b"").await.0, 409);
         let _ = std::fs::remove_dir_all(root);
     }
 
