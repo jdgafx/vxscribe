@@ -280,6 +280,9 @@ async fn retry_meeting_handler(
     }
     use vx_core::JobKind;
     let (kind, payload, status) = if meeting.transcript_json.is_none() {
+        if let Some(why) = cut_off_recording(&meeting) {
+            return Err(VxError::InvalidInput(why).into());
+        }
         let payload = json!({ "layout": recording::assumed_layout(&meeting) }).to_string();
         (JobKind::Transcribe, payload, MeetingStatus::Captured)
     } else if meeting.folder_name.is_none()
@@ -684,12 +687,34 @@ async fn upload_handler(
         meeting.ended_at = Some(ended_at);
         meeting.duration_ms = recorded.map(|(s, e)| (e - s).num_milliseconds().unsigned_abs());
         meeting.updated_at = now;
+        if let Some(why) = cut_off_recording(&meeting) {
+            // Accepted (2xx) so the phone stops retrying: the file is kept here, as sent.
+            meeting.status = MeetingStatus::Failed;
+            meeting.error_message = Some(why);
+            state.db.upsert_meeting(&meeting)?;
+            tracing::warn!(meeting_id = %id, byte_size, "uploaded recording was cut off before it was saved; kept, not transcribed");
+            return Ok(Json(meeting));
+        }
         state.db.upsert_meeting(&meeting)?;
         recording::enqueue_transcribe(&state.db, id, vx_core::ChannelLayout::MonoExternal)?;
         tracing::info!(meeting_id = %id, byte_size, "ingested uploaded recording");
         return Ok(Json(meeting));
     }
     Err(VxError::InvalidInput("multipart field `file` missing".into()).into())
+}
+
+/// Why a meeting's MP4/M4A audio cannot be transcribed, when the recording was cut off (an older
+/// phone recording killed mid-way never got its index).
+fn cut_off_recording(meeting: &MeetingRecord) -> Option<String> {
+    let path = meeting.audio_path.as_deref()?;
+    let cut = matches!(meeting.audio_format, Some(AudioFormat::M4a))
+        && vx_audio::mp4_is_cut_off(path).unwrap_or(false);
+    cut.then(|| {
+        format!(
+            "This recording was cut off before the phone finished saving it (an older .m4a phone recording that was interrupted), so it cannot be played or transcribed. The file is kept as received at {}.",
+            path.display()
+        )
+    })
 }
 
 /// Streams the field to `path` (synced) and returns its size and SHA-256 (lowercase hex).
@@ -1164,6 +1189,58 @@ pub(crate) mod tests {
         let (status, _) = send(addr, "POST", "/api/upload", &keyed(&ct), &again_body).await;
         assert_eq!(status, 200);
         assert_eq!(state.db.list_meetings(10).unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An MP4 box: 32-bit size, type, payload.
+    fn mp4_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut b = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
+        b.extend_from_slice(kind);
+        b.extend_from_slice(payload);
+        b
+    }
+
+    #[tokio::test]
+    async fn an_older_phone_recording_cut_off_before_its_index_says_so_and_is_kept() {
+        let (addr, state, root) = spawn_app().await;
+        // What MediaRecorder leaves when killed: ftyp, then an mdat whose size was never
+        // written back, and no moov (the index MP4 players need), which it writes only on stop.
+        let mut cut = mp4_box(b"ftyp", b"M4A \0\0\0\0isomM4A ");
+        cut.extend_from_slice(&0u32.to_be_bytes());
+        cut.extend_from_slice(b"mdat");
+        cut.extend_from_slice(&[0x21; 3000]);
+        let (ct, body) = multipart("rec_old.m4a", &cut);
+        let (status, text) =
+            send(addr, "POST", "/api/upload", &format!("{LOCAL}{ct}"), &body).await;
+        assert_eq!(status, 200, "{text}");
+        let m = state.db.list_meetings(10).unwrap().remove(0);
+        assert_eq!(m.status, MeetingStatus::Failed);
+        let why = m.error_message.unwrap();
+        assert!(why.contains("cut off") && why.contains("kept"), "{why}");
+        assert_eq!(
+            std::fs::read(m.audio_path.unwrap()).unwrap(),
+            cut,
+            "file kept as sent"
+        );
+        assert!(
+            state.db.claim_next_job().unwrap().is_none(),
+            "nothing to transcribe"
+        );
+
+        // A finished older recording (moov written at stop) still goes to transcription.
+        let mut whole = mp4_box(b"ftyp", b"M4A \0\0\0\0isomM4A ");
+        whole.extend(mp4_box(b"mdat", &[0x21; 3000]));
+        whole.extend(mp4_box(b"moov", &[0; 64]));
+        let (ct, body) = multipart("rec_old_whole.m4a", &whole);
+        let (status, text) =
+            send(addr, "POST", "/api/upload", &format!("{LOCAL}{ct}"), &body).await;
+        assert_eq!(status, 200, "{text}");
+        let job = state
+            .db
+            .claim_next_job()
+            .unwrap()
+            .expect("transcribe queued");
+        assert_eq!(job.kind, vx_core::JobKind::Transcribe);
         let _ = std::fs::remove_dir_all(root);
     }
 

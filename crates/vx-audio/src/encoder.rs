@@ -120,6 +120,41 @@ pub fn verify_encoded_channels(
     Ok((found_channels, found_frames))
 }
 
+/// True for an MP4/M4A container (it starts with `ftyp`) that has no complete `moov`: the index
+/// players need, which a recorder writes only when it stops, so the recording was cut off.
+/// shortcut: such a file is reported, not repaired; rebuilding the index needs an AAC frame parser.
+pub fn mp4_is_cut_off(path: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let (mut at, mut header) = (0u64, [0u8; 16]);
+    while at + 8 <= len {
+        file.seek(SeekFrom::Start(at))?;
+        file.read_exact(&mut header[..8])?;
+        let kind = &header[4..8];
+        if at == 0 && kind != b"ftyp" {
+            return Ok(false); // not MP4: the transcription provider decides
+        }
+        if kind == b"moov" {
+            return Ok(false);
+        }
+        let size = match u32::from_be_bytes(header[..4].try_into().expect("4 bytes")) {
+            0 => len - at, // runs to the end of the file
+            1 if at + 16 <= len => {
+                file.read_exact(&mut header[8..16])?;
+                u64::from_be_bytes(header[8..16].try_into().expect("8 bytes"))
+            }
+            1 => break,
+            n => u64::from(n),
+        };
+        if size < 8 {
+            break;
+        }
+        at = at.saturating_add(size);
+    }
+    Ok(len >= 8)
+}
+
 fn verify_flac(mut file: File) -> Result<(u16, u64), String> {
     use std::io::Read;
     // shortcut: holds the whole file in memory (tens of MB per hour); stream it if recordings run many hours.
