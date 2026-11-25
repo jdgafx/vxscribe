@@ -34,6 +34,7 @@ vx-core.workspace = true
 vx-providers.workspace = true
 
 [dev-dependencies]
+rusqlite.workspace = true
 hound.workspace = true
 async-trait.workspace = true
 url.workspace = true

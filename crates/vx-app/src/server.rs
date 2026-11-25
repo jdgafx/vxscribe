@@ -1386,4 +1386,382 @@ pub(crate) mod tests {
         }
         let _ = std::fs::remove_dir_all(root);
     }
+
+    fn json_of(raw: &str) -> serde_json::Value {
+        serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap_or_default()).unwrap()
+    }
+
+    async fn serve(state: Arc<AppState>) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state).into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        addr
+    }
+
+    fn test_account(
+        email: &str,
+        kind: vx_core::CloudAccountKind,
+        profile: vx_core::AccountProfile,
+    ) -> vx_core::ConnectedAccount {
+        vx_core::ConnectedAccount {
+            id: uuid::Uuid::new_v4(),
+            label: email.into(),
+            email: email.into(),
+            kind,
+            profile,
+            drive_root_folder_id: Some("folder-1".into()),
+            drive_root_folder_name: Some("Meetings".into()),
+            calendar_enabled: true,
+            drive_enabled: kind != vx_core::CloudAccountKind::Microsoft365,
+            mail_invite_lookup_enabled: false,
+            connected_at: chrono::Utc::now(),
+        }
+    }
+
+    /// Fresh install, empty data folder, nothing typed: Connect Google opens Google's own
+    /// sign-in page with the sign-in app built into the binary, and Settings never shows
+    /// a "not set" Google client.
+    #[tokio::test]
+    async fn fresh_install_connect_google_opens_google_sign_in() {
+        let (addr, _state, root) = spawn_app().await;
+        let local = format!("{LOCAL}Content-Type: application/json\r\n");
+        let (status, body) = send(
+            addr,
+            "POST",
+            "/api/accounts/connect",
+            &local,
+            br#"{"provider":"google"}"#,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let auth_url = json_of(&body)["auth_url"].as_str().unwrap().to_owned();
+        assert!(
+            auth_url.starts_with("https://accounts.google.com/"),
+            "{auth_url}"
+        );
+        let (_, body) = send(addr, "GET", "/api/settings", LOCAL, b"").await;
+        let google = json_of(&body)["oauth_clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["provider"] == "google")
+            .unwrap()
+            .clone();
+        assert_eq!(google["client_id"]["configured"], true, "{google}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Any number of accounts; each can be removed, and its calendar / upload / work-or-personal
+    /// choice changed. Only the desktop owner can do either.
+    #[tokio::test]
+    async fn accounts_can_be_changed_and_removed() {
+        let (addr, state, root) = spawn_app().await;
+        let json_ct = "Content-Type: application/json\r\n";
+        let local = format!("{LOCAL}{json_ct}");
+        let a = test_account(
+            "one@example.com",
+            vx_core::CloudAccountKind::GooglePersonal,
+            vx_core::AccountProfile::Personal,
+        );
+        let b = test_account(
+            "two@example.org",
+            vx_core::CloudAccountKind::GoogleWorkspace,
+            vx_core::AccountProfile::Personal,
+        );
+        let c = test_account(
+            "three@example.net",
+            vx_core::CloudAccountKind::Microsoft365,
+            vx_core::AccountProfile::Personal,
+        );
+        let mut store = SecretStore::default();
+        for acct in [&a, &b, &c] {
+            state.db.upsert_account(acct).unwrap();
+            store.set_oauth_token(
+                acct.id.to_string(),
+                vx_core::config::OAuthTokenRecord {
+                    access_token: "at".into(),
+                    refresh_token: Some("rt".into()),
+                    token_type: "Bearer".into(),
+                    scope: None,
+                    expires_at: None,
+                    client_id: None,
+                },
+            );
+        }
+        store.save(&state.paths).unwrap();
+
+        // b: stop reading its calendar, keep uploads, mark it Work.
+        let path = format!("/api/accounts/{}", b.id);
+        let (status, body) = send(
+            addr,
+            "POST",
+            &path,
+            &local,
+            br#"{"calendar_enabled":false,"drive_enabled":true,"profile":"work"}"#,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let saved = state.db.list_accounts().unwrap();
+        let sb = saved.iter().find(|x| x.id == b.id).unwrap();
+        assert!(!sb.calendar_enabled && sb.drive_enabled);
+        assert_eq!(serde_json::to_value(sb.profile).unwrap(), "work");
+        assert_eq!(sb.drive_root_folder_id.as_deref(), Some("folder-1"));
+
+        // A Microsoft account has no Drive: it cannot be made an upload target.
+        let (status, _) = send(
+            addr,
+            "POST",
+            &format!("/api/accounts/{}", c.id),
+            &local,
+            br#"{"drive_enabled":true}"#,
+        )
+        .await;
+        assert_eq!(status, 400);
+
+        // Remove a: its row and its token are gone; the others stay.
+        let (status, body) = send(
+            addr,
+            "DELETE",
+            &format!("/api/accounts/{}", a.id),
+            LOCAL,
+            b"",
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let left: Vec<_> = state
+            .db
+            .list_accounts()
+            .unwrap()
+            .into_iter()
+            .map(|x| x.id)
+            .collect();
+        assert_eq!(left, [b.id, c.id]);
+        let disk = SecretStore::load(&state.paths).unwrap();
+        assert!(disk.get_oauth_token(&a.id.to_string()).is_none());
+        assert!(disk.get_oauth_token(&b.id.to_string()).is_some());
+        let (status, _) = send(
+            addr,
+            "DELETE",
+            &format!("/api/accounts/{}", a.id),
+            LOCAL,
+            b"",
+        )
+        .await;
+        assert_eq!(status, 404);
+
+        // A phone (paired device) cannot change or remove accounts.
+        let bundle =
+            pairing::issue_device_pairing(&state.db, "P", "android", "http://100.1.1.1:47821")
+                .unwrap();
+        let data = bundle.pairing_uri.split("data=").nth(1).unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(data).unwrap()).unwrap();
+        let phone = format!(
+            "{REMOTE}Authorization: Bearer {}\r\n{json_ct}",
+            payload["token"].as_str().unwrap()
+        );
+        assert_eq!(
+            send(addr, "POST", &path, &phone, br#"{"calendar_enabled":true}"#)
+                .await
+                .0,
+            403
+        );
+        assert_eq!(send(addr, "DELETE", &path, &phone, b"").await.0, 403);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// When sign-in cannot start: a plain message for the page, a log line, and the UI opens
+    /// no tab before the server has answered.
+    #[tokio::test]
+    async fn connect_that_cannot_start_explains_and_logs() {
+        let logs = LogBuf::default();
+        let sink = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || sink.clone())
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let (addr, _state, root) = spawn_app().await; // the test build has no Microsoft app
+        let local = format!("{LOCAL}Content-Type: application/json\r\n");
+        let (status, body) = send(
+            addr,
+            "POST",
+            "/api/accounts/connect",
+            &local,
+            br#"{"provider":"microsoft"}"#,
+        )
+        .await;
+        assert_eq!(status, 412, "{body}");
+        let msg = json_of(&body)["error"].as_str().unwrap().to_owned();
+        assert!(
+            msg.contains("Microsoft sign-in") && msg.contains("Settings"),
+            "{msg}"
+        );
+        assert!(
+            !msg.contains("secret store") && !msg.contains("MS_CLIENT_ID"),
+            "{msg}"
+        );
+        let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains("sign-in could not start") && logged.contains("microsoft"),
+            "{logged}"
+        );
+        let (_, js) = send(addr, "GET", "/app.js", LOCAL, b"").await;
+        assert!(
+            !js.contains("about:blank"),
+            "a tab must not open before the server answers"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Upgrade: a data folder written by an older build (profile `work_pme`, the removed
+    /// text-to-speech settings) keeps its accounts, tokens and work-meeting destination.
+    #[tokio::test]
+    async fn older_data_folder_keeps_accounts_and_work_routing() {
+        let (template, root) = crate::test_support::test_state();
+        let paths = template.paths.clone();
+        drop(template);
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        std::fs::write(
+            &paths.config_file,
+            r#"{"bind_addr":"127.0.0.1:47821","external_base_url":null,
+            "default_stt_vendor":"deepgram","default_stt_model":"nova-3",
+            "default_tts_vendor":"deepgram","default_tts_model":"aura-2-thalia-en",
+            "default_llm_vendor":"local_cli","default_llm_model":"claude",
+            "default_audio_format":"ogg_opus","sample_rate":16000,
+            "auto_detect_meetings":true,"auto_detect_speakerphone":true,
+            "bleed_window_sec":1.5,"bleed_jaccard":0.6,"default_profile":"work_pme",
+            "work_domains":["example.com"],"android_apk_path":null}"#,
+        )
+        .unwrap();
+        let work_id = uuid::Uuid::new_v4();
+        let home_id = uuid::Uuid::new_v4();
+        {
+            drop(Database::open(&paths.db_file).unwrap()); // current schema
+            let conn = rusqlite::Connection::open(&paths.db_file).unwrap();
+            for (id, email, kind, profile, folder) in [
+                (
+                    home_id,
+                    "me@gmail.com",
+                    "google_personal",
+                    "personal",
+                    "home-folder",
+                ),
+                (
+                    work_id,
+                    "me@example.com",
+                    "google_workspace",
+                    "work_pme",
+                    "work-folder",
+                ),
+            ] {
+                conn.execute(
+                    "INSERT INTO connected_accounts (id, label, email, kind, profile,
+                     drive_root_folder_id, drive_root_folder_name, calendar_enabled,
+                     drive_enabled, mail_invite_lookup_enabled, connected_at)
+                     VALUES (?1, ?2, ?2, ?3, ?4, ?5, NULL, 1, 1, 0, '2026-11-24T19:00:00+00:00')",
+                    rusqlite::params![id.to_string(), email, kind, profile, folder],
+                )
+                .unwrap();
+            }
+        }
+        let mut store = SecretStore::default();
+        store.set_api_key("GOOGLE_CLIENT_ID", "saved-id.apps.googleusercontent.com");
+        store.set_api_key("GOOGLE_CLIENT_SECRET", "saved-secret");
+        for id in [home_id, work_id] {
+            store.set_oauth_token(
+                id.to_string(),
+                vx_core::config::OAuthTokenRecord {
+                    access_token: "at".into(),
+                    refresh_token: Some("rt".into()),
+                    token_type: "Bearer".into(),
+                    scope: None,
+                    expires_at: None,
+                    client_id: None,
+                },
+            );
+        }
+        store.save(&paths).unwrap();
+
+        let config = vx_core::AppConfig::load_or_default(&paths).unwrap();
+        let state = Arc::new(AppState::new(
+            paths.clone(),
+            config,
+            SecretStore::load(&paths).unwrap(),
+            Database::open(&paths.db_file).unwrap(),
+            Arc::new(crate::test_support::FakeCapturer::default()),
+        ));
+        let addr = serve(state.clone()).await;
+        let (status, body) = send(addr, "GET", "/api/accounts", LOCAL, b"").await;
+        assert_eq!(status, 200);
+        let accounts = json_of(&body);
+        let work = accounts
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == work_id.to_string())
+            .unwrap();
+        assert_eq!(work["profile"], "work", "{body}");
+        assert_eq!(work["drive_root_folder_id"], "work-folder");
+        let (_, body) = send(addr, "GET", "/api/settings", LOCAL, b"").await;
+        assert_eq!(json_of(&body)["default_profile"], "work", "{body}");
+
+        // Tokens are still found by account id, and the saved sign-in app still wins.
+        let disk = SecretStore::load(&paths).unwrap();
+        assert!(disk.get_oauth_token(&work_id.to_string()).is_some());
+        assert!(disk.get_oauth_token(&home_id.to_string()).is_some());
+        let local = format!("{LOCAL}Content-Type: application/json\r\n");
+        let (_, body) = send(
+            addr,
+            "POST",
+            "/api/accounts/connect",
+            &local,
+            br#"{"provider":"google"}"#,
+        )
+        .await;
+        assert!(
+            body.contains("client_id=saved-id.apps.googleusercontent.com"),
+            "{body}"
+        );
+
+        // A meeting with someone at the work domain goes to the work account, as before.
+        let event = vx_core::CalendarEvent {
+            external_id: "e1".into(),
+            account_id: home_id,
+            profile: vx_core::AccountProfile::Personal,
+            title: "Review".into(),
+            start_time: chrono::Utc::now(),
+            end_time: chrono::Utc::now(),
+            organizer_email: Some("me@gmail.com".into()),
+            organizer_name: None,
+            attendees: vec![vx_core::Attendee {
+                email: "colleague@example.com".into(),
+                display_name: None,
+                response_status: None,
+            }],
+            meeting_url: None,
+            description: None,
+        };
+        let c = state.config.read().unwrap().clone();
+        let route = vx_cloud::AccountRouter::new(c.work_domains, c.default_profile).resolve(
+            &state.db.list_accounts().unwrap(),
+            Some(&event),
+            None,
+        );
+        assert_eq!(route.target_account_id, Some(work_id), "{}", route.reason);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

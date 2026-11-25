@@ -2540,6 +2540,7 @@ dependencies = [
  "mime_guess",
  "qrcode",
  "rand 0.9.5",
+ "rusqlite",
  "rust-embed",
  "serde",
  "serde_json",
