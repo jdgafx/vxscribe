@@ -166,8 +166,27 @@ impl Pipeline {
             self.state.db.complete_job(job.id, None, false)?;
             return Ok(true);
         };
+        // A missing key or sign-in: park the job (no attempt used) until one is saved.
+        if let VxError::MissingCredential { provider, detail } = &err {
+            let mut name = provider.clone();
+            if let Some(first) = name.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            let note = format!(
+                "Waiting for a {name} key ({detail}). Add it in Settings › Providers; this \
+                 meeting continues by itself once it is saved."
+            );
+            self.state.db.hold_job(job.id, &note)?;
+            tracing::warn!(job_id = %job.id, kind = job.kind.as_str(), %provider, "job waits for a key");
+            if let Some(mut meeting) = self.meeting_opt(&job)? {
+                meeting.error_message = Some(note);
+                meeting.updated_at = Utc::now();
+                self.state.db.upsert_meeting(&meeting)?;
+            }
+            return Ok(true);
+        }
         let message = err.to_string();
-        // Bad input never fixes itself; network, provider and credential errors may.
+        // Bad input never fixes itself; network and provider errors may.
         let retry = !matches!(
             err,
             VxError::InvalidInput(_) | VxError::NotImplemented { .. }
@@ -503,6 +522,80 @@ mod tests {
             )
             .await
         }
+    }
+
+    /// Deepgram as a clean install has it: no key until one is saved in Settings.
+    struct KeyedStt(Arc<AppState>);
+
+    #[async_trait]
+    impl SttProvider for KeyedStt {
+        fn vendor(&self) -> ProviderVendor {
+            ProviderVendor::Deepgram
+        }
+        fn default_model(&self) -> &str {
+            "fake"
+        }
+        async fn transcribe(&self, request: SttRequest) -> VxResult<Transcript> {
+            let saved = self
+                .0
+                .secrets
+                .read()
+                .unwrap()
+                .get_api_key("DEEPGRAM_API_KEY")
+                .is_some();
+            if !saved {
+                return Err(VxError::MissingCredential {
+                    provider: "deepgram".into(),
+                    detail: "API key is not configured".into(),
+                });
+            }
+            FakeStt.transcribe(request).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_meeting_waits_for_a_missing_key_and_finishes_once_it_is_saved() {
+        let (state, root) = test_support::test_state();
+        recording::start_recording(&state).await.unwrap();
+        let meeting = recording::stop_recording(&state).await.unwrap();
+        let pipeline = Pipeline {
+            state: state.clone(),
+            stt: Some(Arc::new(KeyedStt(state.clone()))),
+            llm: Some(Arc::new(FakeLlm)),
+            calendar: None,
+            drive: None,
+        };
+        // More runs than a job has attempts: waiting must not use them up.
+        for _ in 0..5 {
+            let _ = pipeline.run_next().await.unwrap();
+        }
+        let m = state.db.get_meeting(meeting.id).unwrap().unwrap();
+        assert_ne!(m.status, MeetingStatus::Failed, "{:?}", m.error_message);
+        let why = m.error_message.unwrap_or_default();
+        assert!(
+            why.starts_with("Waiting for a Deepgram key") && why.contains("by itself"),
+            "{why}"
+        );
+        assert!(
+            !pipeline.run_next().await.unwrap(),
+            "parked, not retried meanwhile"
+        );
+
+        // The key is saved in Settings: the meeting continues with no Retry press.
+        let req =
+            serde_json::json!({ "vendor": "deepgram", "api_key": "dg_made_up_test_key_0001" });
+        let _saved = crate::settings::save_key(
+            axum::extract::State(state.clone()),
+            axum::Extension(crate::auth::Caller::LocalOwner),
+            axum::Json(serde_json::from_value(req).unwrap()),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("key not saved"));
+        assert!(pipeline.run_next().await.unwrap()); // transcribe
+        assert!(pipeline.run_next().await.unwrap()); // summarize
+        let m = state.db.get_meeting(meeting.id).unwrap().unwrap();
+        assert_eq!(m.status, MeetingStatus::Completed, "{:?}", m.error_message);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

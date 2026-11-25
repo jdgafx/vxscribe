@@ -503,6 +503,8 @@ impl JobKind {
 #[serde(rename_all = "snake_case")]
 pub enum JobStatus {
     Queued,
+    /// Parked until a key or account is saved (or the app starts); never claimed meanwhile.
+    Waiting,
     Running,
     Succeeded,
     Failed,
@@ -512,6 +514,7 @@ impl JobStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Queued => "queued",
+            Self::Waiting => "waiting",
             Self::Running => "running",
             Self::Succeeded => "succeeded",
             Self::Failed => "failed",

@@ -20,6 +20,15 @@
       <span id="status-badge" class="badge">Connecting…</span>
     </header>
     <main class="grid" id="view-home">
+      <section class="card attention" id="readiness-panel" aria-labelledby="readiness-title" hidden>
+        <h2 id="readiness-title">Before you record: still missing</h2>
+        <ul id="readiness-missing" class="list"></ul>
+        <p id="readiness-now" class="pill warn"></p>
+        <div class="controls">
+          <button type="button" id="btn-readiness-setup" class="btn primary">Run setup</button>
+          <button type="button" id="btn-readiness-settings" class="btn">Open Settings</button>
+        </div>
+      </section>
       <section class="card" id="recorder-panel">
         <h2>Passive Recorder</h2>
         <p class="muted">Zero-bot capture (L=Mic, R=Speaker Monitor). Compatible with audio-guard.</p>

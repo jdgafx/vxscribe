@@ -69,8 +69,8 @@ pub fn provider_config(provider: &str, state: &AppState) -> VxResult<OAuthProvid
     let missing = |label: &str, parts: &str| VxError::MissingCredential {
         provider: provider.into(),
         detail: format!(
-            "{label} sign-in is not set up in this copy of VXScribe. \
-             Add a {label} sign-in app ({parts}) in Settings › Sign-in apps."
+            "This copy of VXScribe was built without a {label} sign-in app, so Connect {label} \
+             cannot start. Add one ({parts}) in Settings › Sign-in apps, then connect again."
         ),
     };
     match provider {
@@ -225,6 +225,9 @@ async fn finish_connect(
         .await?;
     // The tab learns the outcome only once the account is saved.
     let result = save_account(state, flow, config, redirect_uri, &code, pkce).await;
+    if result.is_ok() {
+        crate::settings::wake_waiting(state);
+    }
     tab.finish(result.is_ok()).await;
     result
 }

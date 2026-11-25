@@ -300,6 +300,16 @@ function renderSummary() {
   const s = settings;
   $("providers-summary").textContent =
     `Speech: ${label(s.stt.vendor)} (${s.stt.model}) · Notes: ${label(s.llm.vendor)} (${s.llm.model})`;
+  renderReadiness(s.readiness);
+}
+
+// What a recording made now still lacks, and what happens to it meanwhile.
+function renderReadiness(r) {
+  const panel = $("readiness-panel");
+  panel.hidden = !r || r.ready || android;
+  if (panel.hidden) return;
+  $("readiness-missing").replaceChildren(...r.missing.map((m) => el("li", {}, m)));
+  $("readiness-now").textContent = r.recording_now;
 }
 
 async function showSettings() {
@@ -395,6 +405,9 @@ async function accountsStep() {
   const btn = (provider, text) => el("button", { type: "button", class: "btn", onclick: () => connectAccount(provider, status) }, text);
   return el("div", {},
     el("p", { class: "muted" }, "Connect your calendars and Drives: as many Google and Microsoft accounts as you use. You can skip this and connect later from the Recorder page."),
+    settings?.readiness?.google_sign_in_app === false
+      ? el("p", { class: "pill warn" }, "This copy of VXScribe was built without a Google sign-in app, so Connect Google cannot start yet. Add one in Settings › Sign-in apps (a Client ID and Client secret), then connect.")
+      : null,
     el("div", { class: "controls" }, btn("google", "Connect Google"), btn("microsoft", "Connect Microsoft")),
     status, list);
 }
@@ -415,14 +428,21 @@ function routingStep() {
     el("div", { class: "field" }, el("span", { class: "field-label" }, "Work email domains (comma-separated)"), domains));
 }
 
-function finishStep() {
+async function finishStep() {
   const route = wizard.profile === "personal" ? "Personal Drive" : "Work Drive";
+  await loadSettings(); // keys and accounts saved in the earlier steps
+  const r = settings.readiness;
   return el("div", {},
     el("p", { class: "muted" }, "Click Finish to save. You can change any of this later in Settings."),
     el("ul", { class: "list" },
       el("li", {}, `Speech-to-text: ${label(wizard.stt.vendor)} (${wizard.stt.model})`),
       el("li", {}, `Meeting notes: ${label(wizard.llm.vendor)} (${wizard.llm.model})`),
-      el("li", {}, `Meetings go to: ${route}`)));
+      el("li", {}, `Meetings go to: ${route}`)),
+    ...(r && !r.ready
+      ? [el("p", {}, el("strong", {}, "Still missing:")),
+        el("ul", { class: "list" }, ...r.missing.map((m) => el("li", {}, m))),
+        el("p", { class: "pill warn" }, r.recording_now)]
+      : [el("p", { class: "pill" }, r?.recording_now || "")]));
 }
 
 const STEPS = [
@@ -493,6 +513,8 @@ if (!android) {
   $("btn-open-settings").addEventListener("click", showSettings);
   $("nav-home").addEventListener("click", showHome);
   $("btn-run-setup").addEventListener("click", openWizard);
+  $("btn-readiness-setup").addEventListener("click", openWizard);
+  $("btn-readiness-settings").addEventListener("click", showSettings);
   $("btn-refresh-models").addEventListener("click", async () => {
     await refreshModels($("refresh-status"));
     renderDefaults();

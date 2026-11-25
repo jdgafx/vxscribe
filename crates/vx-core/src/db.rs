@@ -303,7 +303,7 @@ impl Database {
         let conn = self.lock_conn()?;
         Ok(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM jobs WHERE meeting_id = ?1 AND kind = ?2 \
-             AND status IN ('queued', 'running'))",
+             AND status IN ('queued', 'waiting', 'running'))",
             params![meeting_id.to_string(), kind.as_str()],
             |r| r.get(0),
         )?)
@@ -386,6 +386,25 @@ impl Database {
             params![status.as_str(), error, now, job_id.to_string()],
         )?;
         Ok(status)
+    }
+
+    /// Park a claimed job until [`Self::release_waiting_jobs`]: a missing key or sign-in does
+    /// not fix itself with time, so waiting must not use up attempts (the claim's is given back).
+    pub fn hold_job(&self, job_id: Uuid, note: &str) -> VxResult<()> {
+        self.lock_conn()?.execute(
+            "UPDATE jobs SET status = 'waiting', attempts = MAX(attempts - 1, 0), last_error = ?1, \
+             updated_at = ?2 WHERE id = ?3",
+            params![note, Utc::now().to_rfc3339(), job_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Queue every parked job again; returns how many.
+    pub fn release_waiting_jobs(&self) -> VxResult<usize> {
+        Ok(self.lock_conn()?.execute(
+            "UPDATE jobs SET status = 'queued', updated_at = ?1 WHERE status = 'waiting'",
+            params![Utc::now().to_rfc3339()],
+        )?)
     }
 
     pub fn replace_vendor_models(
@@ -753,6 +772,7 @@ fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<PipelineJob> {
     };
     let status = match status_s.as_str() {
         "queued" => JobStatus::Queued,
+        "waiting" => JobStatus::Waiting,
         "running" => JobStatus::Running,
         "succeeded" => JobStatus::Succeeded,
         _ => JobStatus::Failed,

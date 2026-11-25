@@ -184,6 +184,79 @@ fn named_secret_status(secrets: &SecretStore, name: &str, builtin: Option<&str>)
     }
 }
 
+/// What a recording made now needs and still lacks, in words for the home screen and setup.
+pub fn readiness(state: &AppState, config: &AppConfig, secrets: &SecretStore) -> VxResult<Value> {
+    let label = |v: ProviderVendor| {
+        PROVIDERS
+            .iter()
+            .find(|p| p.vendor == v)
+            .map_or("", |p| p.label)
+    };
+    let has_key = |v: ProviderVendor| {
+        (provider_key_name(v).is_none() && v != ProviderVendor::LocalCli)
+            || key_status(secrets, v)["configured"] == true
+    };
+    let stt = has_key(config.default_stt_vendor);
+    let llm = has_key(config.default_llm_vendor);
+    let drive = state.db.list_accounts()?.iter().any(|a| {
+        matches!(
+            a.kind,
+            vx_core::CloudAccountKind::GooglePersonal | vx_core::CloudAccountKind::GoogleWorkspace
+        )
+    });
+    let google_app = named_secret_status(
+        secrets,
+        "GOOGLE_CLIENT_ID",
+        state.oauth_builtin.google_client_id,
+    )["configured"]
+        == true;
+    let mut missing = Vec::new();
+    if !stt {
+        missing.push(format!(
+            "a {} key, for the transcript (Settings › Providers)",
+            label(config.default_stt_vendor)
+        ));
+    }
+    if !llm {
+        missing.push(format!(
+            "a {} key, for the notes (Settings › Providers)",
+            label(config.default_llm_vendor)
+        ));
+    }
+    if !drive && !google_app {
+        missing.push("a Google sign-in app (Settings › Sign-in apps): this copy of VXScribe was built without one, so Connect Google cannot work until one is added; then a Google account for Drive".to_string());
+    } else if !drive {
+        missing.push("a Google account for Drive (Connect Google)".to_string());
+    }
+    let recording_now = if !stt {
+        "A recording made now is kept on this computer and waits; it is transcribed and finished by itself once the transcript key is saved."
+    } else if !llm {
+        "A recording made now is transcribed, then waits for the notes key; it finishes by itself once that is saved."
+    } else if !drive {
+        "A recording made now is transcribed and summarised, but saved on this computer only: it is not uploaded to Google Drive."
+    } else {
+        "A recording made now is transcribed, summarised and uploaded to Google Drive."
+    };
+    Ok(json!({
+        "ready": missing.is_empty(),
+        "missing": missing,
+        "recording_now": recording_now,
+        "google_sign_in_app": google_app,
+    }))
+}
+
+/// A key or account was just saved: meetings parked for one try again now.
+pub fn wake_waiting(state: &AppState) {
+    match state.db.release_waiting_jobs() {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(
+            jobs = n,
+            "requeued jobs that were waiting for a key or account"
+        ),
+        Err(err) => tracing::error!(error = %err, "could not requeue waiting jobs"),
+    }
+}
+
 fn caps_json(config: &AppConfig) -> Value {
     json!({
         "stt": { "vendor": config.default_stt_vendor, "model": config.default_stt_model },
@@ -231,6 +304,7 @@ fn view(state: &AppState) -> VxResult<Value> {
     out["work_domains"] = json!(config.work_domains);
     out["host_name"] = json!(config.host_name);
     out["auto_detect_meetings"] = json!(config.auto_detect_meetings);
+    out["readiness"] = readiness(state, &config, &secrets)?;
     out["providers"] = json!(providers);
     let builtin = &state.oauth_builtin;
     out["oauth_clients"] = OAUTH_CLIENTS
@@ -318,6 +392,7 @@ pub async fn save_key(
     let key = clean_key(req.api_key.as_deref().unwrap_or_default())?;
     update_secrets(&state, |s| s.set_api_key(name, key)).await?;
     forget_tests(&state, req.vendor);
+    wake_waiting(&state);
     tracing::info!(vendor = req.vendor.as_str(), "provider API key saved");
     Ok(Json(view(&state)?))
 }
@@ -685,6 +760,44 @@ pub async fn update_settings(
     }
     tracing::info!("settings saved");
     Ok(Json(view(&state)?))
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::*;
+    use crate::test_support::test_state;
+
+    #[test]
+    fn a_clean_install_says_what_is_missing_and_what_a_recording_made_now_does() {
+        let (mut state, root) = test_state();
+        std::sync::Arc::get_mut(&mut state).unwrap().oauth_builtin =
+            crate::accounts::BuiltinClients::default();
+        let config = state.config.read().unwrap().clone();
+        let r = readiness(&state, &config, &SecretStore::default()).unwrap();
+        assert_eq!(r["ready"], false, "{r}");
+        let missing = r["missing"].to_string();
+        for needed in ["Deepgram", "OpenRouter", "Google sign-in app", "Drive"] {
+            assert!(missing.contains(needed), "{needed}: {missing}");
+        }
+        let now = r["recording_now"].as_str().unwrap();
+        assert!(
+            now.contains("kept on this computer") && now.contains("by itself"),
+            "{now}"
+        );
+
+        let mut keys = SecretStore::default();
+        keys.set_api_key("DEEPGRAM_API_KEY", "dg_made_up_test_key_0001");
+        keys.set_api_key("OPENROUTER_API_KEY", "or_made_up_test_key_0001");
+        let r = readiness(&state, &config, &keys).unwrap();
+        assert!(
+            r["recording_now"]
+                .as_str()
+                .unwrap()
+                .contains("not uploaded"),
+            "{r}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 #[cfg(test)]

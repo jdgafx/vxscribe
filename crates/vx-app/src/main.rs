@@ -143,6 +143,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 db,
                 Arc::new(NativeAudioCapturer::new()),
             ));
+            // A key added outside the app (environment, shell profile) shows up at start.
+            vx_app::settings::wake_waiting(&state);
             let recovered = recording::recover_interrupted_recordings(&state).await;
             if recovered > 0 {
                 tracing::info!(recovered, "finalized and queued interrupted recordings");

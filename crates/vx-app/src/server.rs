@@ -1902,7 +1902,8 @@ pub(crate) mod tests {
         assert_eq!(status, 412, "{body}");
         let msg = json_of(&body)["error"].as_str().unwrap().to_owned();
         assert!(
-            msg.starts_with("Microsoft sign-in") && msg.contains("Settings"),
+            msg.starts_with("This copy of VXScribe was built without a Microsoft sign-in app")
+                && msg.contains("Settings"),
             "{msg}"
         );
         assert!(
