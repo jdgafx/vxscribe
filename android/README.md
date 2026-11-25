@@ -15,7 +15,7 @@ serves the APK itself at `/download/vxscribe.apk`.
   Tailscale IP), or set `bind_addr` / `external_base_url` in `~/.config/universal-vxscribe/config.json`.
   Pairing refuses to run without that URL. Binding only the Tailscale IP locks the desktop UI out,
   because only loopback callers are trusted without a token.
-- **`RecordingForegroundService.kt`** records screen-off audio to AAC/m4a in app-private storage.
+- **`RecordingForegroundService.kt`** records screen-off audio to Ogg/Opus in app-private storage (Ogg stays playable if the app is killed mid-recording; the next upload run finalizes the `.part` file).
   `PendingUploadWorker` (in `Uploader.kt`) uploads each file to `POST /api/upload`. A file is deleted
   only after the desktop acknowledges it.
 - **`CallRecordingWatcher.kt`** is a WorkManager job that runs every 15 minutes while the phone is online.
