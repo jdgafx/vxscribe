@@ -472,6 +472,9 @@ fn classify_models(vendor: ProviderVendor, raw: &Value) -> VxResult<Vec<ModelCat
             )));
         }
     }
+    // Catalogs list one entry per version/language; the cache keeps one row per model id.
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|m| seen.insert((m.model_id.clone(), m.capability)));
     Ok(out)
 }
 
@@ -741,6 +744,23 @@ mod tests {
             selected(&models, ModelCapability::Tts).as_deref(),
             Some("aura-2-thalia-en")
         );
+    }
+
+    #[test]
+    fn repeated_model_versions_are_stored_once() {
+        // Live Deepgram lists one entry per version/language under the same canonical name;
+        // the catalog table is unique on (vendor, model, capability), so Refresh failed.
+        let raw = json!({"stt":[
+            {"name":"general-nova-3","canonical_name":"nova-3","version":"2025-01-01"},
+            {"name":"general-nova-3","canonical_name":"nova-3","version":"2025-06-01"},
+            {"name":"general-nova-2","canonical_name":"nova-2"}],
+            "tts":[{"canonical_name":"aura-2-thalia-en"},{"canonical_name":"aura-2-thalia-en"}]});
+        let models = classify_models(ProviderVendor::Deepgram, &raw).unwrap();
+        let ids: Vec<_> = models.iter().map(|m| m.model_id.as_str()).collect();
+        assert_eq!(ids, ["nova-3", "nova-2", "aura-2-thalia-en"]);
+        let db = Database::open_in_memory().unwrap();
+        db.replace_vendor_models(ProviderVendor::Deepgram, &models)
+            .unwrap();
     }
 
     #[test]
