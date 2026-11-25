@@ -93,6 +93,8 @@ pub struct DriveCopy {
     pub can_trash: bool,
     /// Why not, in plain words, when `exists` but not `can_trash`.
     pub why: Option<String>,
+    /// Already in Drive's trash; a delete still removes its line from Drive's INDEX.md.
+    pub in_drive_trash: bool,
 }
 
 fn drive_account(state: &AppState, m: &MeetingRecord) -> Option<ConnectedAccount> {
@@ -117,6 +119,7 @@ pub async fn drive_copy(
             url: None,
             can_trash: false,
             why: None,
+            in_drive_trash: false,
         };
     };
     let cannot = |why: String| DriveCopy {
@@ -126,6 +129,7 @@ pub async fn drive_copy(
         why: Some(format!(
             "{why} To remove it, delete it in Drive yourself: {url}"
         )),
+        in_drive_trash: false,
     };
     let Some(account) = drive_account(state, m) else {
         return cannot("The Google account it was uploaded to is not connected here any more, so VXScribe cannot move the Drive copy to Drive's trash.".into());
@@ -136,12 +140,14 @@ pub async fn drive_copy(
             url: Some(url.clone()),
             can_trash: false,
             why: Some("The Drive copy is already in Drive's trash.".into()),
+            in_drive_trash: true,
         },
         Ok(Some(s)) if s.can_trash => DriveCopy {
             exists: true,
             url: Some(url.clone()),
             can_trash: true,
             why: None,
+            in_drive_trash: false,
         },
         Ok(Some(_)) => cannot("VXScribe has only the narrow Drive permission: it can trash only what it created with this sign-in, and Drive does not let it trash this folder.".into()),
         Ok(None) => cannot("VXScribe has only the narrow Drive permission, so it sees only what it created with this sign-in, and Drive does not show it this folder (an older version may have made it, or it was already deleted).".into()),
@@ -157,74 +163,105 @@ pub struct Deleted {
     pub drive: &'static str,
 }
 
+/// One thing a delete removes, in the order it removes them.
+enum Step {
+    Drive {
+        account: ConnectedAccount,
+        folder_id: String,
+        url: String,
+        /// Already in Drive's trash (an earlier press, or by hand): only its INDEX.md line is left.
+        in_trash: bool,
+    },
+    LocalIndex(PathBuf, String),
+    Folder(PathBuf, String),
+    File(PathBuf),
+}
+
+impl Step {
+    fn label(&self) -> String {
+        match self {
+            Step::Drive { in_trash: true, .. } => "its line in Drive's INDEX.md".into(),
+            Step::Drive { .. } => {
+                "the Drive copy (to Drive's trash, and its line in Drive's INDEX.md)".into()
+            }
+            Step::LocalIndex(..) => "its line in this computer's INDEX.md".into(),
+            Step::Folder(_, name) => {
+                format!("the meeting folder \"{name}\" (to this computer's trash)")
+            }
+            Step::File(path) => format!(
+                "the recording {} (to this computer's trash)",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ),
+        }
+    }
+}
+
+/// A trash rename across disks fails with EXDEV; say it in words.
+fn plain(err: std::io::Error) -> String {
+    if err.kind() == std::io::ErrorKind::CrossesDevices {
+        "it is on a different disk from the trash folder, so it was left where it is".into()
+    } else {
+        err.to_string()
+    }
+}
+
 /// Every step tolerates "already gone", so pressing Delete again finishes a half-done delete.
+/// Before the first step the meeting's jobs are dropped and it is marked, atomically, so no
+/// worker can claim it and nothing can queue it again. A step that fails stops the delete; the
+/// error (also saved on the meeting) says exactly what was removed and what is still there.
 pub async fn delete_meeting(
     state: &AppState,
     drive: &dyn DrivePublisher,
     id: Uuid,
     trash_drive: bool,
 ) -> VxResult<Deleted> {
-    let m = state
+    let mut m = state
         .db
         .get_meeting(id)?
         .ok_or_else(|| VxError::NotFound(format!("meeting {id}")))?;
     if m.status == MeetingStatus::Recording || state.capturer.active_session().await == Some(id) {
-        return Err(VxError::InvalidInput(
+        return Err(VxError::Refused(
             "This meeting is still recording. Stop the recording first.".into(),
         ));
     }
     let busy = || {
-        VxError::InvalidInput(
+        VxError::Refused(
             "This meeting is being processed right now. Try again when this step finishes.".into(),
         )
     };
-    if state.db.meeting_job_running(id)? {
-        return Err(busy());
-    }
-    // Drive first: if its copy cannot be trashed, nothing here changes.
-    let mut drive_outcome = if m.drive_folder_url.is_some() {
-        "kept"
-    } else {
-        "none"
-    };
-    if trash_drive && m.drive_folder_url.is_some() {
+    let mut steps = Vec::new();
+    let mut drive_outcome = "none";
+    if let (Some(folder_id), Some(url)) = (m.drive_folder_id.clone(), m.drive_folder_url.clone()) {
+        drive_outcome = "kept";
         let copy = drive_copy(state, drive, &m).await;
-        if copy.exists && !copy.can_trash {
+        // Drive will not let us trash it: refuse before anything changes.
+        if trash_drive && copy.exists && !copy.can_trash {
             let why = copy.why.unwrap_or_default();
-            return Err(VxError::InvalidInput(format!("Nothing was deleted. {why}")));
+            return Err(VxError::Refused(format!("Nothing was deleted. {why}")));
         }
-        if let (true, Some(account), Some(folder_id), Some(url)) = (
-            copy.exists,
-            drive_account(state, &m),
-            m.drive_folder_id.as_deref(),
-            m.drive_folder_url.as_deref(),
-        ) {
-            drive
-                .trash_meeting_folder(&account, folder_id, url)
-                .await
-                .map_err(|err| {
-                    VxError::InvalidInput(format!(
-                        "Nothing was deleted: moving the Drive copy to Drive's trash failed ({err})."
-                    ))
-                })?;
+        let wanted = (trash_drive && copy.exists) || copy.in_drive_trash;
+        if let (true, Some(account)) = (wanted, drive_account(state, &m)) {
+            steps.push(Step::Drive {
+                account,
+                folder_id,
+                url,
+                in_trash: copy.in_drive_trash,
+            });
         }
-        drive_outcome = "trashed";
     }
-    let trash = trash_dir(state);
-    let mut trashed = Vec::new();
     // Same root as `Pipeline::meetings_root`.
     let root = state.paths.data_dir.join("meetings");
     if let Some(name) = m
         .folder_name
-        .as_deref()
+        .clone()
         .filter(|n| !n.is_empty() && !n.contains(['/', '\\']) && !n.starts_with('.'))
     {
-        vx_cloud::remove_local_index_entry(&root, name)?;
-        let dir = root.join(name);
+        steps.push(Step::LocalIndex(root.clone(), name.clone()));
+        let dir = root.join(&name);
         let ours = std::fs::read_to_string(dir.join(".vxscribe_meeting_id"))
             .is_ok_and(|s| s.trim() == id.to_string());
         if ours {
-            trashed.push(move_to_trash(&trash, &dir)?);
+            steps.push(Step::Folder(dir, name));
         }
     }
     let recordings = &state.paths.recordings_dir;
@@ -238,7 +275,87 @@ pub async fn delete_meeting(
         .flatten()
         .filter(|p| p.starts_with(recordings) && p.exists())
     {
-        trashed.push(move_to_trash(&trash, &path)?);
+        steps.push(Step::File(path));
+    }
+
+    let note = "Delete did not finish (VXScribe stopped part way). Nothing will process this \
+                meeting now; press Delete again to finish.";
+    if !state.db.begin_meeting_delete(id, note)? {
+        return Err(busy());
+    }
+    let trash = trash_dir(state);
+    let mut trashed = Vec::new();
+    let mut removed: Vec<String> = Vec::new();
+    let mut failure = None;
+    let mut steps = steps.into_iter();
+    for step in steps.by_ref() {
+        let label = step.label();
+        let result = match &step {
+            Step::Drive {
+                account,
+                folder_id,
+                url,
+                ..
+            } => match drive.trash_meeting_folder(account, folder_id, url).await {
+                Ok(()) => {
+                    drive_outcome = "trashed";
+                    Ok(())
+                }
+                Err(err) => Err(
+                    match drive.meeting_folder_status(account, folder_id).await {
+                        Ok(Some(s)) if s.trashed => {
+                            drive_outcome = "trashed";
+                            removed.push("the Drive copy (now in Drive's trash)".into());
+                            format!("its line in Drive's INDEX.md was not removed ({err})")
+                        }
+                        Ok(_) => format!("the Drive copy was not moved to Drive's trash ({err})"),
+                        Err(_) => format!(
+                            "VXScribe could not tell whether the Drive copy reached Drive's trash ({err})"
+                        ),
+                    },
+                ),
+            },
+            Step::LocalIndex(root, name) => vx_cloud::remove_local_index_entry(root, name)
+                .map_err(|e| format!("its line in this computer's INDEX.md was not removed ({e})")),
+            Step::Folder(path, _) | Step::File(path) => move_to_trash(&trash, path)
+                .map(|t| trashed.push(t))
+                .map_err(|e| {
+                    let what = match &step {
+                        Step::Folder(_, name) => format!("the meeting folder \"{name}\""),
+                        _ => format!(
+                            "the recording {}",
+                            path.file_name().unwrap_or_default().to_string_lossy()
+                        ),
+                    };
+                    format!("{what} could not be moved to the trash ({})", plain(e))
+                }),
+        };
+        match result {
+            Ok(()) => removed.push(label),
+            Err(why) => {
+                failure = Some(why);
+                break;
+            }
+        }
+    }
+    if let Some(why) = failure {
+        let mut left: Vec<String> = steps.map(|s| s.label()).collect();
+        left.push("the meeting in the list".into());
+        let removed = if removed.is_empty() {
+            "nothing".into()
+        } else {
+            removed.join(", ")
+        };
+        let message = format!(
+            "Delete did not finish: {why}. Removed: {removed}. Still here: {}. Nothing will \
+             process this meeting now; press Delete again to finish.",
+            left.join(", ")
+        );
+        m.error_message = Some(message.clone());
+        m.updated_at = chrono::Utc::now();
+        state.db.upsert_meeting(&m)?;
+        tracing::warn!(meeting_id = %id, %message, "meeting delete stopped part way");
+        return Err(VxError::Refused(message));
     }
     if !state.db.delete_meeting(id)? {
         return Err(busy());
@@ -473,6 +590,208 @@ mod tests {
             let _ = state.db.delete_meeting(m.id);
             let _ = std::fs::remove_dir_all(state.paths.data_dir.join("meetings").join(FOLDER));
         }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Folder trashed by the first call, but its INDEX.md edit fails once.
+    #[derive(Default)]
+    struct IndexFailsOnce {
+        trashed: Mutex<bool>,
+        calls: Mutex<u32>,
+    }
+
+    #[async_trait]
+    impl DrivePublisher for IndexFailsOnce {
+        async fn publish_meeting(
+            &self,
+            _: &ConnectedAccount,
+            _: &PublishBundle,
+        ) -> VxResult<PublishedMeetingLinks> {
+            unreachable!("delete never publishes")
+        }
+        async fn meeting_folder_status(
+            &self,
+            _: &ConnectedAccount,
+            _: &str,
+        ) -> VxResult<Option<DriveFolderStatus>> {
+            Ok(Some(DriveFolderStatus {
+                trashed: *self.trashed.lock().unwrap(),
+                can_trash: true,
+            }))
+        }
+        async fn trash_meeting_folder(
+            &self,
+            _: &ConnectedAccount,
+            _: &str,
+            _: &str,
+        ) -> VxResult<()> {
+            *self.trashed.lock().unwrap() = true;
+            let mut calls = self.calls.lock().unwrap();
+            *calls += 1;
+            if *calls == 1 {
+                return Err(VxError::Cloud {
+                    service: "google_drive".into(),
+                    detail: "INDEX.md upload failed".into(),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_drive_index_failure_says_what_was_removed_and_a_second_press_finishes() {
+        let (state, root) = test_state();
+        let mut m = finished_meeting(&state);
+        on_drive(&state, &mut m);
+        let fake = IndexFailsOnce::default();
+        let err = delete_meeting(&state, &fake, m.id, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("Delete did not finish"), "{err}");
+        assert!(
+            err.contains("its line in Drive's INDEX.md was not removed (")
+                && err.contains("Removed: the Drive copy (now in Drive's trash)."),
+            "{err}"
+        );
+        assert!(
+            err.contains(&format!("the meeting folder \"{FOLDER}\""))
+                && err.contains("Still here:"),
+            "{err}"
+        );
+        // The same words stay on the meeting; nothing local moved; nothing can queue it.
+        let kept = state.db.get_meeting(m.id).unwrap().unwrap();
+        assert_eq!(kept.error_message.as_deref(), Some(err.as_str()));
+        assert!(m.audio_path.as_ref().unwrap().exists());
+        assert!(state.paths.data_dir.join("meetings").join(FOLDER).exists());
+        assert!(state.db.claim_next_job().unwrap().is_none());
+        assert!(
+            crate::pipeline::enqueue(&state.db, m.id, JobKind::Summarize, "{}".into()).is_err()
+        );
+
+        // The page no longer offers the Drive box (the copy is in Drive's trash): no ?drive=trash.
+        let done = delete_meeting(&state, &fake, m.id, false).await.unwrap();
+        assert_eq!(done.drive, "trashed");
+        assert_eq!(
+            *fake.calls.lock().unwrap(),
+            2,
+            "the second press cleans Drive's INDEX.md"
+        );
+        assert!(state.db.get_meeting(m.id).unwrap().is_none());
+        assert!(!m.audio_path.unwrap().exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_local_step_that_fails_is_reported_and_a_second_press_finishes() {
+        use std::os::unix::fs::PermissionsExt;
+        let (state, root) = test_state();
+        let m = finished_meeting(&state);
+        let recordings = state.paths.recordings_dir.clone();
+        // The recording cannot be moved out of a read-only folder.
+        std::fs::set_permissions(&recordings, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let err = delete_meeting(&state, &drive(true), m.id, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        std::fs::set_permissions(&recordings, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let audio_name = format!("{}.flac", m.id);
+        assert!(err.starts_with("Delete did not finish"), "{err}");
+        assert!(
+            err.contains(&format!(
+                "the recording {audio_name} could not be moved to the trash ("
+            )),
+            "{err}"
+        );
+        assert!(
+            err.contains("Removed: its line in this computer's INDEX.md, the meeting folder")
+                && err.contains("Still here: the meeting in the list."),
+            "{err}"
+        );
+        assert!(!state.paths.data_dir.join("meetings").join(FOLDER).exists());
+        assert!(m.audio_path.as_ref().unwrap().exists());
+        assert!(state.db.get_meeting(m.id).unwrap().is_some());
+
+        let done = delete_meeting(&state, &drive(true), m.id, false)
+            .await
+            .unwrap();
+        assert_eq!(done.trashed.len(), 1, "only the recording was left");
+        assert!(state.db.get_meeting(m.id).unwrap().is_none());
+        assert!(trash_dir(&state).join("files").join(&audio_name).exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_trash_move_across_disks_is_said_in_words() {
+        let exdev = std::io::Error::from_raw_os_error(18);
+        assert!(plain(exdev).contains("different disk from the trash folder"));
+    }
+
+    /// A worker polls the queue while the delete is moving files.
+    struct ClaimsMidDelete {
+        state: std::sync::Arc<AppState>,
+        claimed: Mutex<Option<bool>>,
+        requeued: Mutex<Option<bool>>,
+    }
+
+    #[async_trait]
+    impl DrivePublisher for ClaimsMidDelete {
+        async fn publish_meeting(
+            &self,
+            _: &ConnectedAccount,
+            _: &PublishBundle,
+        ) -> VxResult<PublishedMeetingLinks> {
+            unreachable!("delete never publishes")
+        }
+        async fn meeting_folder_status(
+            &self,
+            _: &ConnectedAccount,
+            _: &str,
+        ) -> VxResult<Option<DriveFolderStatus>> {
+            Ok(Some(DriveFolderStatus {
+                trashed: false,
+                can_trash: true,
+            }))
+        }
+        async fn trash_meeting_folder(
+            &self,
+            _: &ConnectedAccount,
+            _: &str,
+            _: &str,
+        ) -> VxResult<()> {
+            let job = self.state.db.claim_next_job().unwrap();
+            *self.claimed.lock().unwrap() = Some(job.is_some());
+            let id = self.state.db.list_meetings(10).unwrap()[0].id;
+            let again =
+                crate::pipeline::enqueue(&self.state.db, id, JobKind::Summarize, "{}".into());
+            *self.requeued.lock().unwrap() = Some(again.is_ok());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn no_worker_can_claim_or_queue_a_meeting_while_it_is_being_deleted() {
+        let (state, root) = test_state();
+        let mut m = finished_meeting(&state);
+        on_drive(&state, &mut m);
+        let fake = ClaimsMidDelete {
+            state: state.clone(),
+            claimed: Mutex::default(),
+            requeued: Mutex::default(),
+        };
+        let done = delete_meeting(&state, &fake, m.id, true).await;
+        assert_eq!(
+            *fake.claimed.lock().unwrap(),
+            Some(false),
+            "a worker claimed its job mid-delete"
+        );
+        assert_eq!(
+            *fake.requeued.lock().unwrap(),
+            Some(false),
+            "it was queued again mid-delete"
+        );
+        assert_eq!(done.unwrap().drive, "trashed");
+        assert!(state.db.get_meeting(m.id).unwrap().is_none());
         let _ = std::fs::remove_dir_all(root);
     }
 }

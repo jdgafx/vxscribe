@@ -189,7 +189,7 @@ impl Pipeline {
         // Bad input never fixes itself; network and provider errors may.
         let retry = !matches!(
             err,
-            VxError::InvalidInput(_) | VxError::NotImplemented { .. }
+            VxError::InvalidInput(_) | VxError::Refused(_) | VxError::NotImplemented { .. }
         );
         let status = self.state.db.complete_job(job.id, Some(&message), retry)?;
         let will_retry = status == JobStatus::Queued;

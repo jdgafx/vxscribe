@@ -273,14 +273,17 @@ impl Database {
             .map_err(VxError::from)
     }
 
+    /// Refused for a meeting whose delete has begun ([`Self::begin_meeting_delete`]), so no
+    /// path (Retry, a phone re-upload, start-up recovery, a finishing job) can revive it.
     pub fn enqueue_job(&self, job: &PipelineJob) -> VxResult<()> {
         let conn = self.lock_conn()?;
-        conn.execute(
+        let added = conn.execute(
             r#"
             INSERT INTO jobs (
                 id, meeting_id, kind, status, attempts, max_attempts,
                 payload_json, last_error, created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+            WHERE NOT EXISTS (SELECT 1 FROM meetings WHERE id = ?2 AND deleting IS NOT NULL)
             "#,
             params![
                 job.id.to_string(),
@@ -295,6 +298,11 @@ impl Database {
                 job.updated_at.to_rfc3339(),
             ],
         )?;
+        if added == 0 {
+            return Err(VxError::Refused(
+                "This meeting is being deleted. Press Delete again to finish.".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -544,6 +552,27 @@ impl Database {
     /// Whether one of the meeting's jobs is running right now.
     pub fn meeting_job_running(&self, id: Uuid) -> VxResult<bool> {
         job_running(&*self.lock_conn()?, id)
+    }
+
+    /// First step of a delete, before any file moves: refused (false, nothing changed) while one
+    /// of the meeting's jobs runs; otherwise its waiting jobs go and it is marked, in one
+    /// transaction, so no worker can claim it and nothing can queue it again.
+    /// `note` becomes the meeting's message until the delete ends (it stays if the app stops
+    /// part way).
+    pub fn begin_meeting_delete(&self, id: Uuid, note: &str) -> VxResult<bool> {
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+        if job_running(&tx, id)? {
+            return Ok(false);
+        }
+        let id = id.to_string();
+        tx.execute("DELETE FROM jobs WHERE meeting_id = ?1", params![id])?;
+        tx.execute(
+            "UPDATE meetings SET deleting = 1, error_message = ?2 WHERE id = ?1",
+            params![id, note],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Forget a meeting and all its jobs. Refused (false, nothing deleted) while one of its jobs
@@ -821,6 +850,14 @@ fn migrate(conn: &Connection) -> VxResult<()> {
     )?;
     if !has_subject {
         conn.execute_batch("ALTER TABLE connected_accounts ADD COLUMN provider_subject TEXT")?;
+    }
+    let has_deleting: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('meetings') WHERE name = 'deleting'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_deleting {
+        conn.execute_batch("ALTER TABLE meetings ADD COLUMN deleting INTEGER")?;
     }
     Ok(())
 }

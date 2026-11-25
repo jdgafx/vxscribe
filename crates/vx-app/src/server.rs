@@ -117,6 +117,7 @@ impl IntoResponse for ApiError {
         let status = match &err {
             VxError::NotImplemented { .. } => StatusCode::NOT_IMPLEMENTED,
             VxError::InvalidInput(_) => StatusCode::BAD_REQUEST,
+            VxError::Refused(_) => StatusCode::CONFLICT,
             VxError::NotFound(_) => StatusCode::NOT_FOUND,
             VxError::MissingCredential { .. } | VxError::Config(_) => {
                 StatusCode::PRECONDITION_FAILED

@@ -39,6 +39,10 @@ pub enum VxError {
     #[error("invalid state or input: {0}")]
     InvalidInput(String),
 
+    /// Refused for a reason the user can act on; the text is shown as is.
+    #[error("{0}")]
+    Refused(String),
+
     #[error("not found: {0}")]
     NotFound(String),
 
