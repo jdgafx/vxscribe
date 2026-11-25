@@ -118,9 +118,18 @@ pub(crate) type ApiResult<T> = Result<T, ApiError>;
 
 /// Phone call/voice recordings are small; 1 GiB leaves room for long meetings.
 const MAX_UPLOAD_BYTES: usize = 1 << 30;
-const UPLOAD_EXTENSIONS: &[&str] = &[
-    "flac", "wav", "ogg", "opus", "m4a", "mp4", "aac", "mp3", "amr", "3gp", "webm",
-];
+
+/// The containers Transcribe can send to STT. Anything else is refused at upload with a clear
+/// error instead of being stored and failing later.
+fn upload_format(ext: &str) -> Option<AudioFormat> {
+    match ext {
+        "flac" => Some(AudioFormat::Flac),
+        "wav" => Some(AudioFormat::Wav),
+        "ogg" | "opus" => Some(AudioFormat::OggOpus),
+        "m4a" | "mp4" => Some(AudioFormat::M4a),
+        _ => None,
+    }
+}
 
 /// Routes under `/api` and `/ws` require a [`Caller`] (loopback owner with the owner token, or a
 /// paired device).
@@ -312,10 +321,12 @@ async fn upload_handler(
             .extension()
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase)
-            .filter(|e| UPLOAD_EXTENSIONS.contains(&e.as_str()))
-            .ok_or_else(|| {
-                VxError::InvalidInput(format!("unsupported audio file {file_name:?}"))
-            })?;
+            .unwrap_or_default();
+        let format = upload_format(&ext).ok_or_else(|| {
+            VxError::InvalidInput(format!(
+                "unsupported audio file {file_name:?}: upload FLAC, WAV, Ogg/Opus, M4A or MP4"
+            ))
+        })?;
 
         let id = Uuid::new_v4();
         tokio::fs::create_dir_all(&state.paths.recordings_dir).await?;
@@ -351,15 +362,7 @@ async fn upload_handler(
         let mut meeting = recording::new_meeting(id, title, source, profile, now);
         meeting.status = MeetingStatus::Captured;
         meeting.audio_path = Some(path);
-        meeting.audio_format = match ext.as_str() {
-            "flac" => Some(AudioFormat::Flac),
-            "wav" => Some(AudioFormat::Wav),
-            "ogg" | "opus" => Some(AudioFormat::OggOpus),
-            "m4a" | "mp4" => Some(AudioFormat::M4a),
-            // shortcut: aac/mp3/amr/3gp/webm are stored but not typed, so Transcribe fails them;
-            // add variants (Deepgram accepts these containers too) when a client sends them.
-            _ => None,
-        };
+        meeting.audio_format = Some(format);
         meeting.ended_at = Some(now);
         state.db.upsert_meeting(&meeting)?;
         recording::enqueue_transcribe(&state.db, id, vx_core::ChannelLayout::MonoExternal)?;
@@ -691,6 +694,25 @@ mod tests {
                 .0,
             400
         );
+        // Formats Transcribe cannot send are refused up front, not stored and failed later.
+        for name in [
+            "call.mp3",
+            "call.amr",
+            "call.3gp",
+            "call.webm",
+            "call.aac",
+            "noext",
+        ] {
+            let (ct, body) = multipart(name, b"ID3audio");
+            let (status, text) =
+                send(addr, "POST", "/api/upload", &format!("{auth}{ct}"), &body).await;
+            assert_eq!(status, 400, "{name}");
+            assert!(
+                text.contains("upload FLAC, WAV, Ogg/Opus, M4A or MP4"),
+                "{text}"
+            );
+        }
+        assert!(state.db.list_meetings(10).unwrap().is_empty());
         let (ct, body) = multipart("Call with Bob.m4a", b"");
         assert_eq!(
             send(addr, "POST", "/api/upload", &format!("{auth}{ct}"), &body)
