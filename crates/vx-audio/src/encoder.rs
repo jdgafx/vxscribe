@@ -824,49 +824,68 @@ mod tests {
 
     #[test]
     fn verify_accepts_every_complete_encode_and_rejects_torn_ones() {
-        // 40 s: past FLAC frame 128 (~33 s), where frame numbers become multi-byte.
-        let frames = 40 * 16_000 + 123;
-        for format in [AudioFormat::Wav, AudioFormat::Flac, AudioFormat::OggOpus] {
-            for channels in [1u16, 2] {
-                let path = temp_path(format.extension());
-                let pcm = synthetic(usize::from(channels), frames);
-                match encode_interleaved_i16(&path, format, 16_000, channels, &pcm) {
-                    Err(VxError::Encode(m)) if m.contains("libopus.so.0 is unavailable") => {
-                        continue;
-                    }
-                    other => other.unwrap(),
-                };
-                let label = format!("{format:?} x{channels}");
-                let n = frames as u64;
-                assert_eq!(
-                    verify_encoded_file(&path, format, Some(channels), Some(n)).unwrap(),
-                    n,
-                    "{label}"
-                );
-                assert_eq!(
-                    verify_encoded_file(&path, format, None, None).unwrap(),
-                    n,
-                    "{label}"
-                );
-                assert!(
-                    verify_encoded_file(&path, format, Some(3 - channels), None).is_err(),
-                    "{label}"
-                );
-                assert!(
-                    verify_encoded_file(&path, format, None, Some(n + 1)).is_err(),
-                    "{label}"
-                );
-                let whole = fs::read(&path).unwrap();
-                for cut in [1, 2, 3, 100, 5_000, whole.len() / 2, whole.len() - 30] {
-                    fs::write(&path, &whole[..whole.len() - cut]).unwrap();
-                    assert!(
-                        verify_encoded_file(&path, format, None, None).is_err(),
-                        "{label} cut {cut} bytes"
+        // Short edge lengths, then 40 s: past FLAC frame 128 (~33 s), where numbers go multi-byte.
+        for frames in [160, 4_095, 4_096, 4_097, 40 * 16_000 + 123] {
+            for format in [AudioFormat::Wav, AudioFormat::Flac, AudioFormat::OggOpus] {
+                for channels in [1u16, 2] {
+                    let path = temp_path(format.extension());
+                    let pcm = synthetic(usize::from(channels), frames);
+                    match encode_interleaved_i16(&path, format, 16_000, channels, &pcm) {
+                        Err(VxError::Encode(m)) if m.contains("libopus.so.0 is unavailable") => {
+                            continue;
+                        }
+                        other => other.unwrap(),
+                    };
+                    let label = format!("{format:?} x{channels} {frames} frames");
+                    let n = frames as u64;
+                    assert_eq!(
+                        verify_encoded_file(&path, format, Some(channels), Some(n)).unwrap(),
+                        n,
+                        "{label}"
                     );
+                    assert_eq!(
+                        verify_encoded_file(&path, format, None, None).unwrap(),
+                        n,
+                        "{label}"
+                    );
+                    assert!(
+                        verify_encoded_file(&path, format, Some(3 - channels), None).is_err(),
+                        "{label}"
+                    );
+                    assert!(
+                        verify_encoded_file(&path, format, None, Some(n + 1)).is_err(),
+                        "{label}"
+                    );
+                    let whole = fs::read(&path).unwrap();
+                    let cuts = [1, 2, 3, 100, 5_000, whole.len() / 2, whole.len() - 30];
+                    for cut in cuts.into_iter().filter(|c| *c < whole.len()) {
+                        fs::write(&path, &whole[..whole.len() - cut]).unwrap();
+                        assert!(
+                            verify_encoded_file(&path, format, None, None).is_err(),
+                            "{label} cut {cut} bytes"
+                        );
+                    }
+                    let _ = fs::remove_file(path);
                 }
-                let _ = fs::remove_file(path);
             }
         }
+    }
+
+    #[test]
+    fn flac_frame_numbers_decode_at_every_width() {
+        for (bytes, n) in [
+            (&[0x7F][..], 127),
+            (&[0xC2, 0x80], 128),
+            (&[0xDF, 0xBF], 2_047),
+            (&[0xE0, 0xA0, 0x80], 2_048),
+            (&[0xEF, 0xBF, 0xBF], 65_535),
+            (&[0xF0, 0x90, 0x80, 0x80], 65_536),
+        ] {
+            assert_eq!(flac_utf8_number(bytes), Some(n), "{bytes:02X?}");
+        }
+        assert_eq!(flac_utf8_number(&[0xC2]), None, "truncated");
+        assert_eq!(flac_utf8_number(&[0xC2, 0x00]), None, "bad continuation");
+        assert_eq!(flac_utf8_number(&[0x80]), None, "stray continuation");
     }
 
     #[test]

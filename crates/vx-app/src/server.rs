@@ -1031,6 +1031,37 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_dropped_upload_connection_leaves_no_staging_file() {
+        let (addr, state, root) = spawn_app().await;
+        let (ct, body) = multipart("call.m4a", &vec![1u8; 4 << 20]);
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let head = format!(
+            "POST /api/upload HTTP/1.1\r\nContent-Length: {}\r\n{LOCAL}{ct}\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(&body[..body.len() / 2]).await.unwrap();
+        let staged = || {
+            std::fs::read_dir(&state.paths.recordings_dir)
+                .map(|d| d.filter_map(Result::ok).count())
+                .unwrap_or(0)
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while staged() == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(staged(), 1, "the upload never started writing");
+        drop(stream); // the phone left the tailnet mid-upload
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while staged() > 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(staged(), 0, "a dropped upload left its staging file");
+        assert!(state.db.list_meetings(10).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn meeting_page_api_shows_one_meeting_and_retries_a_failed_one() {
         let (addr, state, root) = spawn_app().await;
         let mut m = recording::new_meeting(
