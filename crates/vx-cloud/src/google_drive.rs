@@ -8,8 +8,8 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use vx_core::{
-    AudioFormat, ConnectedAccount, DrivePublisher, PublishBundle, PublishedMeetingLinks, VxError,
-    VxResult,
+    AudioFormat, ConnectedAccount, DriveFolderStatus, DrivePublisher, PublishBundle,
+    PublishedMeetingLinks, VxError, VxResult,
 };
 
 use crate::{CredentialSource, ensure_ok, net_err, same_site_url};
@@ -339,6 +339,26 @@ impl NativeGoogleDrivePublisher {
         }
     }
 
+    /// `None` when Drive answers 404: gone, or not visible to this sign-in (`drive.file`).
+    async fn folder_meta(&self, token: &str, folder_id: &str) -> VxResult<Option<FolderMeta>> {
+        let resp = self
+            .client
+            .get(self.url(&format!("drive/v3/files/{}", checked_id(folder_id)?)))
+            .bearer_auth(token)
+            .query(&[
+                ("fields", "trashed,parents,capabilities/canTrash"),
+                ("supportsAllDrives", "true"),
+            ])
+            .send()
+            .await
+            .map_err(|e| net_err(SERVICE, e))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let resp = ensure_ok(resp, SERVICE).await?;
+        Ok(Some(resp.json().await.map_err(|e| net_err(SERVICE, e))?))
+    }
+
     async fn download_text(&self, token: &str, file_id: &str) -> VxResult<String> {
         let resp = self
             .client
@@ -382,6 +402,23 @@ struct DriveFile {
     id: String,
     #[serde(default)]
     app_properties: std::collections::HashMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct FolderMeta {
+    #[serde(default)]
+    trashed: bool,
+    #[serde(default)]
+    parents: Vec<String>,
+    #[serde(default)]
+    capabilities: FolderCapabilities,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct FolderCapabilities {
+    #[serde(default)]
+    can_trash: bool,
 }
 
 fn cloud(detail: &str) -> VxError {
@@ -437,6 +474,32 @@ fn merge_index(existing: &str, folder_name: &str, folder_url: &str) -> String {
     entries.sort_by(|a, b| b.cmp(a));
     entries.dedup();
     format!("{INDEX_HEADER}{}\n", entries.join("\n"))
+}
+
+/// `INDEX.md` without the line that links `folder_url` (everything else kept as is).
+fn remove_index(existing: &str, folder_url: &str) -> String {
+    let link = format!("({folder_url})");
+    existing
+        .lines()
+        .filter(|l| !(l.starts_with("- [") && l.ends_with(&link)))
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+/// Drop a meeting folder's line from the local `<root>/INDEX.md` (no index: nothing to do).
+pub fn remove_local_index_entry(root: &Path, folder_name: &str) -> VxResult<()> {
+    let path = root.join(INDEX_NAME);
+    let Ok(existing) = std::fs::read_to_string(&path) else {
+        return Ok(());
+    };
+    let kept = remove_index(
+        &existing,
+        &format!("./{}/", folder_name.replace(' ', "%20")),
+    );
+    if kept != existing {
+        std::fs::write(&path, kept)?;
+    }
+    Ok(())
 }
 
 /// Write the same per-meeting layout the Drive publisher uploads into a local `root`:
@@ -576,6 +639,62 @@ impl DrivePublisher for NativeGoogleDrivePublisher {
             published_at: Utc::now(),
         })
     }
+
+    async fn meeting_folder_status(
+        &self,
+        account: &ConnectedAccount,
+        folder_id: &str,
+    ) -> VxResult<Option<DriveFolderStatus>> {
+        let token = self.token(account).await?;
+        Ok(self
+            .folder_meta(&token, folder_id)
+            .await?
+            .map(|meta| DriveFolderStatus {
+                trashed: meta.trashed,
+                can_trash: meta.capabilities.can_trash,
+            }))
+    }
+
+    async fn trash_meeting_folder(
+        &self,
+        account: &ConnectedAccount,
+        folder_id: &str,
+        folder_url: &str,
+    ) -> VxResult<()> {
+        let token = self.token(account).await?;
+        let meta = self
+            .folder_meta(&token, folder_id)
+            .await?
+            .ok_or_else(|| cloud("Drive does not show this folder to VXScribe (HTTP 404)"))?;
+        if !meta.trashed {
+            if !meta.capabilities.can_trash {
+                return Err(cloud("Drive does not let VXScribe trash this folder"));
+            }
+            let req = self
+                .client
+                .patch(self.url(&format!("drive/v3/files/{}", checked_id(folder_id)?)))
+                .bearer_auth(&token)
+                .query(&[("supportsAllDrives", "true"), ("fields", "id")])
+                .json(&json!({ "trashed": true }));
+            self.send_json::<FileId>(req).await?;
+        }
+        // The meeting's parent is the root that holds INDEX.md; a missing index needs no edit.
+        for parent in meta.parents.iter().take(1) {
+            let Some(index_id) = self
+                .find_child_id(&token, parent, INDEX_NAME, false)
+                .await?
+            else {
+                continue;
+            };
+            let existing = self.download_text(&token, &index_id).await?;
+            let kept = remove_index(&existing, folder_url);
+            if kept != existing {
+                self.upload_small(&token, parent, INDEX_NAME, "text/markdown", kept.as_bytes())
+                    .await?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -601,6 +720,20 @@ mod tests {
     }
 
     #[test]
+    fn local_index_loses_only_the_deleted_meetings_line() {
+        let root = std::env::temp_dir().join(format!("vx-index-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let a = merge_index("", "2026-11-20 Kept", "./2026-11-20%20Kept/");
+        let b = merge_index(&a, "2026-11-25 Gone", "./2026-11-25%20Gone/");
+        std::fs::write(root.join(INDEX_NAME), &b).unwrap();
+        remove_local_index_entry(&root, "2026-11-25 Gone").unwrap();
+        assert_eq!(std::fs::read_to_string(root.join(INDEX_NAME)).unwrap(), a);
+        remove_local_index_entry(&root, "2026-11-25 Gone").unwrap(); // again: no change
+        assert_eq!(std::fs::read_to_string(root.join(INDEX_NAME)).unwrap(), a);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn helpers() {
         assert_eq!(q_escape("Bob's \\ mtg"), "Bob\\'s \\\\ mtg");
         assert!(checked_id("1AbC-_9").is_ok());
@@ -617,6 +750,64 @@ mod tests {
         assert!(
             c.find("New").unwrap() < c.find("Old").unwrap(),
             "newest first"
+        );
+    }
+
+    #[tokio::test]
+    async fn trash_moves_the_meeting_folder_to_drives_trash_and_drops_its_index_line() {
+        let url = "https://drive.google.com/drive/folders/MEET";
+        let server = MockServer::start(|_| {
+            vec![
+                json(200, r#"{"trashed":false,"parents":["ROOT"],"capabilities":{"canTrash":true}}"#),
+                json(200, r#"{"id":"MEET"}"#),                // PATCH trashed
+                json(200, r#"{"files":[{"id":"IDX"}]}"#),    // find INDEX.md
+                raw(200, &[], "# VXScribe Meetings\n\n- [2026-11-25 Gone](https://drive.google.com/drive/folders/MEET)\n- [2026-11-20 Kept](https://drive.google.com/drive/folders/OLD)\n"),
+                json(200, r#"{"files":[{"id":"IDX"}]}"#),    // find INDEX.md (upload_small)
+                json(200, r#"{"id":"IDX"}"#),                // update INDEX.md
+            ]
+        })
+        .await;
+        let acct = account(CloudAccountKind::GooglePersonal, AccountProfile::Personal);
+        publisher(&server)
+            .trash_meeting_folder(&acct, "MEET", url)
+            .await
+            .unwrap();
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 6);
+        assert_eq!(reqs[1].method, "PATCH");
+        assert!(reqs[1].target.starts_with("/drive/v3/files/MEET?"));
+        assert!(String::from_utf8_lossy(&reqs[1].body).contains(r#""trashed":true"#));
+        assert!(
+            reqs[1].method != "DELETE",
+            "trash, never a permanent delete"
+        );
+        let index = String::from_utf8_lossy(&reqs[5].body);
+        assert!(!index.contains("folders/MEET)"), "{index}");
+        assert!(index.contains("2026-11-20 Kept"), "{index}");
+    }
+
+    #[tokio::test]
+    async fn trash_is_refused_for_a_folder_this_sign_in_cannot_trash_or_see() {
+        let server = MockServer::start(|_| {
+            vec![
+                json(
+                    200,
+                    r#"{"trashed":false,"parents":["ROOT"],"capabilities":{"canTrash":false}}"#,
+                ),
+                json(404, r#"{"error":{"code":404}}"#),
+                json(404, r#"{"error":{"code":404}}"#),
+            ]
+        })
+        .await;
+        let acct = account(CloudAccountKind::GooglePersonal, AccountProfile::Personal);
+        let p = publisher(&server);
+        let url = "https://drive.google.com/drive/folders/MEET";
+        assert!(p.trash_meeting_folder(&acct, "MEET", url).await.is_err());
+        assert!(p.trash_meeting_folder(&acct, "MEET", url).await.is_err());
+        assert_eq!(p.meeting_folder_status(&acct, "MEET").await.unwrap(), None);
+        assert!(
+            server.requests().iter().all(|r| r.method == "GET"),
+            "nothing changed"
         );
     }
 

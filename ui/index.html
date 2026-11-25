@@ -78,6 +78,7 @@
           <input type="file" id="import-file" accept=".flac,.wav,.ogg,.opus,.m4a,.mp4" aria-label="Audio or video file to import" hidden />
           <span id="import-status" class="muted" role="status"></span>
         </div>
+        <p id="library-status" class="muted" role="status"></p>
         <ul id="meetings-list" class="list"></ul>
       </section>
     </main>
@@ -114,6 +115,18 @@
           <a id="meeting-drive" class="btn" target="_blank" rel="noopener" hidden>Open in Drive</a>
           <button type="button" id="meeting-retry" class="btn primary" hidden>Retry</button>
           <span id="meeting-retry-status" class="muted" role="status"></span>
+          <button type="button" id="meeting-delete" class="btn" aria-expanded="false" aria-controls="meeting-delete-confirm" hidden>Delete meeting…</button>
+        </div>
+        <div id="meeting-delete-confirm" class="confirm" role="group" aria-labelledby="meeting-delete-q" hidden>
+          <p id="meeting-delete-q"><strong>Move this meeting to the trash?</strong></p>
+          <p class="muted">It leaves the Meeting Library and its waiting steps are cancelled. Its folder and recording on this computer go to the system trash, where you can restore them.</p>
+          <p id="meeting-delete-drive" class="muted">Checking Google Drive…</p>
+          <label id="meeting-delete-drive-choice" class="check" hidden><input type="checkbox" id="meeting-delete-drive-trash" /> Also move the Drive copy to Drive's trash</label>
+          <div class="controls">
+            <button type="button" id="meeting-delete-yes" class="btn danger">Move to trash</button>
+            <button type="button" id="meeting-delete-no" class="btn">Cancel</button>
+          </div>
+          <p id="meeting-delete-status" class="muted" role="status"></p>
         </div>
       </section>
       <section class="card">

@@ -87,7 +87,7 @@ impl Pipeline {
         })
     }
 
-    fn drive(&self) -> Arc<dyn DrivePublisher> {
+    pub(crate) fn drive(&self) -> Arc<dyn DrivePublisher> {
         self.drive.clone().unwrap_or_else(|| {
             Arc::new(vx_cloud::NativeGoogleDrivePublisher::with_credentials(
                 self.credentials(),

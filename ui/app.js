@@ -348,6 +348,7 @@ function row(text, cls) {
 let meetingTimer = null;
 async function showMeeting(id) {
   clearTimeout(meetingTimer);
+  $("library-status").textContent = "";
   for (const v of ["view-home", "view-settings"]) $(v).hidden = true;
   $("view-meeting").hidden = false;
   let m;
@@ -386,6 +387,12 @@ async function showMeeting(id) {
   if (!drive.hidden) drive.href = m.drive_folder_url;
   $("meeting-retry").hidden = android || m.status !== "failed";
   $("meeting-retry").dataset.id = m.id;
+  // The 5 s refresh re-renders this page; an open confirmation for the same meeting stays open.
+  const del = $("meeting-delete");
+  if (del.dataset.id !== m.id) closeDeleteConfirm();
+  del.dataset.id = m.id;
+  del.dataset.title = m.title;
+  del.hidden = android || m.status === "recording";
 
   const counts = new Map();
   for (const seg of segments) {
@@ -430,12 +437,70 @@ $("meeting-retry").addEventListener("click", async (event) => {
   }
 });
 
+function closeDeleteConfirm() {
+  $("meeting-delete-confirm").hidden = true;
+  $("meeting-delete").setAttribute("aria-expanded", "false");
+  $("meeting-delete-status").textContent = "";
+  $("meeting-delete-yes").disabled = false;
+}
+
+// Delete: an in-page confirmation (no browser dialog) that first asks the desktop about Drive.
+$("meeting-delete").addEventListener("click", async (event) => {
+  const id = event.currentTarget.dataset.id;
+  const panel = $("meeting-delete-confirm");
+  if (!panel.hidden) return closeDeleteConfirm();
+  panel.hidden = false;
+  event.currentTarget.setAttribute("aria-expanded", "true");
+  const note = $("meeting-delete-drive"), choice = $("meeting-delete-drive-choice");
+  choice.hidden = true;
+  $("meeting-delete-drive-trash").checked = false;
+  note.textContent = "Checking Google Drive…";
+  $("meeting-delete-yes").focus();
+  try {
+    const copy = await api(`/api/meetings/${encodeURIComponent(id)}/drive-copy`);
+    if (copy.exists && copy.can_trash) {
+      note.textContent = "A copy of this meeting is in Google Drive. It stays there unless you tick the box.";
+      choice.hidden = false;
+    } else if (copy.exists) {
+      note.textContent = `A copy of this meeting is in Google Drive and stays there. ${copy.why || ""}`;
+    } else {
+      note.textContent = copy.why || "There is no copy of this meeting in Google Drive.";
+    }
+  } catch (err) {
+    note.textContent = `Could not check Google Drive (${err.message}). Any Drive copy stays there.`;
+  }
+});
+
+$("meeting-delete-no").addEventListener("click", () => {
+  closeDeleteConfirm();
+  $("meeting-delete").focus();
+});
+
+$("meeting-delete-yes").addEventListener("click", async (event) => {
+  const btn = event.currentTarget;
+  const { id, title } = $("meeting-delete").dataset;
+  const trashDrive = !$("meeting-delete-drive-choice").hidden && $("meeting-delete-drive-trash").checked;
+  btn.disabled = true;
+  $("meeting-delete-status").textContent = "Moving to the trash…";
+  try {
+    const done = await api(`/api/meetings/${encodeURIComponent(id)}${trashDrive ? "?drive=trash" : ""}`, { method: "DELETE" });
+    const drive = { trashed: " Its Drive copy is in Drive's trash.", kept: " Its Drive copy was kept." }[done.drive] || "";
+    closeDeleteConfirm();
+    $("library-status").textContent = `Moved "${title}" to this computer's trash.${drive}`;
+    location.hash = "";
+  } catch (err) {
+    $("meeting-delete-status").textContent = err.message;
+    btn.disabled = false;
+  }
+});
+
 function route() {
   const id = new URLSearchParams(location.hash.slice(1)).get("meeting");
   if (id) return showMeeting(id);
   clearTimeout(meetingTimer);
   document.title = "Universal VXScribe";
   if (!$("view-meeting").hidden) {
+    closeDeleteConfirm();
     $("view-meeting").hidden = true;
     $("view-home").hidden = false;
     loadMeetings();

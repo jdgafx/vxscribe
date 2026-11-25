@@ -99,6 +99,14 @@ CREATE TABLE IF NOT EXISTS paired_devices (
 "#;
 
 /// Wait before attempt `attempts + 1`: none for a fresh job, then 30 s, 60 s, 120 s, ...
+fn job_running(conn: &Connection, meeting_id: Uuid) -> VxResult<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM jobs WHERE meeting_id = ?1 AND status = 'running')",
+        params![meeting_id.to_string()],
+        |r| r.get(0),
+    )?)
+}
+
 pub fn retry_delay(attempts: u32) -> chrono::Duration {
     match attempts {
         0 => chrono::Duration::zero(),
@@ -512,6 +520,26 @@ impl Database {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    /// Whether one of the meeting's jobs is running right now.
+    pub fn meeting_job_running(&self, id: Uuid) -> VxResult<bool> {
+        job_running(&*self.lock_conn()?, id)
+    }
+
+    /// Forget a meeting and all its jobs. Refused (false, nothing deleted) while one of its jobs
+    /// is running, because that job saves the meeting back when it ends.
+    pub fn delete_meeting(&self, id: Uuid) -> VxResult<bool> {
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+        if job_running(&tx, id)? {
+            return Ok(false);
+        }
+        let id = id.to_string();
+        tx.execute("DELETE FROM jobs WHERE meeting_id = ?1", params![id])?;
+        tx.execute("DELETE FROM meetings WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Forget a connected account; false when no such account exists.

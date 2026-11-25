@@ -6,8 +6,8 @@ use uuid::Uuid;
 use crate::error::VxResult;
 use crate::types::{
     AudioLevels, CalendarEvent, CaptureArtifact, CaptureConfig, ConnectedAccount, DetectedMeeting,
-    LlmRequest, LlmResponse, MeetingNotes, ModelCatalogEntry, ProviderVendor, PublishBundle,
-    PublishedMeetingLinks, SttRequest, Transcript,
+    DriveFolderStatus, LlmRequest, LlmResponse, MeetingNotes, ModelCatalogEntry, ProviderVendor,
+    PublishBundle, PublishedMeetingLinks, SttRequest, Transcript,
 };
 
 /// Native in-process passive audio capture (L=Mic, R=Speaker Monitor) without virtual sinks.
@@ -97,4 +97,30 @@ pub trait DrivePublisher: Send + Sync {
         account: &ConnectedAccount,
         bundle: &PublishBundle,
     ) -> VxResult<PublishedMeetingLinks>;
+
+    /// The meeting folder as this sign-in sees it; `None` when Drive does not show it (gone, or
+    /// not created by this sign-in under the narrow `drive.file` permission).
+    async fn meeting_folder_status(
+        &self,
+        _account: &ConnectedAccount,
+        _folder_id: &str,
+    ) -> VxResult<Option<DriveFolderStatus>> {
+        Err(crate::VxError::NotImplemented {
+            subsystem: "drive",
+            feature: "folder status",
+        })
+    }
+
+    /// Move the meeting folder to Drive's trash and drop its line from the root `INDEX.md`.
+    async fn trash_meeting_folder(
+        &self,
+        _account: &ConnectedAccount,
+        _folder_id: &str,
+        _folder_url: &str,
+    ) -> VxResult<()> {
+        Err(crate::VxError::NotImplemented {
+            subsystem: "drive",
+            feature: "trash",
+        })
+    }
 }

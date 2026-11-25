@@ -392,6 +392,13 @@ pub struct PublishBundle {
     pub recording_format: AudioFormat,
 }
 
+/// What Drive says about a meeting's folder to this sign-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveFolderStatus {
+    pub trashed: bool,
+    pub can_trash: bool,
+}
+
 /// Result returned by `DrivePublisher::publish_meeting`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PublishedMeetingLinks {

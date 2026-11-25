@@ -154,7 +154,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let protected = Router::new()
         .route("/api/health", get(health_handler))
         .route("/api/meetings", get(list_meetings_handler))
-        .route("/api/meetings/{id}", get(get_meeting_handler))
+        .route(
+            "/api/meetings/{id}",
+            get(get_meeting_handler).delete(delete_meeting_handler),
+        )
+        .route("/api/meetings/{id}/drive-copy", get(drive_copy_handler))
         .route("/api/meetings/{id}/retry", post(retry_meeting_handler))
         .route("/api/record/start", post(record_start_handler))
         .route("/api/record/stop", post(record_stop_handler))
@@ -265,6 +269,53 @@ async fn get_meeting_handler(
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> ApiResult<Json<MeetingRecord>> {
     Ok(Json(find_meeting(&state, &id)?))
+}
+
+/// Drive as the connected accounts' tokens reach it (the same one the pipeline publishes with).
+fn drive_for(state: &Arc<AppState>) -> Arc<dyn vx_core::DrivePublisher> {
+    crate::pipeline::Pipeline {
+        state: state.clone(),
+        stt: None,
+        llm: None,
+        calendar: None,
+        drive: None,
+    }
+    .drive()
+}
+
+/// For the delete confirmation: is there a Drive copy, and may VXScribe trash it.
+async fn drive_copy_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> ApiResult<Json<crate::meetings::DriveCopy>> {
+    require_local_owner(&caller)?;
+    let meeting = find_meeting(&state, &id)?;
+    let drive = drive_for(&state);
+    Ok(Json(
+        crate::meetings::drive_copy(&state, drive.as_ref(), &meeting).await,
+    ))
+}
+
+#[derive(serde::Deserialize)]
+struct DeleteOptions {
+    /// `trash`: also move the Drive copy to Drive's trash.
+    drive: Option<String>,
+}
+
+async fn delete_meeting_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    axum::extract::Query(options): axum::extract::Query<DeleteOptions>,
+) -> ApiResult<Json<crate::meetings::Deleted>> {
+    require_local_owner(&caller)?;
+    let id = find_meeting(&state, &id)?.id;
+    let drive = drive_for(&state);
+    let trash_drive = options.drive.as_deref() == Some("trash");
+    Ok(Json(
+        crate::meetings::delete_meeting(&state, drive.as_ref(), id, trash_drive).await?,
+    ))
 }
 
 /// Re-queue a failed meeting at the first step it is missing (transcript, notes, Drive).
@@ -2324,6 +2375,52 @@ pub(crate) mod tests {
             "wizard refreshes only once"
         );
         assert!(js.contains("isConnected"), "wizard polls while it is open");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn the_meeting_page_deletes_a_meeting_after_an_in_page_confirmation() {
+        let (addr, state, root) = spawn_app().await;
+        let id = Uuid::new_v4();
+        let mut m = recording::new_meeting(
+            id,
+            "Made-up review".into(),
+            "desktop".into(),
+            vx_core::AccountProfile::Personal,
+            Utc::now(),
+        );
+        m.status = MeetingStatus::Completed;
+        std::fs::create_dir_all(&state.paths.recordings_dir).unwrap();
+        let audio = state.paths.recordings_dir.join(format!("{id}.wav"));
+        std::fs::write(&audio, b"made-up").unwrap();
+        m.audio_path = Some(audio.clone());
+        state.db.upsert_meeting(&m).unwrap();
+        let one = format!("/api/meetings/{id}");
+
+        let (status, copy) = send(addr, "GET", &format!("{one}/drive-copy"), LOCAL, b"").await;
+        assert_eq!(status, 200, "{copy}");
+        assert!(copy.contains(r#""exists":false"#), "{copy}");
+        let (status, body) = send(addr, "DELETE", &one, LOCAL, b"").await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(r#""drive":"none""#), "{body}");
+        assert!(state.db.get_meeting(id).unwrap().is_none());
+        assert!(!audio.exists());
+        assert!(root.join(format!("Trash/files/{id}.wav")).exists());
+        assert_eq!(send(addr, "GET", &one, LOCAL, b"").await.0, 404);
+        assert_eq!(send(addr, "DELETE", &one, LOCAL, b"").await.0, 404);
+
+        let (_, html) = send(addr, "GET", "/", LOCAL, b"").await;
+        assert!(html.contains(r#"id="meeting-delete""#), "delete control");
+        assert!(
+            html.contains("Move this meeting to the trash?"),
+            "in-page confirmation"
+        );
+        let (_, js) = send(addr, "GET", "/app.js", LOCAL, b"").await;
+        assert!(
+            js.contains("/drive-copy"),
+            "the confirmation asks about Drive"
+        );
+        assert!(!js.contains("confirm("), "no browser dialog");
         let _ = std::fs::remove_dir_all(root);
     }
 }
