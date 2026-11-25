@@ -1232,6 +1232,14 @@ pub(crate) mod tests {
         assert!(status >= 400 && text.contains("cut off"), "{status} {text}");
         assert!(state.db.claim_next_job().unwrap().is_none());
 
+        // A moov the cut tore is no index either.
+        let mut torn = mp4_box(b"ftyp", b"M4A \0\0\0\0isomM4A ");
+        torn.extend(mp4_box(b"mdat", &[0x21; 3000]));
+        torn.extend(&mp4_box(b"moov", &[0; 64])[..40]);
+        let path = root.join("torn.m4a");
+        std::fs::write(&path, &torn).unwrap();
+        assert!(vx_audio::mp4_is_cut_off(&path).unwrap(), "torn moov");
+
         // A finished older recording (moov written at stop) still goes to transcription.
         let mut whole = mp4_box(b"ftyp", b"M4A \0\0\0\0isomM4A ");
         whole.extend(mp4_box(b"mdat", &[0x21; 3000]));

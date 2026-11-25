@@ -135,9 +135,7 @@ pub fn mp4_is_cut_off(path: &Path) -> std::io::Result<bool> {
         if at == 0 && kind != b"ftyp" {
             return Ok(false); // not MP4: the transcription provider decides
         }
-        if kind == b"moov" {
-            return Ok(false);
-        }
+        let moov = kind == b"moov";
         let size = match u32::from_be_bytes(header[..4].try_into().expect("4 bytes")) {
             0 => len - at, // runs to the end of the file
             1 if at + 16 <= len => {
@@ -149,6 +147,9 @@ pub fn mp4_is_cut_off(path: &Path) -> std::io::Result<bool> {
         };
         if size < 8 {
             break;
+        }
+        if moov {
+            return Ok(at.saturating_add(size) > len); // a moov the cut tore is no index either
         }
         at = at.saturating_add(size);
     }
