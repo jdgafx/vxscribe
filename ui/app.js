@@ -131,7 +131,7 @@ $("btn-pair-qr").addEventListener("click", async () => {
   }
 });
 
-const KIND_TEXT = { google_personal: "Google", google_workspace: "Google Workspace", microsoft_365: "Microsoft" };
+const KIND_TEXT = { google_personal: "Google", google_workspace: "Google Workspace", microsoft365: "Microsoft" };
 
 // One row per connected account: read its calendar, upload meetings to its Drive (Google
 // only), Work or Personal, Remove. Shared with the setup wizard (settings.js).
@@ -171,7 +171,7 @@ async function renderAccounts(list) {
     const toggle = (field, text) => el("label", { class: "check" },
       el("input", { type: "checkbox", checked: a[field], onchange: (e) => change({ [field]: e.target.checked }) }),
       text);
-    const google = a.kind !== "microsoft_365";
+    const google = a.kind !== "microsoft365"; // the API (serde) spelling, not the DB one
     const profile = el("select", { class: "input", "aria-label": `Meetings from ${a.email} are`,
       onchange: (e) => change({ profile: e.target.value }) },
       ...[["work", "Work meetings"], ["personal", "Personal meetings"]]

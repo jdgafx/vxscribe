@@ -1601,6 +1601,12 @@ pub(crate) mod tests {
         assert_eq!(serde_json::to_value(sb.profile).unwrap(), "work");
         assert_eq!(sb.drive_root_folder_id.as_deref(), Some("folder-1"));
 
+        // The account list UI keys Microsoft rows on the API's spelling of the kind.
+        let (_, list) = send(addr, "GET", "/api/accounts", LOCAL, b"").await;
+        assert!(list.contains(r#""kind":"microsoft365""#), "{list}");
+        let (_, js) = send(addr, "GET", "/app.js", LOCAL, b"").await;
+        assert!(js.contains(r#"a.kind !== "microsoft365""#));
+
         // A Microsoft account has no Drive: it cannot be made an upload target.
         let (status, _) = send(
             addr,
