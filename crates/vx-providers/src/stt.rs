@@ -86,7 +86,6 @@ impl SttRouter {
 
     async fn transcribe_deepgram(&self, request: SttRequest, model: &str) -> VxResult<Transcript> {
         let key = self.key()?;
-        let body = common::stream_audio(&request.audio_path, self.vendor).await?;
         let query = deepgram_query(&request, model);
         // Parse the way we asked: a mixed-down stereo file must not be labelled as mic channel 0.
         let layout = if deepgram_multichannel(&request) {
@@ -94,7 +93,7 @@ impl SttRouter {
         } else {
             ChannelLayout::MonoExternal
         };
-        let response = self
+        let upload = self
             .client
             .post(DEEPGRAM_LISTEN_URL)
             .header(reqwest::header::AUTHORIZATION, format!("Token {key}"))
@@ -102,8 +101,9 @@ impl SttRouter {
             .header(
                 reqwest::header::CONTENT_TYPE,
                 common::audio_content_type(request.format),
-            )
-            .body(body)
+            );
+        let response = common::stream_audio(upload, &request.audio_path, self.vendor)
+            .await?
             .send()
             .await
             .map_err(|_| common::safe_request_error(self.vendor))?;
@@ -166,13 +166,13 @@ impl SttRouter {
         model: &str,
     ) -> VxResult<Transcript> {
         let key = self.key()?;
-        let body = common::stream_audio(&request.audio_path, self.vendor).await?;
         let upload = self
             .client
             .post(ASSEMBLYAI_UPLOAD_URL)
             .header("authorization", &key)
-            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-            .body(body)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream");
+        let upload = common::stream_audio(upload, &request.audio_path, self.vendor)
+            .await?
             .send()
             .await
             .map_err(|_| common::safe_request_error(self.vendor))?;

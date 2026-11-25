@@ -143,13 +143,20 @@ pub(crate) async fn read_audio(path: &Path, vendor: ProviderVendor, max: u64) ->
         .map_err(|_| VxError::Audio("could not read audio file".to_owned()))
 }
 
-/// The file as a request body that is read from disk while it uploads.
-pub(crate) async fn stream_audio(path: &Path, vendor: ProviderVendor) -> VxResult<reqwest::Body> {
-    audio_len(path, vendor, MAX_STREAMED_AUDIO).await?;
+/// Attach the file as a body read from disk while it uploads, with its exact Content-Length
+/// (a bare file stream would go out chunked).
+pub(crate) async fn stream_audio(
+    request: reqwest::RequestBuilder,
+    path: &Path,
+    vendor: ProviderVendor,
+) -> VxResult<reqwest::RequestBuilder> {
+    let len = audio_len(path, vendor, MAX_STREAMED_AUDIO).await?;
     let file = tokio::fs::File::open(path)
         .await
         .map_err(|_| VxError::Audio("could not read audio file".to_owned()))?;
-    Ok(reqwest::Body::from(file))
+    Ok(request
+        .header(reqwest::header::CONTENT_LENGTH, len)
+        .body(reqwest::Body::from(file)))
 }
 
 pub(crate) fn audio_content_type(format: vx_core::AudioFormat) -> &'static str {
@@ -189,13 +196,46 @@ mod tests {
         );
         let err = read_audio(&path, ProviderVendor::Gemini, MAX_INLINE_AUDIO).await;
         assert!(matches!(err, Err(VxError::InvalidInput(_))));
-        // Deepgram streams it from disk instead of holding it in memory.
-        assert!(stream_audio(&path, ProviderVendor::Deepgram).await.is_ok());
         file.set_len(0).unwrap();
+        let req = reqwest::Client::new().post("http://127.0.0.1:9/");
         assert!(matches!(
-            stream_audio(&path, ProviderVendor::Deepgram).await,
+            stream_audio(req, &path, ProviderVendor::Deepgram).await,
             Err(VxError::Audio(_))
         ));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn streamed_audio_is_sent_with_its_length_not_chunked() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let path = std::env::temp_dir().join(format!("vx-stream-{}.ogg", std::process::id()));
+        std::fs::write(&path, vec![7u8; 300_000]).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 65536];
+            while buf.len() < 300_000 {
+                let n = sock.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&buf[..buf.len().min(2000)]).to_ascii_lowercase()
+        });
+        let req = reqwest::Client::new().post(format!("http://{addr}/listen"));
+        let req = stream_audio(req, &path, ProviderVendor::Deepgram)
+            .await
+            .unwrap();
+        assert!(req.send().await.unwrap().status().is_success());
+        let head = server.await.unwrap();
+        assert!(head.contains("content-length: 300000"), "{head}");
+        assert!(!head.contains("transfer-encoding"), "{head}");
         let _ = std::fs::remove_file(path);
     }
 
