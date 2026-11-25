@@ -2105,4 +2105,126 @@ pub(crate) mod tests {
         assert!(json_of(&body)["host_name"].is_null(), "{body}");
         let _ = std::fs::remove_dir_all(root);
     }
+
+    /// Pressing Connect again replaces the sign-in still waiting (its return address stops
+    /// listening), the app can tell a sign-in is waiting, and Cancel ends it.
+    #[tokio::test]
+    async fn connect_again_replaces_the_waiting_sign_in_and_cancel_ends_it() {
+        let (addr, _state, root) = spawn_app().await; // Google is built into the test build
+        let local = format!("{LOCAL}Content-Type: application/json\r\n");
+        let port = |body: &str| {
+            let auth = url::Url::parse(json_of(body)["auth_url"].as_str().unwrap()).unwrap();
+            let q: std::collections::HashMap<_, _> = auth.query_pairs().into_owned().collect();
+            url::Url::parse(&q["redirect_uri"]).unwrap().port().unwrap()
+        };
+        let listening = |p: u16| async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::net::TcpStream::connect(("127.0.0.1", p))
+                .await
+                .is_ok()
+        };
+        let google = br#"{"provider":"google"}"#;
+        let (status, first) = send(addr, "POST", "/api/accounts/connect", &local, google).await;
+        assert_eq!(status, 200, "{first}");
+        let (_, second) = send(addr, "POST", "/api/accounts/connect", &local, google).await;
+        assert!(
+            !listening(port(&first)).await,
+            "the first sign-in was replaced"
+        );
+        assert!(listening(port(&second)).await);
+        let (_, body) = send(addr, "GET", "/api/accounts/connect", LOCAL, b"").await;
+        assert_eq!(json_of(&body)["pending"], "google", "{body}");
+        let (status, body) = send(addr, "DELETE", "/api/accounts/connect", LOCAL, b"").await;
+        assert_eq!(status, 200, "{body}");
+        let (_, body) = send(addr, "GET", "/api/accounts/connect", LOCAL, b"").await;
+        assert!(json_of(&body)["pending"].is_null(), "{body}");
+        assert!(!listening(port(&second)).await, "cancelled");
+        let (_, js) = send(addr, "GET", "/app.js", LOCAL, b"").await;
+        assert!(js.contains("Cancel sign-in"), "the page offers Cancel");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Remove forgets the account on this computer only, and says where to withdraw
+    /// VXScribe's access at the provider.
+    #[tokio::test]
+    async fn remove_says_it_is_local_and_where_to_withdraw_access() {
+        let (addr, state, root) = spawn_app().await;
+        let acct = vx_core::ConnectedAccount {
+            id: Uuid::new_v4(),
+            label: "a@example.com".into(),
+            email: "a@example.com".into(),
+            kind: vx_core::CloudAccountKind::GooglePersonal,
+            profile: vx_core::AccountProfile::Personal,
+            drive_root_folder_id: None,
+            drive_root_folder_name: None,
+            calendar_enabled: true,
+            drive_enabled: true,
+            mail_invite_lookup_enabled: false,
+            connected_at: chrono::Utc::now(),
+        };
+        state.db.upsert_account(&acct).unwrap();
+        let (status, body) = send(
+            addr,
+            "DELETE",
+            &format!("/api/accounts/{}", acct.id),
+            LOCAL,
+            b"",
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let note = json_of(&body)["note"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(note.contains("this computer"), "{note}");
+        assert!(
+            note.contains("https://myaccount.google.com/connections"),
+            "{note}"
+        );
+        let (_, js) = send(addr, "GET", "/app.js", LOCAL, b"").await;
+        assert!(js.contains(".note"), "the page shows the note");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A Google sign-in app needs its Client secret too; saving only the ID is refused with a
+    /// plain reason instead of failing later, after consent.
+    #[tokio::test]
+    async fn a_google_sign_in_app_without_its_secret_is_refused() {
+        let (addr, _state, root) = spawn_app().await;
+        let local = format!("{LOCAL}Content-Type: application/json\r\n");
+        let (status, body) = send(
+            addr,
+            "POST",
+            "/api/accounts/client",
+            &local,
+            br#"{"provider":"google","client_id":"x.apps.googleusercontent.com"}"#,
+        )
+        .await;
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("Client secret"), "{body}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Settings does not promise a built-in sign-in app this copy may not have, and the setup
+    /// wizard keeps its account list up to date while a sign-in is finishing.
+    #[tokio::test]
+    async fn sign_in_copy_and_wizard_follow_the_real_state() {
+        let (addr, _state, root) = spawn_app().await;
+        let (_, html) = send(addr, "GET", "/", LOCAL, b"").await;
+        assert!(
+            !html.contains("ships with its own"),
+            "Settings overpromises"
+        );
+        assert!(
+            html.contains("not set"),
+            "Settings explains a missing sign-in app"
+        );
+        let (_, js) = send(addr, "GET", "/settings.js", LOCAL, b"").await;
+        assert!(
+            !js.contains("setTimeout(() => renderAccounts(list), 4000)"),
+            "wizard refreshes only once"
+        );
+        assert!(js.contains("isConnected"), "wizard polls while it is open");
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

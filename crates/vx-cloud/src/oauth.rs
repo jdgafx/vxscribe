@@ -771,16 +771,27 @@ mod tests {
         assert_eq!(waiter.await.unwrap().unwrap(), "ok");
     }
 
+    /// A callback without this sign-in's `state` (missing or wrong; with a code or an error)
+    /// is refused and does not end the sign-in: the real one can still come back.
     #[tokio::test]
-    async fn loopback_listener_rejects_state_mismatch() {
+    async fn a_callback_without_this_sign_ins_state_is_refused_and_the_sign_in_keeps_waiting() {
         let listener = LoopbackListener::bind("127.0.0.1").await.unwrap();
         let redirect = listener.redirect_uri().to_owned();
         let waiter = tokio::spawn(listener.wait_for_code("st", Duration::from_secs(5)));
-        let r = reqwest::get(format!("{redirect}?code=x&state=evil"))
+        for q in [
+            "error=access_denied",
+            "error=access_denied&state=evil",
+            "code=x&state=evil",
+            "code=x",
+        ] {
+            let r = reqwest::get(format!("{redirect}?{q}")).await.unwrap();
+            assert_eq!(r.status(), 400, "{q}");
+        }
+        let r = reqwest::get(format!("{redirect}?code=ok&state=st"))
             .await
             .unwrap();
-        assert_eq!(r.status(), 400);
-        assert!(waiter.await.unwrap().is_err());
+        assert_eq!(r.status(), 200);
+        assert_eq!(waiter.await.unwrap().unwrap(), "ok");
     }
 
     #[tokio::test]

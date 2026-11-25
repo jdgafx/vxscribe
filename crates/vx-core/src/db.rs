@@ -865,4 +865,40 @@ mod tests {
             .unwrap();
         assert_eq!(status, "failed");
     }
+
+    /// A database written before accounts kept their provider id opens, lists its accounts,
+    /// and can store the id; opening it again changes nothing.
+    #[test]
+    fn an_older_database_gains_the_provider_id_column() {
+        let path = std::env::temp_dir().join(format!("vx-db-old-{}.db", Uuid::new_v4()));
+        let id = Uuid::new_v4();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE connected_accounts (
+                    id TEXT PRIMARY KEY, label TEXT NOT NULL, email TEXT NOT NULL,
+                    kind TEXT NOT NULL, profile TEXT NOT NULL, drive_root_folder_id TEXT,
+                    drive_root_folder_name TEXT, calendar_enabled INTEGER NOT NULL DEFAULT 1,
+                    drive_enabled INTEGER NOT NULL DEFAULT 1,
+                    mail_invite_lookup_enabled INTEGER NOT NULL DEFAULT 1,
+                    connected_at TEXT NOT NULL);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO connected_accounts (id, label, email, kind, profile, connected_at)
+                 VALUES (?1, 'a@example.com', 'a@example.com', 'google_personal', 'personal', ?2)",
+                params![id.to_string(), Utc::now().to_rfc3339()],
+            )
+            .unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.list_accounts().unwrap().len(), 1);
+        assert!(db.account_subjects().unwrap().is_empty());
+        db.set_account_subject(id, "sub-1").unwrap();
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.account_subjects().unwrap()[&id], "sub-1");
+        assert_eq!(db.list_accounts().unwrap().len(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
 }

@@ -243,46 +243,122 @@ mod tests {
     use super::*;
 
     /// Stand-in for Google's token + userinfo endpoints; records the token form it received.
-    async fn fake_google() -> (String, Arc<Mutex<Vec<HashMap<String, String>>>>) {
+    /// `token_status` and `userinfo` can be changed between sign-ins.
+    struct FakeGoogle {
+        base: String,
+        seen: Arc<Mutex<Vec<HashMap<String, String>>>>,
+        token_status: Arc<Mutex<u16>>,
+        userinfo: Arc<Mutex<serde_json::Value>>,
+    }
+
+    async fn fake_google() -> FakeGoogle {
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let log = seen.clone();
+        let token_status = Arc::new(Mutex::new(200u16));
+        let userinfo = Arc::new(Mutex::new(
+            serde_json::json!({"sub": "1001", "email": "me@example.com"}),
+        ));
+        let (log, status, info) = (seen.clone(), token_status.clone(), userinfo.clone());
         let app = Router::new()
             .route(
                 "/token",
                 post(move |Form(f): Form<HashMap<String, String>>| async move {
                     log.lock().unwrap().push(f);
-                    Json(serde_json::json!({
-                        "access_token": "at-123", "refresh_token": "rt-456",
-                        "token_type": "Bearer", "expires_in": 3599
-                    }))
+                    let code = *status.lock().unwrap();
+                    if code != 200 {
+                        let err = serde_json::json!({"error": "invalid_grant", "error_description": "Bad Request"});
+                        return (axum::http::StatusCode::from_u16(code).unwrap(), Json(err));
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(serde_json::json!({
+                            "access_token": "at-123", "refresh_token": "rt-456",
+                            "token_type": "Bearer", "expires_in": 3599
+                        })),
+                    )
                 }),
             )
             .route(
                 "/userinfo",
-                get(|| async { Json(serde_json::json!({"email": "me@example.com"})) }),
+                get(move || async move { Json(info.lock().unwrap().clone()) }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (base, seen)
+        FakeGoogle {
+            base,
+            seen,
+            token_status,
+            userinfo,
+        }
+    }
+
+    fn google_config(state: &AppState, fake: &FakeGoogle) -> OAuthProviderConfig {
+        let mut config = provider_config("google", state).unwrap();
+        config.token_endpoint = format!("{}/token", fake.base);
+        config.userinfo_endpoint = format!("{}/userinfo", fake.base);
+        config
+    }
+
+    /// Start a sign-in, come back to its loopback with `query` (`{state}` is replaced by this
+    /// sign-in's state) like the browser does, and return the page the tab shows.
+    async fn come_back(state: &Arc<AppState>, config: OAuthProviderConfig, query: &str) -> String {
+        let auth_url = begin_connect(state.clone(), config).await.unwrap();
+        let q: HashMap<_, _> = url::Url::parse(&auth_url)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect();
+        let redirect = url::Url::parse(&q["redirect_uri"]).unwrap();
+        assert_eq!(redirect.host_str(), Some("127.0.0.1"));
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", redirect.port().unwrap()))
+            .await
+            .unwrap();
+        let req = format!(
+            "GET /callback?{} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            query.replace("{state}", &q["state"])
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut page = String::new();
+        s.read_to_string(&mut page).await.unwrap();
+        page
+    }
+
+    /// `come_back`, then a moment for the account to be saved: builds before the fix answered
+    /// the tab first and saved after, so tests not about that ordering wait for it.
+    async fn come_back_and_settle(state: &Arc<AppState>, config: OAuthProviderConfig) {
+        come_back(state, config, "code=c0de&state={state}").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    async fn problem_after_sign_in(state: &AppState) -> serde_json::Value {
+        for _ in 0..100 {
+            let problem = state.sign_in_problem.lock().unwrap().clone();
+            if let Some(p) = problem {
+                return p;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        serde_json::Value::Null
     }
 
     #[tokio::test]
     async fn connect_google_stores_token_by_account_and_routes_work_domain() {
         let (state, root) = crate::test_support::test_state();
         state.config.write().unwrap().work_domains = vec!["example.com".into()];
-        let (base, seen) = fake_google().await;
+        let fake = fake_google().await;
         let mut store = SecretStore::default();
         store.set_api_key("GOOGLE_CLIENT_ID", "cid.apps.googleusercontent.com");
         store.set_api_key("GOOGLE_CLIENT_SECRET", "csecret");
         store.save(&state.paths).unwrap();
 
-        let mut config = provider_config("google", &state).unwrap();
+        let config = google_config(&state, &fake);
         assert_eq!(config.client_secret.as_deref(), Some("csecret"));
-        config.token_endpoint = format!("{base}/token");
-        config.userinfo_endpoint = format!("{base}/userinfo");
-        let auth_url = begin_connect(state.clone(), config).await.unwrap();
-
+        let flow = OAuthPkceFlow::new();
+        let pkce = OAuthPkceChallenge::generate();
+        let auth_url = flow
+            .build_authorize_url(&config, "http://127.0.0.1:1/callback", &pkce)
+            .unwrap()
+            .to_string();
         let url = url::Url::parse(&auth_url).unwrap();
         assert!(auth_url.starts_with("https://accounts.google.com/"));
         let q: HashMap<_, _> = url.query_pairs().into_owned().collect();
@@ -294,30 +370,12 @@ mod tests {
             "client secret must not be in the URL"
         );
 
-        // The browser returns from consent to the loopback redirect.
-        let redirect = url::Url::parse(&q["redirect_uri"]).unwrap();
-        assert_eq!(redirect.host_str(), Some("127.0.0.1"));
-        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", redirect.port().unwrap()))
-            .await
-            .unwrap();
-        let req = format!(
-            "GET /callback?code=c0de&state={} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-            q["state"]
-        );
-        s.write_all(req.as_bytes()).await.unwrap();
-        let mut page = String::new();
-        s.read_to_string(&mut page).await.unwrap();
+        // The browser returns from consent to the loopback redirect. The tab answers only once
+        // the account is saved, so it is there as soon as the page arrives.
+        let page = come_back(&state, config, "code=c0de&state={state}").await;
         assert!(page.starts_with("HTTP/1.1 200"), "{page}");
-
-        let mut accounts = Vec::new();
-        for _ in 0..100 {
-            accounts = state.db.list_accounts().unwrap();
-            if !accounts.is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert_eq!(accounts.len(), 1, "account saved after callback");
+        let accounts = state.db.list_accounts().unwrap();
+        assert_eq!(accounts.len(), 1, "account saved before the tab says so");
         let acct = &accounts[0];
         assert_eq!(acct.email, "me@example.com");
         assert_eq!(acct.kind, CloudAccountKind::GoogleWorkspace);
@@ -326,10 +384,149 @@ mod tests {
         let tok = saved.get_oauth_token(&acct.id.to_string()).unwrap();
         assert_eq!(tok.access_token, "at-123");
         assert_eq!(tok.refresh_token.as_deref(), Some("rt-456"));
-        let form = &seen.lock().unwrap()[0];
+        let form = &fake.seen.lock().unwrap()[0];
         assert_eq!(form["code"], "c0de");
         assert_eq!(form["client_secret"], "csecret");
         assert!(!form["code_verifier"].is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The provider signed the person in, but VXScribe could not finish (here: the token
+    /// exchange is refused). The tab must not say "signed in"; it and the app say nothing was
+    /// connected.
+    #[tokio::test]
+    async fn a_sign_in_that_cannot_finish_says_so_in_the_tab_and_the_app() {
+        let (state, root) = crate::test_support::test_state();
+        let fake = fake_google().await;
+        *fake.token_status.lock().unwrap() = 400;
+        let page = come_back(
+            &state,
+            google_config(&state, &fake),
+            "code=c0de&state={state}",
+        )
+        .await;
+        assert!(!page.starts_with("HTTP/1.1 200"), "{page}");
+        assert!(!page.contains("Signed in"), "{page}");
+        assert!(page.contains("Nothing was connected"), "{page}");
+        let problem = problem_after_sign_in(&state).await;
+        let msg = problem["message"].as_str().unwrap_or_default();
+        assert!(msg.contains("Nothing was connected"), "{problem}");
+        assert!(msg.contains("Google"), "{problem}");
+        assert!(state.db.list_accounts().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The person says no on the consent page: the sign-in ends, and the app says so.
+    #[tokio::test]
+    async fn a_declined_consent_ends_the_sign_in_and_the_app_says_so() {
+        let (state, root) = crate::test_support::test_state();
+        let fake = fake_google().await;
+        let page = come_back(
+            &state,
+            google_config(&state, &fake),
+            "error=access_denied&state={state}",
+        )
+        .await;
+        assert!(page.contains("Nothing was connected"), "{page}");
+        let problem = problem_after_sign_in(&state).await;
+        let msg = problem["message"].as_str().unwrap_or_default();
+        assert!(msg.contains("Nothing was connected"), "{problem}");
+        assert!(fake.seen.lock().unwrap().is_empty(), "no token exchange");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Two different logins that report the same email stay two accounts, each with its own
+    /// token; signing the first one in again updates it instead of adding a third.
+    #[tokio::test]
+    async fn two_logins_with_one_email_stay_two_accounts() {
+        let (state, root) = crate::test_support::test_state();
+        let fake = fake_google().await;
+        come_back_and_settle(&state, google_config(&state, &fake)).await;
+        *fake.userinfo.lock().unwrap() =
+            serde_json::json!({"sub": "2002", "email": "me@example.com"});
+        come_back_and_settle(&state, google_config(&state, &fake)).await;
+        let accounts = state.db.list_accounts().unwrap();
+        assert_eq!(accounts.len(), 2, "{accounts:?}");
+        assert_ne!(accounts[0].id, accounts[1].id);
+        *fake.userinfo.lock().unwrap() =
+            serde_json::json!({"sub": "1001", "email": "me@example.com"});
+        come_back_and_settle(&state, google_config(&state, &fake)).await;
+        assert_eq!(state.db.list_accounts().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An account saved by an older build (no provider id, email in another case) is the same
+    /// login when it signs in again: no duplicate, and its choices are kept.
+    #[tokio::test]
+    async fn an_older_account_is_matched_by_email_in_any_case() {
+        let (state, root) = crate::test_support::test_state();
+        let old = ConnectedAccount {
+            id: Uuid::new_v4(),
+            label: "Me@Example.com".into(),
+            email: "Me@Example.com".into(),
+            kind: CloudAccountKind::GoogleWorkspace,
+            profile: AccountProfile::Personal,
+            drive_root_folder_id: None,
+            drive_root_folder_name: Some("Kept".into()),
+            calendar_enabled: false,
+            drive_enabled: true,
+            mail_invite_lookup_enabled: false,
+            connected_at: Utc::now(),
+        };
+        state.db.upsert_account(&old).unwrap();
+        let fake = fake_google().await;
+        come_back_and_settle(&state, google_config(&state, &fake)).await;
+        let accounts = state.db.list_accounts().unwrap();
+        assert_eq!(accounts.len(), 1, "{accounts:?}");
+        assert_eq!(accounts[0].id, old.id);
+        assert_eq!(accounts[0].drive_root_folder_name.as_deref(), Some("Kept"));
+        assert!(!accounts[0].calendar_enabled);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// If secrets.json cannot be rewritten, Remove fails without forgetting the account, so
+    /// pressing Remove again (once the file can be written) removes both row and token.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_remove_that_cannot_rewrite_secrets_keeps_the_account_for_a_retry() {
+        use std::os::unix::fs::PermissionsExt;
+        let (state, root) = crate::test_support::test_state();
+        let fake = fake_google().await;
+        come_back_and_settle(&state, google_config(&state, &fake)).await;
+        let id = state.db.list_accounts().unwrap()[0].id;
+        let dir = &state.paths.config_dir;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let blocked = std::fs::write(dir.join("probe"), b"").is_err();
+        let failed = remove_account(&state, id).await;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if blocked {
+            // (Skipped when run as root: permissions do not stop root writing.)
+            assert!(failed.is_err());
+            assert_eq!(
+                state.db.list_accounts().unwrap().len(),
+                1,
+                "kept for a retry"
+            );
+            remove_account(&state, id).await.unwrap();
+        }
+        assert!(state.db.list_accounts().unwrap().is_empty());
+        let saved = SecretStore::load(&state.paths).unwrap();
+        assert!(saved.get_oauth_token(&id.to_string()).is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The sign-in-cannot-start message names both halves Google needs.
+    #[test]
+    fn google_not_set_up_asks_for_the_id_and_the_secret() {
+        let (mut state, root) = crate::test_support::test_state();
+        std::sync::Arc::get_mut(&mut state).unwrap().oauth_builtin = BuiltinClients::default();
+        if std::env::var_os("GOOGLE_CLIENT_ID").is_none() {
+            let err = provider_config("google", &state).unwrap_err().to_string();
+            assert!(
+                err.contains("Client ID") && err.contains("Client secret"),
+                "{err}"
+            );
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
