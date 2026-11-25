@@ -640,6 +640,24 @@ mod tests {
     }
 
     #[test]
+    fn the_audio_servers_own_loopback_is_not_a_meeting() {
+        // As pipewire-pulse lists module-loopback (`runs/live-loopback.txt`): no name, no binary.
+        let unnamed = |name: &str, device| PulseAudioClient {
+            application_name: None,
+            process_binary: None,
+            ..stream("", "", name, device, false)
+        };
+        let m = assess(
+            &snapshot(
+                vec![unnamed("loopback-33-12 input", MIC)],
+                vec![unnamed("loopback-33-12 output", 52)],
+            ),
+            None,
+        );
+        assert!(m.as_ref().is_none_or(|m| m.confidence < 0.8), "{m:?}");
+    }
+
+    #[test]
     fn a_browser_recording_the_speakers_monitor_is_not_a_meeting() {
         let monitor = stream(
             "Google Chrome input",

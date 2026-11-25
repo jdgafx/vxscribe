@@ -327,6 +327,13 @@ async fn retry_meeting_handler(
 ) -> ApiResult<Json<MeetingRecord>> {
     require_local_owner(&caller)?;
     let mut meeting = find_meeting(&state, &id)?;
+    // Checked before anything is saved, so a half-done delete keeps its status and message.
+    if state.db.meeting_being_deleted(meeting.id)? {
+        return Err(VxError::Refused(
+            "This meeting is being deleted. Press Delete again to finish.".into(),
+        )
+        .into());
+    }
     use vx_core::JobKind;
     let local_only = meeting.status == MeetingStatus::Completed
         && meeting.drive_folder_url.is_none()
@@ -1479,6 +1486,23 @@ pub(crate) mod tests {
         assert_eq!(now.status, MeetingStatus::Publishing);
         assert_eq!(now.target_account_id, Some(account.id));
         assert!(now.error_message.is_none());
+        // A delete that stopped part way: Retry must not revive it or wipe its message.
+        state.db.complete_job(job.id, None, false).unwrap();
+        let mut half = now.clone();
+        half.status = MeetingStatus::Failed;
+        state.db.upsert_meeting(&half).unwrap();
+        let note = "Delete did not finish: test.";
+        assert!(state.db.begin_meeting_delete(m.id, note).unwrap());
+        let (status, body) = send(addr, "POST", &retry, LOCAL, b"").await;
+        assert_eq!(status, 409, "{body}");
+        let kept = state.db.get_meeting(m.id).unwrap().unwrap();
+        assert_eq!(
+            (kept.status, kept.error_message.as_deref()),
+            (MeetingStatus::Failed, Some(note))
+        );
+        assert!(state.db.claim_next_job().unwrap().is_none());
+        state.db.delete_meeting(m.id).unwrap();
+        state.db.upsert_meeting(&now).unwrap();
         // Already uploaded: nothing to retry.
         let mut done = now.clone();
         done.status = MeetingStatus::Completed;

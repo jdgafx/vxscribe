@@ -575,6 +575,15 @@ impl Database {
         Ok(true)
     }
 
+    /// A delete has begun for this meeting ([`Self::begin_meeting_delete`]).
+    pub fn meeting_being_deleted(&self, id: Uuid) -> VxResult<bool> {
+        Ok(self.lock_conn()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM meetings WHERE id = ?1 AND deleting IS NOT NULL)",
+            params![id.to_string()],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Forget a meeting and all its jobs. Refused (false, nothing deleted) while one of its jobs
     /// is running, because that job saves the meeting back when it ends.
     pub fn delete_meeting(&self, id: Uuid) -> VxResult<bool> {
