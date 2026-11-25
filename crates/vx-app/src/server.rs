@@ -154,6 +154,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/accounts", get(list_accounts_handler))
         .route("/api/accounts/connect", post(connect_account_handler))
         .route(
+            "/api/accounts/client",
+            post(settings::save_oauth_client).delete(settings::remove_oauth_client),
+        )
+        .route(
             "/api/settings",
             get(settings::get_settings).post(settings::update_settings),
         )
@@ -927,6 +931,59 @@ mod tests {
                 .is_none()
         );
 
+        // The OAuth app behind "Connect Google" is set from the UI, shown masked only.
+        let client_id = "123456789-abcdefgh.apps.googleusercontent.com";
+        let client_secret = "GOCSPX-test_secret_5678";
+        let req = format!(
+            r#"{{"provider":"google","client_id":"{client_id}","client_secret":"{client_secret}"}}"#
+        );
+        let (status, body) =
+            send(addr, "POST", "/api/accounts/client", &local, req.as_bytes()).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            !body.contains(client_id) && !body.contains(client_secret),
+            "echoed: {body}"
+        );
+        assert!(
+            body.contains("••••.com") && body.contains("••••5678"),
+            "{body}"
+        );
+        let saved = SecretStore::load(&state.paths).unwrap();
+        assert_eq!(saved.get_api_key("GOOGLE_CLIENT_ID"), Some(client_id));
+        assert_eq!(
+            saved.get_api_key("GOOGLE_CLIENT_SECRET"),
+            Some(client_secret)
+        );
+        assert!(
+            saved.get_oauth_token("acct-1").is_some(),
+            "OAuth token was lost"
+        );
+        let google = crate::accounts::provider_config("google", &state.paths).unwrap();
+        assert_eq!(google.client_id, client_id);
+        let (_, body) = send(addr, "GET", "/api/settings", LOCAL, b"").await;
+        assert!(!body.contains(client_id) && !body.contains(client_secret));
+        let (status, _) = send(
+            addr,
+            "POST",
+            "/api/accounts/client",
+            &local,
+            br#"{"provider":"yahoo","client_id":"abcdefghijklmnop"}"#,
+        )
+        .await;
+        assert_eq!(status, 400);
+        let (status, _) = send(
+            addr,
+            "DELETE",
+            "/api/accounts/client",
+            &local,
+            br#"{"provider":"google"}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let saved = SecretStore::load(&state.paths).unwrap();
+        assert!(saved.get_api_key("GOOGLE_CLIENT_ID").is_none());
+        assert!(saved.get_api_key("GOOGLE_CLIENT_SECRET").is_none());
+
         for bad in [
             r#"{"vendor":"assembly_ai","api_key":"two words"}"#,
             r#"{"vendor":"local_cli","api_key":"abcdefghijklmnop"}"#,
@@ -1015,6 +1072,16 @@ mod tests {
             ),
             ("POST", "/api/providers/key", key),
             ("DELETE", "/api/providers/key", br#"{"vendor":"deepgram"}"#),
+            (
+                "POST",
+                "/api/accounts/client",
+                br#"{"provider":"google","client_id":"abcdefghijklmnop"}"#,
+            ),
+            (
+                "DELETE",
+                "/api/accounts/client",
+                br#"{"provider":"google"}"#,
+            ),
             (
                 "POST",
                 "/api/providers/test",

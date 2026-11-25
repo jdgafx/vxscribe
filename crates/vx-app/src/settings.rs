@@ -174,6 +174,37 @@ fn key_status(secrets: &SecretStore, vendor: ProviderVendor) -> Value {
     }
 }
 
+/// The OAuth app each "Connect" button signs in with: (provider, client id name, secret name).
+/// Same names `accounts::provider_config` reads, in `secrets.json` or the environment.
+const OAUTH_CLIENTS: &[(&str, &str, Option<&str>)] = &[
+    ("google", "GOOGLE_CLIENT_ID", Some("GOOGLE_CLIENT_SECRET")),
+    ("microsoft", "MS_CLIENT_ID", None),
+];
+
+fn oauth_client(provider: &str) -> VxResult<(&'static str, Option<&'static str>)> {
+    OAUTH_CLIENTS
+        .iter()
+        .find(|(p, ..)| *p == provider)
+        .map(|(_, id, secret)| (*id, *secret))
+        .ok_or_else(|| {
+            VxError::InvalidInput(format!(
+                "unknown provider {provider:?}; expected google or microsoft"
+            ))
+        })
+}
+
+/// Configured or not, and only ever masked.
+fn named_secret_status(secrets: &SecretStore, name: &str) -> Value {
+    let saved = secrets.get_api_key(name).map(|v| ("saved", v.to_owned()));
+    let env = || std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    match saved.or_else(|| env().map(|v| ("environment", v))) {
+        Some((source, v)) => {
+            json!({ "configured": true, "source": source, "masked": mask_key(&v) })
+        }
+        None => json!({ "configured": false, "source": null }),
+    }
+}
+
 fn caps_json(config: &AppConfig) -> Value {
     json!({
         "stt": { "vendor": config.default_stt_vendor, "model": config.default_stt_model },
@@ -221,6 +252,17 @@ fn view(state: &AppState) -> VxResult<Value> {
     out["default_profile"] = json!(config.default_profile);
     out["work_domains"] = json!(config.work_domains);
     out["providers"] = json!(providers);
+    out["oauth_clients"] = OAUTH_CLIENTS
+        .iter()
+        .map(|(provider, id, secret)| {
+            json!({
+                "provider": provider,
+                "client_id_name": id,
+                "client_id": named_secret_status(&secrets, id),
+                "client_secret": secret.map(|s| named_secret_status(&secrets, s)),
+            })
+        })
+        .collect();
     Ok(out)
 }
 
@@ -308,6 +350,62 @@ pub async fn remove_key(
     .await?;
     forget_tests(&state, req.vendor);
     tracing::info!(vendor = req.vendor.as_str(), "provider API key removed");
+    Ok(Json(view(&state)?))
+}
+
+#[derive(Deserialize)]
+pub struct OAuthClientRequest {
+    provider: String,
+    #[serde(default)]
+    client_id: Option<String>,
+    /// Google desktop clients have one; empty or absent removes a previously saved one.
+    #[serde(default)]
+    client_secret: Option<String>,
+}
+
+pub async fn save_oauth_client(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Json(req): Json<OAuthClientRequest>,
+) -> ApiResult<Json<Value>> {
+    require_local_owner(&caller)?;
+    let (id_name, secret_name) = oauth_client(&req.provider)?;
+    let id = clean_key(req.client_id.as_deref().unwrap_or_default())?;
+    let secret = match req.client_secret.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() && secret_name.is_some() => Some(clean_key(s)?),
+        _ => None,
+    };
+    update_secrets(&state, |s| {
+        s.set_api_key(id_name, id);
+        if let Some(name) = secret_name {
+            match secret {
+                Some(v) => s.set_api_key(name, v),
+                None => {
+                    s.remove_api_key(name);
+                }
+            }
+        }
+    })
+    .await?;
+    tracing::info!(provider = %req.provider, "OAuth client saved");
+    Ok(Json(view(&state)?))
+}
+
+pub async fn remove_oauth_client(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Json(req): Json<OAuthClientRequest>,
+) -> ApiResult<Json<Value>> {
+    require_local_owner(&caller)?;
+    let (id_name, secret_name) = oauth_client(&req.provider)?;
+    update_secrets(&state, |s| {
+        s.remove_api_key(id_name);
+        if let Some(name) = secret_name {
+            s.remove_api_key(name);
+        }
+    })
+    .await?;
+    tracing::info!(provider = %req.provider, "OAuth client removed");
     Ok(Json(view(&state)?))
 }
 
