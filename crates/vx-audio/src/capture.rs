@@ -1294,13 +1294,20 @@ mod tests {
     /// Synthetic passive source: every stream yields a constant set by its source name, in real time.
     struct FakeBackend {
         defaults: StdMutex<[String; 2]>,
+        /// Streams currently open; a real backend's would be visible as PulseAudio source-outputs.
+        open_streams: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl FakeBackend {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 defaults: StdMutex::new(["mic-a".into(), "mon-a".into()]),
+                open_streams: Arc::default(),
             })
+        }
+
+        fn open_streams(&self) -> usize {
+            self.open_streams.load(Ordering::SeqCst)
         }
     }
 
@@ -1322,9 +1329,14 @@ mod tests {
         }
 
         fn open(&self, source: &str, _: &str) -> Result<Box<dyn RecordStream>, String> {
+            if source == "broken" {
+                return Err("device busy".into());
+            }
+            self.open_streams.fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(FakeStream {
                 value: fake_level(source),
                 next: Instant::now(),
+                open_streams: Arc::clone(&self.open_streams),
             }))
         }
     }
@@ -1332,6 +1344,13 @@ mod tests {
     struct FakeStream {
         value: i16,
         next: Instant,
+        open_streams: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Drop for FakeStream {
+        fn drop(&mut self) {
+            self.open_streams.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     impl RecordStream for FakeStream {
@@ -1389,6 +1408,51 @@ mod tests {
         assert!(first < switched);
         assert!(left[switched..].iter().all(|s| *s == 6000 || *s == 0));
         assert!(right.iter().filter(|s| **s != 0).all(|s| *s == -4000));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn every_stream_closes_on_stop_on_a_device_switch_and_on_a_failed_start() {
+        let dir = temp_dir("streams");
+        let backend = FakeBackend::new();
+        let capturer = NativeAudioCapturer::with_backend(backend.clone());
+        assert_eq!(
+            backend.open_streams(),
+            0,
+            "nothing is held while not recording"
+        );
+        let session = Uuid::new_v4();
+        capturer
+            .start(test_config(session, dir.clone()))
+            .await
+            .unwrap();
+        assert_eq!(backend.open_streams(), 2);
+        backend.defaults.lock().unwrap()[0] = "mic-b".into();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            backend.open_streams(),
+            2,
+            "the old mic stream closes on a switch"
+        );
+        capturer.stop(session).await.unwrap();
+        assert_eq!(backend.open_streams(), 0, "stop closes every stream");
+
+        // The monitor cannot open: start fails and the mic stream it did open is closed again.
+        backend.defaults.lock().unwrap()[1] = "broken".into();
+        let failed = Uuid::new_v4();
+        assert!(
+            capturer
+                .start(test_config(failed, dir.clone()))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            backend.open_streams(),
+            0,
+            "a failed start leaves nothing open"
+        );
+        assert!(capturer.active_session().await.is_none());
+        assert!(staged_capture_sessions(&dir).is_empty());
         let _ = fs::remove_dir_all(dir);
     }
 
