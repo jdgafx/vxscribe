@@ -624,12 +624,11 @@ async fn upload_handler(
         })?;
 
         tokio::fs::create_dir_all(&state.paths.recordings_dir).await?;
-        // shortcut: a crash mid-upload leaves this hidden file behind; sweep `.upload-*` at
-        // startup if phones upload often enough for that to add up.
+        // Named by the in-flight id, so the startup sweep can tell an abandoned one from this.
         let staging = state
             .paths
             .recordings_dir
-            .join(format!(".upload-{}.partial", Uuid::new_v4()));
+            .join(format!(".upload-{guard}.partial"));
         let written = match write_field(field, &staging).await {
             Ok((0, _)) => Err(VxError::InvalidInput("uploaded file is empty".into()).into()),
             other => other,

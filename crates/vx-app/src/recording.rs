@@ -284,7 +284,36 @@ pub async fn recover_interrupted_recordings(state: &AppState) -> usize {
             }
         }
     }
+    sweep_abandoned_uploads(state);
     recovered + requeue_unqueued_captures(state)
+}
+
+/// A crash mid-upload leaves `.upload-<id>.partial`; the phone keeps its copy and retries, so
+/// the half-written file is deleted, unless its upload is still being received.
+fn sweep_abandoned_uploads(state: &AppState) {
+    let Ok(in_flight) = state.uploads_in_flight.lock() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&state.paths.recordings_dir) else {
+        return;
+    };
+    for path in entries.filter_map(|e| e.ok()).map(|e| e.path()) {
+        let id = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix(".upload-")?.strip_suffix(".partial"))
+            .and_then(|id| Uuid::parse_str(id).ok());
+        if id.is_some_and(|id| !in_flight.contains(&id)) {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    tracing::info!(path = %path.display(), "removed an upload a crash left half-written")
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, path = %path.display(), "could not remove a half-written upload")
+                }
+            }
+        }
+    }
 }
 
 /// A desktop capture is saved mono only when it was a speakerphone call (silent monitor).
@@ -555,6 +584,27 @@ mod tests {
                 layouts[&id]
             );
         }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn daemon_start_removes_uploads_a_crash_left_half_written_but_not_one_still_arriving() {
+        let (state, root) = test_state();
+        let dir = &state.paths.recordings_dir;
+        std::fs::create_dir_all(dir).unwrap();
+        let abandoned = dir.join(format!(".upload-{}.partial", Uuid::new_v4()));
+        std::fs::write(&abandoned, b"half a phone call").unwrap();
+        let arriving = Uuid::new_v4();
+        state.uploads_in_flight.lock().unwrap().insert(arriving);
+        let arriving = dir.join(format!(".upload-{arriving}.partial"));
+        std::fs::write(&arriving, b"still being received").unwrap();
+        let kept = dir.join(format!("{}.m4a", Uuid::new_v4()));
+        std::fs::write(&kept, b"a finished upload").unwrap();
+
+        recover_interrupted_recordings(&state).await;
+        assert!(!abandoned.exists(), "abandoned upload left behind");
+        assert!(arriving.exists(), "an upload still arriving was deleted");
+        assert!(kept.exists());
         let _ = std::fs::remove_dir_all(root);
     }
 
