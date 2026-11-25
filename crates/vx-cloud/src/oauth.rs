@@ -600,6 +600,81 @@ mod tests {
         assert_eq!(get(&q, "access_type"), None);
     }
 
+    /// Google is asked for sign-in, calendar read and `drive.file` only: never the restricted
+    /// full `drive` scope. Whole scope tokens are compared (`drive` is a prefix of `drive.file`).
+    #[test]
+    fn google_asks_for_sign_in_calendar_read_and_app_created_drive_files_only() {
+        let g = OAuthProviderConfig::google(CloudAccountKind::GooglePersonal, "id", None);
+        let url = OAuthPkceFlow::new()
+            .build_authorize_url(
+                &g,
+                "http://127.0.0.1:1/callback",
+                &OAuthPkceChallenge::generate(),
+            )
+            .unwrap();
+        let q: Vec<(String, String)> = url.query_pairs().into_owned().collect();
+        let mut scopes: Vec<&str> = get(&q, "scope").unwrap().split_whitespace().collect();
+        scopes.sort();
+        assert_eq!(
+            scopes,
+            [
+                "email",
+                "https://www.googleapis.com/auth/calendar.readonly",
+                "https://www.googleapis.com/auth/drive.file",
+                "openid",
+            ]
+        );
+    }
+
+    /// The address Microsoft sends people back to is an IP literal, so a browser that cannot
+    /// resolve `localhost` still reaches VXScribe.
+    #[tokio::test]
+    async fn microsoft_sends_people_back_to_127_0_0_1() {
+        let ms = OAuthProviderConfig::microsoft365("id");
+        let listener = LoopbackListener::bind(&ms.loopback_host).await.unwrap();
+        assert!(
+            listener.redirect_uri().starts_with("http://127.0.0.1:"),
+            "{}",
+            listener.redirect_uri()
+        );
+        assert!(listener.redirect_uri().ends_with("/callback"));
+    }
+
+    /// When the person's organisation lets only an admin consent, Microsoft issues no code. The
+    /// tab says so plainly and that nothing was connected, and the error says the same.
+    #[tokio::test]
+    async fn microsoft_admin_approval_refusal_is_explained_and_connects_nothing() {
+        let listener = LoopbackListener::bind("127.0.0.1").await.unwrap();
+        let redirect = listener.redirect_uri().to_owned();
+        let waiter = tokio::spawn(listener.wait_for_code("st", Duration::from_secs(5)));
+        let page = reqwest::get(format!(
+            "{redirect}?error=access_denied&error_description=AADSTS90094%3a+Admin+consent+is+required.&state=st"
+        ))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+        assert!(
+            page.contains("an admin of your organisation must approve VXScribe"),
+            "{page}"
+        );
+        assert!(page.contains("Nothing was connected"), "{page}");
+        let err = waiter.await.unwrap().unwrap_err().to_string();
+        assert!(
+            err.contains("an admin of your organisation must approve VXScribe"),
+            "{err}"
+        );
+        // A plain "no" from someone who could have said yes is not an admin problem.
+        let declined = validate_callback(
+            "error=access_denied&error_description=AADSTS65004&state=s",
+            "s",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!declined.contains("admin"), "{declined}");
+    }
+
     #[test]
     fn callback_validation_fails_closed() {
         assert_eq!(validate_callback("code=abc&state=s1", "s1").unwrap(), "abc");

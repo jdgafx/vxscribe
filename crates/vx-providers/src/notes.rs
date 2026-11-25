@@ -728,7 +728,7 @@ mod tests {
             "key_facts_numbers":["Launch target is Friday."],
             "open_questions_followups":["Confirm the exact launch time."],
             "speaker_map":[
-                {"raw_speaker_id":"Channel 0","resolved_name":"Chris","role_or_org":"Host","confidence":"high"},
+                {"raw_speaker_id":"Channel 0","resolved_name":"Sam","role_or_org":"Host","confidence":"high"},
                 {"raw_speaker_id":"Speaker 1","resolved_name":"Sarah Lee","role_or_org":"Account lead","confidence":"high"}
             ]
         })
@@ -764,8 +764,16 @@ mod tests {
             transcript: &Transcript,
             calendar_event: Option<&CalendarEvent>,
             model_override: Option<&str>,
+            host_name: Option<&str>,
         ) -> VxResult<MeetingNotes> {
-            MeetingNotesGenerator::generate(self, transcript, calendar_event, model_override).await
+            MeetingNotesGenerator::generate(
+                self,
+                transcript,
+                calendar_event,
+                model_override,
+                host_name,
+            )
+            .await
         }
     }
 
@@ -798,7 +806,7 @@ mod tests {
     async fn a_three_hour_transcript_is_noted_in_bounded_parts_then_merged() {
         let transcript = three_hour_transcript();
         let llm = RecordingLlm(Default::default());
-        let notes = MeetingNotesGenerator::generate(&llm, &transcript, None, None)
+        let notes = MeetingNotesGenerator::generate(&llm, &transcript, None, None, Some("Sam"))
             .await
             .unwrap();
         let calls = llm.0.lock().unwrap();
@@ -847,7 +855,7 @@ mod tests {
                 confidence: Some(0.9),
             }];
             let llm = RecordingLlm(Default::default());
-            MeetingNotesGenerator::generate(&llm, &transcript, None, None)
+            MeetingNotesGenerator::generate(&llm, &transcript, None, None, Some("Sam"))
                 .await
                 .unwrap();
             let calls = llm.0.lock().unwrap();
@@ -890,7 +898,7 @@ mod tests {
             transcript.segments.extend(more.iter().cloned());
         }
         let llm = RecordingLlm(Default::default());
-        let err = MeetingNotesGenerator::generate(&llm, &transcript, None, None)
+        let err = MeetingNotesGenerator::generate(&llm, &transcript, None, None, Some("Sam"))
             .await
             .unwrap_err();
         assert!(matches!(err, VxError::InvalidInput(_)), "{err}");
@@ -899,7 +907,7 @@ mod tests {
 
     #[test]
     fn notes_request_sends_the_transcript_once_with_room_for_long_meetings() {
-        let request = notes_request(&transcript(), None, None);
+        let request = notes_request(&transcript(), None, None, Some("Sam"));
         let user = &request.messages[1].content;
         assert_eq!(
             user.matches("We can launch on Friday.").count(),
@@ -908,6 +916,47 @@ mod tests {
         );
         // Notes for an hour-long meeting overflow 3000 tokens and the JSON gets cut off.
         assert!(request.max_tokens.unwrap() >= 8000);
+    }
+
+    /// The prompt before the host's name became a setting, with that name replaced by `{host}`.
+    const PROMPT_BEFORE: &str = r#"You create accurate, useful notes for {host} from a real meeting transcript. Ground every statement in the calendar context or transcript; never invent decisions, owners, dates, names, numbers, or follow-ups. Use readable names only when a voice can be confidently matched to a person named in the invite or transcript. Channel 0 is {host}. Unmatched speakers must retain a plain label such as Speaker 1. Produce a scannable, specific folder_name that explains the meeting topic at a glance (not a generic phrase), without the date prefix. Return exactly one JSON object with these required fields: title (string), executive_summary (string, a crisp TL;DR), folder_name (string, descriptive topic), key_decisions (array of strings), action_items (array of objects with owner, task, due where due is a string or null), key_facts_numbers (array of strings), open_questions_followups (array of strings), speaker_map (array of objects with raw_speaker_id, resolved_name, role_or_org string or null, confidence equal to high/medium/low). Return no prose outside JSON."#;
+
+    /// The host is whoever the setting names; with the old name set, the prompt is the old one
+    /// word for word. Unset, notes name nobody: "the host" in the prompt, "Host" as a speaker.
+    #[test]
+    fn the_host_is_the_name_in_settings_and_notes_otherwise_name_nobody() {
+        for name in ["Sam", "Alex Rivera"] {
+            let request = notes_request(&transcript(), None, None, Some(name));
+            assert_eq!(
+                request.messages[0].content,
+                PROMPT_BEFORE.replace("{host}", name)
+            );
+        }
+        let unset = notes_request(&transcript(), None, None, None);
+        assert_eq!(
+            unset.messages[0].content,
+            PROMPT_BEFORE.replace("{host}", "the host")
+        );
+        let mut value = payload();
+        value["speaker_map"] = json!([]);
+        let notes = notes_from_value(
+            value,
+            ProviderVendor::OpenRouter,
+            "model".into(),
+            &transcript(),
+            None,
+            None,
+        )
+        .unwrap();
+        let host = notes
+            .speaker_map
+            .iter()
+            .find(|m| m.raw_speaker_id == "Channel 0")
+            .unwrap();
+        assert_eq!(host.resolved_name, "Host");
+        let md =
+            MeetingNotesGenerator::render_transcript_markdown_with_notes(&transcript(), &notes);
+        assert!(md.contains("[00:00] Host:"), "{md}");
     }
 
     #[test]
@@ -923,6 +972,7 @@ mod tests {
             "model".into(),
             &transcript(),
             None,
+            Some("Sam"),
         )
         .unwrap();
         let speaker = notes
@@ -946,6 +996,7 @@ mod tests {
             "model".into(),
             &transcript(),
             None,
+            Some("Sam"),
         )
         .unwrap();
         assert_eq!(
@@ -965,6 +1016,7 @@ mod tests {
             "model".into(),
             &transcript(),
             Some(&cal),
+            Some("Sam"),
         )
         .unwrap();
         for heading in [
@@ -989,7 +1041,7 @@ mod tests {
                 .find(|s| s.raw_speaker_id == "Channel 0")
                 .unwrap()
                 .resolved_name,
-            "Chris"
+            "Sam"
         );
         assert_eq!(
             notes
@@ -1002,7 +1054,7 @@ mod tests {
         );
         let transcript_md =
             MeetingNotesGenerator::render_transcript_markdown_with_notes(&transcript(), &notes);
-        assert!(transcript_md.contains("[00:00] Chris"));
+        assert!(transcript_md.contains("[00:00] Sam"));
         assert!(transcript_md.contains("[00:04] Sarah Lee"));
         assert!(!transcript_md.contains("Channel 0"));
     }
@@ -1027,6 +1079,7 @@ mod tests {
             "gpt".into(),
             &transcript(),
             None,
+            Some("Sam"),
         )
         .unwrap();
         assert_eq!(notes.provider, ProviderVendor::OpenAi);
@@ -1035,10 +1088,15 @@ mod tests {
     #[test]
     fn request_carries_calendar_context_and_speaker_labeled_transcript_as_json() {
         let event = sample_event();
-        let request = notes_request(&transcript(), Some(&event), Some("override-model"));
+        let request = notes_request(
+            &transcript(),
+            Some(&event),
+            Some("override-model"),
+            Some("Sam"),
+        );
         assert!(request.expect_json);
         assert_eq!(request.model_id.as_deref(), Some("override-model"));
-        assert!(request.messages[1].content.contains("Chris"));
+        assert!(request.messages[1].content.contains("Sam"));
         assert!(request.messages[1].content.contains("Speaker 1"));
         assert!(request.messages[1].content.contains("Acme planning"));
     }
@@ -1051,8 +1109,8 @@ mod tests {
             "title": "Acme planning",
             "start_time": "2026-11-24T19:30:00Z",
             "end_time": "2026-11-24T20:00:00Z",
-            "organizer_email": "chris@example.com",
-            "organizer_name": "Chris",
+            "organizer_email": "sam@example.com",
+            "organizer_name": "Sam",
             "attendees": [{
                 "email": "sarah@example.com",
                 "display_name": "Sarah Lee",

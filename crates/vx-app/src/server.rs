@@ -1863,4 +1863,200 @@ pub(crate) mod tests {
         assert_eq!(route.target_account_id, Some(work_id), "{}", route.reason);
         let _ = std::fs::remove_dir_all(root);
     }
+
+    /// "Import a file" on the desktop page sends a local audio or video file through the same
+    /// upload pipeline a phone uses (the Drive `_Inbox` poller is gone).
+    #[tokio::test]
+    async fn import_a_file_from_the_desktop_page_runs_it_through_the_pipeline() {
+        let (addr, state, root) = spawn_app().await;
+        let (_, html) = send(addr, "GET", "/", LOCAL, b"").await;
+        assert!(html.contains(r#"id="import-file""#), "no import control");
+        assert!(html.contains(r#"type="file""#) && html.contains(".flac") && html.contains(".mp4"));
+        let (_, js) = send(addr, "GET", "/app.js", LOCAL, b"").await;
+        assert!(js.contains("new FormData") && js.contains(r#""/api/upload""#));
+
+        let fixture = include_bytes!("../assets/provider-test.flac");
+        let (ct, body) = multipart("team call.flac", fixture);
+        let (status, text) =
+            send(addr, "POST", "/api/upload", &format!("{LOCAL}{ct}"), &body).await;
+        assert_eq!(status, 200, "{text}");
+        let m = json_of(&text);
+        assert_eq!(m["source"], "upload");
+        assert_eq!(m["title"], "team call");
+        let id = uuid::Uuid::parse_str(m["id"].as_str().unwrap()).unwrap();
+        assert!(
+            state
+                .db
+                .has_open_job(id, vx_core::JobKind::Transcribe)
+                .unwrap()
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An account signed in before the narrow Drive scope still has full Drive access: it keeps
+    /// working, and its row says so and how to narrow it.
+    #[tokio::test]
+    async fn an_older_full_drive_sign_in_is_flagged_and_keeps_its_account() {
+        let (addr, state, root) = spawn_app().await;
+        let old = test_account(
+            "old@example.com",
+            vx_core::CloudAccountKind::GooglePersonal,
+            vx_core::AccountProfile::Personal,
+        );
+        let new = test_account(
+            "new@example.com",
+            vx_core::CloudAccountKind::GooglePersonal,
+            vx_core::AccountProfile::Personal,
+        );
+        let mut store = SecretStore::default();
+        for (acct, scope) in [
+            (
+                &old,
+                "openid https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/calendar.readonly",
+            ),
+            (
+                &new,
+                "openid https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/calendar.readonly",
+            ),
+        ] {
+            state.db.upsert_account(acct).unwrap();
+            store.set_oauth_token(
+                acct.id.to_string(),
+                vx_core::config::OAuthTokenRecord {
+                    access_token: "at".into(),
+                    refresh_token: Some("rt".into()),
+                    token_type: "Bearer".into(),
+                    scope: Some(scope.into()),
+                    expires_at: None,
+                    client_id: None,
+                },
+            );
+        }
+        store.save(&state.paths).unwrap();
+        let (status, body) = send(addr, "GET", "/api/accounts", LOCAL, b"").await;
+        assert_eq!(status, 200, "{body}");
+        let list = json_of(&body);
+        let flag = |email: &str| {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["email"] == email)
+                .unwrap()["full_drive_access"]
+                .clone()
+        };
+        assert_eq!(flag("old@example.com"), true);
+        assert_eq!(flag("new@example.com"), false);
+        let (_, js) = send(addr, "GET", "/app.js", LOCAL, b"").await;
+        assert!(js.contains("full_drive_access") && js.contains("Reconnect"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Microsoft refuses because the person's organisation lets only an admin approve apps: the
+    /// app says so, says nothing was connected, and gives the link an admin opens to approve.
+    #[tokio::test]
+    async fn microsoft_admin_refusal_shows_in_the_app_with_the_admin_link() {
+        let (addr, state, root) = spawn_app().await;
+        let local = format!("{LOCAL}Content-Type: application/json\r\n");
+        let ms_id = "11111111-2222-3333-4444-555555555555";
+        let (status, body) = send(
+            addr,
+            "POST",
+            "/api/accounts/client",
+            &local,
+            format!(r#"{{"provider":"microsoft","client_id":"{ms_id}"}}"#).as_bytes(),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let (status, body) = send(
+            addr,
+            "POST",
+            "/api/accounts/connect",
+            &local,
+            br#"{"provider":"microsoft"}"#,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let auth = url::Url::parse(json_of(&body)["auth_url"].as_str().unwrap()).unwrap();
+        let q: std::collections::HashMap<_, _> = auth.query_pairs().into_owned().collect();
+        let redirect = url::Url::parse(&q["redirect_uri"]).unwrap();
+        let mut back = tokio::net::TcpStream::connect(("127.0.0.1", redirect.port().unwrap()))
+            .await
+            .unwrap();
+        let get = format!(
+            "GET /callback?error=access_denied&error_description=AADSTS65001%3a+consent+needed&state={} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            q["state"]
+        );
+        tokio::io::AsyncWriteExt::write_all(&mut back, get.as_bytes())
+            .await
+            .unwrap();
+        let mut page = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut back, &mut page)
+            .await
+            .unwrap();
+        assert!(page.contains("must approve VXScribe"), "{page}");
+
+        let mut problem = serde_json::Value::Null;
+        for _ in 0..50 {
+            let (_, body) = send(addr, "GET", "/api/accounts/connect", LOCAL, b"").await;
+            problem = json_of(&body)["problem"].clone();
+            if !problem.is_null() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let msg = problem["message"].as_str().unwrap_or_default();
+        assert!(
+            msg.contains("an admin of your organisation must approve VXScribe"),
+            "{problem}"
+        );
+        assert!(msg.contains("Nothing was connected"), "{problem}");
+        let link = problem["admin_link"].as_str().unwrap_or_default();
+        assert!(
+            link.starts_with(&format!(
+                "https://login.microsoftonline.com/organizations/v2.0/adminconsent?client_id={ms_id}&"
+            )),
+            "{link}"
+        );
+        assert!(link.contains("Calendars.Read"), "{link}");
+        assert!(
+            state.db.list_accounts().unwrap().is_empty(),
+            "nothing was connected"
+        );
+        let (_, js) = send(addr, "GET", "/app.js", LOCAL, b"").await;
+        assert!(js.contains("admin_link"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The name notes use for the person recording is a setting, saved like the other defaults.
+    #[tokio::test]
+    async fn the_hosts_name_in_notes_is_a_setting() {
+        let (addr, state, root) = spawn_app().await;
+        let local = format!("{LOCAL}Content-Type: application/json\r\n");
+        let (_, body) = send(addr, "GET", "/api/settings", LOCAL, b"").await;
+        assert!(json_of(&body)["host_name"].is_null(), "{body}");
+        let (status, body) = send(
+            addr,
+            "POST",
+            "/api/settings",
+            &local,
+            br#"{"host_name":"  Alex  "}"#,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(json_of(&body)["host_name"], "Alex");
+        let disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&state.paths.config_file).unwrap())
+                .unwrap();
+        assert_eq!(disk["host_name"], "Alex");
+        let (_, body) = send(
+            addr,
+            "POST",
+            "/api/settings",
+            &local,
+            br#"{"host_name":""}"#,
+        )
+        .await;
+        assert!(json_of(&body)["host_name"].is_null(), "{body}");
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
