@@ -65,11 +65,11 @@ pub fn provider_config(provider: &str, state: &AppState) -> VxResult<OAuthProvid
             .or_else(|| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
     };
     let builtin = |name: &str| state.oauth_builtin.get(name).map(str::to_owned);
-    let missing = |label: &str| VxError::MissingCredential {
+    let missing = |label: &str, parts: &str| VxError::MissingCredential {
         provider: provider.into(),
         detail: format!(
             "{label} sign-in is not set up in this copy of VXScribe. \
-             Add a {label} sign-in app (Client ID) in Settings › Sign-in apps."
+             Add a {label} sign-in app ({parts}) in Settings › Sign-in apps."
         ),
     };
     match provider {
@@ -79,7 +79,8 @@ pub fn provider_config(provider: &str, state: &AppState) -> VxResult<OAuthProvid
             let (id, secret) = match get("GOOGLE_CLIENT_ID") {
                 Some(id) => (id, get("GOOGLE_CLIENT_SECRET")),
                 None => (
-                    builtin("GOOGLE_CLIENT_ID").ok_or_else(|| missing("Google"))?,
+                    builtin("GOOGLE_CLIENT_ID")
+                        .ok_or_else(|| missing("Google", "Client ID and Client secret"))?,
                     builtin("GOOGLE_CLIENT_SECRET"),
                 ),
             };
@@ -92,7 +93,7 @@ pub fn provider_config(provider: &str, state: &AppState) -> VxResult<OAuthProvid
         "microsoft" => Ok(OAuthProviderConfig::microsoft365(
             get("MS_CLIENT_ID")
                 .or_else(|| builtin("MS_CLIENT_ID"))
-                .ok_or_else(|| missing("Microsoft"))?,
+                .ok_or_else(|| missing("Microsoft", "Client ID"))?,
         )),
         other => Err(VxError::InvalidInput(format!(
             "unknown provider {other:?}; expected google or microsoft"
@@ -101,7 +102,8 @@ pub fn provider_config(provider: &str, state: &AppState) -> VxResult<OAuthProvid
 }
 
 /// Bind the loopback callback, return the authorize URL, and finish the sign-in in the
-/// background once the browser comes back.
+/// background once the browser comes back. A sign-in still waiting is replaced: its return
+/// address stops listening.
 pub async fn begin_connect(state: Arc<AppState>, config: OAuthProviderConfig) -> VxResult<String> {
     let listener = LoopbackListener::bind(&config.loopback_host).await?;
     let redirect_uri = listener.redirect_uri().to_owned();
@@ -111,30 +113,96 @@ pub async fn begin_connect(state: Arc<AppState>, config: OAuthProviderConfig) ->
         .build_authorize_url(&config, &redirect_uri, &pkce)?
         .to_string();
     set_sign_in_problem(&state, None);
-    tokio::spawn(async move {
-        let provider = config.kind.as_str();
-        match finish_connect(&state, &flow, &config, listener, &redirect_uri, &pkce).await {
+    let provider = provider_label(config.kind);
+    let mut pending = state
+        .sign_in_pending
+        .lock()
+        .map_err(|_| VxError::Config("sign-in lock poisoned".into()))?;
+    if let Some((_, previous)) = pending.take() {
+        previous.abort();
+    }
+    let task_state = state.clone();
+    let task = tokio::spawn(async move {
+        let state = task_state;
+        let result = finish_connect(&state, &flow, &config, listener, &redirect_uri, &pkce).await;
+        // Only this sign-in's own entry: a newer one may have replaced it meanwhile.
+        if let Ok(mut pending) = state.sign_in_pending.lock()
+            && pending.as_ref().map(|(_, h)| h.id()) == tokio::task::try_id()
+        {
+            *pending = None;
+        }
+        match result {
             Ok(acct) => {
                 tracing::info!(provider, account_id = %acct.id, kind = acct.kind.as_str(), "account connected")
             }
             Err(err) => {
                 tracing::warn!(provider, error = %err, "account sign-in did not complete");
-                if let VxError::Auth { detail, .. } = &err
-                    && detail.starts_with(vx_cloud::oauth::ADMIN_APPROVAL_NEEDED)
-                {
-                    let link = vx_cloud::oauth::microsoft_admin_consent_url(&config);
-                    set_sign_in_problem(
-                        &state,
-                        Some(serde_json::json!({
-                            "message": format!("{detail} Send this link to an admin of your organisation. After they approve, their browser may show a page that does not load; that is expected. Then press Connect Microsoft again."),
-                            "admin_link": link,
-                        })),
-                    );
-                }
+                set_sign_in_problem(&state, Some(sign_in_problem(&config, &err)));
             }
         }
     });
+    *pending = Some((provider.to_ascii_lowercase(), task.abort_handle()));
     Ok(auth_url)
+}
+
+/// Stop the sign-in still waiting, if any (its tab can no longer connect anything).
+pub fn cancel_connect(state: &AppState) {
+    if let Ok(mut pending) = state.sign_in_pending.lock()
+        && let Some((_, task)) = pending.take()
+    {
+        task.abort();
+        tracing::info!("account sign-in cancelled");
+    }
+}
+
+/// What `GET /api/accounts/connect` shows: the provider still waiting (`google` |
+/// `microsoft`), and why the last sign-in did not connect.
+pub fn sign_in_status(state: &AppState) -> serde_json::Value {
+    let pending = state
+        .sign_in_pending
+        .lock()
+        .ok()
+        .and_then(|p| p.as_ref().map(|(provider, _)| provider.clone()));
+    let problem = state
+        .sign_in_problem
+        .lock()
+        .map(|p| p.clone())
+        .unwrap_or_default();
+    serde_json::json!({ "pending": pending, "problem": problem })
+}
+
+fn provider_label(kind: CloudAccountKind) -> &'static str {
+    match kind {
+        CloudAccountKind::Microsoft365 => "Microsoft",
+        _ => "Google",
+    }
+}
+
+/// The plain sentence the account panel shows for a sign-in that ended without connecting.
+fn sign_in_problem(config: &OAuthProviderConfig, err: &VxError) -> serde_json::Value {
+    let provider = provider_label(config.kind);
+    let detail = match err {
+        VxError::Auth { detail, .. } => detail.as_str(),
+        _ => "",
+    };
+    if detail.starts_with(vx_cloud::oauth::ADMIN_APPROVAL_NEEDED) {
+        return serde_json::json!({
+            "message": format!("{detail} Send this link to an admin of your organisation. After they approve, their browser may show a page that does not load; that is expected. Then press Connect Microsoft again."),
+            "admin_link": vx_cloud::oauth::microsoft_admin_consent_url(config),
+        });
+    }
+    let message = if detail.starts_with("provider returned error `access_denied`") {
+        format!("You did not allow VXScribe at {provider}. Nothing was connected.")
+    } else if detail.starts_with("provider returned error") {
+        format!(
+            "{provider} did not sign you in ({detail}). Nothing was connected. Press Connect {provider} to try again."
+        )
+    } else {
+        format!(
+            "VXScribe could not finish connecting your {provider} account: {err}. Nothing was connected. Press Connect {provider} to try again."
+        )
+    };
+    serde_json::json!({ "message": message })
 }
 
 fn set_sign_in_problem(state: &AppState, problem: Option<serde_json::Value>) {
@@ -151,11 +219,28 @@ async fn finish_connect(
     redirect_uri: &str,
     pkce: &OAuthPkceChallenge,
 ) -> VxResult<ConnectedAccount> {
-    let code = listener.wait_for_code(&pkce.state, CONNECT_TIMEOUT).await?;
-    let token = flow
-        .exchange_code(config, redirect_uri, &code, &pkce.code_verifier)
+    let (code, tab) = listener
+        .wait_for_callback(&pkce.state, CONNECT_TIMEOUT)
         .await?;
-    let email = flow.account_email(config, &token.access_token).await?;
+    // The tab learns the outcome only once the account is saved.
+    let result = save_account(state, flow, config, redirect_uri, &code, pkce).await;
+    tab.finish(result.is_ok()).await;
+    result
+}
+
+async fn save_account(
+    state: &AppState,
+    flow: &OAuthPkceFlow,
+    config: &OAuthProviderConfig,
+    redirect_uri: &str,
+    code: &str,
+    pkce: &OAuthPkceChallenge,
+) -> VxResult<ConnectedAccount> {
+    let token = flow
+        .exchange_code(config, redirect_uri, code, &pkce.code_verifier)
+        .await?;
+    let who = flow.account_identity(config, &token.access_token).await?;
+    let email = who.email;
     let domain = email.rsplit('@').next().unwrap_or_default().to_owned();
     let kind = match config.kind {
         CloudAccountKind::Microsoft365 => CloudAccountKind::Microsoft365,
@@ -172,11 +257,15 @@ async fn finish_connect(
         .iter()
         .any(|d| d.eq_ignore_ascii_case(&domain));
     // Reconnecting the same login replaces its token instead of adding a duplicate account.
-    let existing = state
-        .db
-        .list_accounts()?
-        .into_iter()
-        .find(|a| a.kind == kind && a.email == email);
+    // The same login is the same provider id; rows without one (older builds) match by email.
+    let subjects = state.db.account_subjects()?;
+    let existing = state.db.list_accounts()?.into_iter().find(|a| {
+        a.kind == kind
+            && match (subjects.get(&a.id), &who.subject) {
+                (Some(known), Some(new)) => known == new,
+                _ => a.email.eq_ignore_ascii_case(&email),
+            }
+    });
     let new_profile = if work {
         AccountProfile::Work
     } else {
@@ -212,23 +301,42 @@ async fn finish_connect(
         }
     }
     state.db.upsert_account(&account)?;
+    if let Some(subject) = &who.subject {
+        state.db.set_account_subject(account.id, subject)?;
+    }
     Ok(account)
 }
 
-/// Forget an account: its row and its OAuth token. The provider-side grant stays until the
-/// person revokes it in their Google / Microsoft account settings.
-pub async fn remove_account(state: &AppState, id: Uuid) -> VxResult<()> {
-    if !state.db.delete_account(id)? {
-        return Err(VxError::NotFound(format!("account {id}")));
+/// Forget an account on this computer: its OAuth token, then its row, so a failure part-way
+/// leaves the account listed and Remove can simply be pressed again. The provider-side grant
+/// stays until the person withdraws it there; the returned note says where.
+pub async fn remove_account(state: &AppState, id: Uuid) -> VxResult<String> {
+    let account = state
+        .db
+        .list_accounts()?
+        .into_iter()
+        .find(|a| a.id == id)
+        .ok_or_else(|| VxError::NotFound(format!("account {id}")))?;
+    {
+        let _guard = SECRETS_WRITE.lock().await;
+        let mut store = SecretStore::load(&state.paths)?;
+        store.remove_oauth_token(&id.to_string());
+        store.save(&state.paths)?;
+        if let Ok(mut snapshot) = state.secrets.write() {
+            *snapshot = store;
+        }
     }
-    let _guard = SECRETS_WRITE.lock().await;
-    let mut store = SecretStore::load(&state.paths)?;
-    store.remove_oauth_token(&id.to_string());
-    store.save(&state.paths)?;
-    if let Ok(mut snapshot) = state.secrets.write() {
-        *snapshot = store;
-    }
-    Ok(())
+    state.db.delete_account(id)?;
+    Ok(match account.kind {
+        CloudAccountKind::Microsoft365 => format!(
+            "Removed {} from VXScribe on this computer. Microsoft still lists VXScribe as allowed until you remove it from that account's app permissions.",
+            account.email
+        ),
+        _ => format!(
+            "Removed {} from VXScribe on this computer. Google still lists VXScribe as allowed until you remove it at https://myaccount.google.com/connections",
+            account.email
+        ),
+    })
 }
 
 #[cfg(test)]
@@ -486,29 +594,23 @@ mod tests {
 
     /// If secrets.json cannot be rewritten, Remove fails without forgetting the account, so
     /// pressing Remove again (once the file can be written) removes both row and token.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_remove_that_cannot_rewrite_secrets_keeps_the_account_for_a_retry() {
-        use std::os::unix::fs::PermissionsExt;
         let (state, root) = crate::test_support::test_state();
         let fake = fake_google().await;
         come_back_and_settle(&state, google_config(&state, &fake)).await;
         let id = state.db.list_accounts().unwrap()[0].id;
-        let dir = &state.paths.config_dir;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let blocked = std::fs::write(dir.join("probe"), b"").is_err();
-        let failed = remove_account(&state, id).await;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        if blocked {
-            // (Skipped when run as root: permissions do not stop root writing.)
-            assert!(failed.is_err());
-            assert_eq!(
-                state.db.list_accounts().unwrap().len(),
-                1,
-                "kept for a retry"
-            );
-            remove_account(&state, id).await.unwrap();
-        }
+        // secrets.json is rewritten through this temporary file; a folder there blocks it.
+        let tmp = state.paths.secrets_file.with_extension("json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(remove_account(&state, id).await.is_err());
+        std::fs::remove_dir(&tmp).unwrap();
+        assert_eq!(
+            state.db.list_accounts().unwrap().len(),
+            1,
+            "kept for a retry"
+        );
+        remove_account(&state, id).await.unwrap();
         assert!(state.db.list_accounts().unwrap().is_empty());
         let saved = SecretStore::load(&state.paths).unwrap();
         assert!(saved.get_oauth_token(&id.to_string()).is_none());

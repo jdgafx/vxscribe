@@ -224,8 +224,16 @@ impl OAuthPkceChallenge {
     }
 }
 
+/// Whether a loopback redirect carries this sign-in's CSRF `state`. One that does not (missing
+/// or wrong, even with an error) is not this sign-in's answer and must not end it.
+pub fn callback_state_matches(query: &str, expected_state: &str) -> bool {
+    url::form_urlencoded::parse(query.as_bytes())
+        .find(|(k, _)| k == "state")
+        .is_some_and(|(_, v)| constant_time_eq(v.as_bytes(), expected_state.as_bytes()))
+}
+
 /// Validate the loopback redirect query string and return the authorization code.
-/// Fails closed on provider errors, a missing code, or a CSRF `state` mismatch.
+/// Fails closed on a CSRF `state` mismatch (checked first), provider errors, or a missing code.
 pub fn validate_callback(query: &str, expected_state: &str) -> VxResult<String> {
     let mut code = None;
     let mut state = None;
@@ -244,6 +252,10 @@ pub fn validate_callback(query: &str, expected_state: &str) -> VxResult<String> 
         provider: "oauth_callback".into(),
         detail,
     };
+    let state = state.ok_or_else(|| fail("callback missing state".into()))?;
+    if !constant_time_eq(state.as_bytes(), expected_state.as_bytes()) {
+        return Err(fail("callback state mismatch (possible CSRF)".into()));
+    }
     if let Some(err) = error {
         let desc = error_description.as_deref().unwrap_or_default();
         // AADSTS65001 / 90094 / 90095: the organisation lets only an admin consent. Microsoft then
@@ -260,10 +272,6 @@ pub fn validate_callback(query: &str, expected_state: &str) -> VxResult<String> 
             "provider returned error `{err}`: {}",
             error_description.unwrap_or_default()
         )));
-    }
-    let state = state.ok_or_else(|| fail("callback missing state".into()))?;
-    if !constant_time_eq(state.as_bytes(), expected_state.as_bytes()) {
-        return Err(fail("callback state mismatch (possible CSRF)".into()));
     }
     code.filter(|c| !c.is_empty())
         .ok_or_else(|| fail("callback missing authorization code".into()))
@@ -293,9 +301,15 @@ impl LoopbackListener {
         &self.redirect_uri
     }
 
-    /// Wait for `GET /callback?...`, answer the browser, and return the validated code.
-    /// Unrelated requests (e.g. `/favicon.ico`) get a 404 and are ignored.
-    pub async fn wait_for_code(self, expected_state: &str, timeout: Duration) -> VxResult<String> {
+    /// Wait for this sign-in's `GET /callback?...` and return its code plus the browser tab,
+    /// which is answered once the caller knows whether the account was connected.
+    /// Unrelated requests (e.g. `/favicon.ico`) get a 404, and callbacks without this sign-in's
+    /// `state` a 400; both are ignored. A provider error is answered here and returned.
+    pub async fn wait_for_callback(
+        self,
+        expected_state: &str,
+        timeout: Duration,
+    ) -> VxResult<(String, CallbackTab)> {
         let accept = async {
             loop {
                 let Ok((mut stream, _)) = self.listener.accept().await else {
@@ -326,40 +340,44 @@ impl LoopbackListener {
                     .and_then(|l| l.split_whitespace().next())
                     .unwrap_or("");
                 let (path, query) = target.split_once('?').unwrap_or((target, ""));
+                let mut tab = CallbackTab { stream };
                 if path != "/callback" {
-                    let _ = stream
+                    let _ = tab
+                        .stream
                         .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                         .await;
                     continue;
                 }
-                let result = validate_callback(query, expected_state);
-                let (status, msg) = match &result {
-                    Ok(_) => (
-                        "200 OK",
-                        "Signed in to Universal VXScribe. You can close this tab.",
-                    ),
-                    Err(VxError::Auth { detail, .. })
-                        if detail.starts_with(ADMIN_APPROVAL_NEEDED) =>
-                    {
-                        (
-                            "403 Forbidden",
-                            "Microsoft says an admin of your organisation must approve VXScribe before you can connect. Nothing was connected. Go back to Universal VXScribe for the link to send your admin.",
-                        )
-                    }
-                    Err(_) => (
+                if !callback_state_matches(query, expected_state) {
+                    tab.answer(
                         "400 Bad Request",
-                        "Sign-in failed. Return to Universal VXScribe and try again.",
-                    ),
+                        "This is not the sign-in Universal VXScribe is waiting for. Nothing was connected. Return to Universal VXScribe and press Connect again.",
+                    )
+                    .await;
+                    continue;
+                }
+                return match validate_callback(query, expected_state) {
+                    Ok(code) => Ok((code, tab)),
+                    Err(err) => {
+                        let msg = match &err {
+                            VxError::Auth { detail, .. }
+                                if detail.starts_with(ADMIN_APPROVAL_NEEDED) =>
+                            {
+                                "Microsoft says an admin of your organisation must approve VXScribe before you can connect. Nothing was connected. Go back to Universal VXScribe for the link to send your admin."
+                            }
+                            _ => {
+                                "Sign-in did not finish. Nothing was connected. Return to Universal VXScribe to see why and try again."
+                            }
+                        };
+                        let status = if msg.starts_with("Microsoft") {
+                            "403 Forbidden"
+                        } else {
+                            "400 Bad Request"
+                        };
+                        tab.answer(status, msg).await;
+                        Err(err)
+                    }
                 };
-                let page = format!(
-                    "<!doctype html><meta charset=utf-8><title>VXScribe</title><p>{msg}</p>"
-                );
-                let resp = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
-                    page.len()
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-                return result;
             }
         };
         tokio::time::timeout(timeout, accept)
@@ -368,6 +386,40 @@ impl LoopbackListener {
                 provider: "oauth_callback".into(),
                 detail: "timed out waiting for browser sign-in".into(),
             })?
+    }
+}
+
+/// The browser tab that came back from consent, still waiting for its page.
+pub struct CallbackTab {
+    stream: tokio::net::TcpStream,
+}
+
+impl CallbackTab {
+    /// Tell the tab how the sign-in ended: `true` once the account is saved.
+    pub async fn finish(mut self, connected: bool) {
+        if connected {
+            self.answer(
+                "200 OK",
+                "Connected to Universal VXScribe. You can close this tab.",
+            )
+            .await;
+        } else {
+            self.answer(
+                "500 Internal Server Error",
+                "You signed in, but Universal VXScribe could not finish connecting. Nothing was connected. Return to Universal VXScribe to see why and try again.",
+            )
+            .await;
+        }
+    }
+
+    async fn answer(&mut self, status: &str, msg: &str) {
+        let page =
+            format!("<!doctype html><meta charset=utf-8><title>VXScribe</title><p>{msg}</p>");
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+            page.len()
+        );
+        let _ = self.stream.write_all(resp.as_bytes()).await;
     }
 }
 
@@ -384,6 +436,13 @@ struct TokenResponse {
 struct TokenError {
     error: String,
     error_description: Option<String>,
+}
+
+/// Who signed in: see [`OAuthPkceFlow::account_identity`].
+#[derive(Debug, Clone)]
+pub struct AccountIdentity {
+    pub email: String,
+    pub subject: Option<String>,
 }
 
 /// Native OAuth 2.0 + PKCE loopback flow: authorize URL, browser callback, token exchange, refresh.
@@ -433,11 +492,14 @@ impl OAuthPkceFlow {
         let redirect_uri = listener.redirect_uri().to_owned();
         let pkce = OAuthPkceChallenge::generate();
         open_browser(&self.build_authorize_url(config, &redirect_uri, &pkce)?)?;
-        let code = listener
-            .wait_for_code(&pkce.state, Duration::from_secs(300))
+        let (code, tab) = listener
+            .wait_for_callback(&pkce.state, Duration::from_secs(300))
             .await?;
-        self.exchange_code(config, &redirect_uri, &code, &pkce.code_verifier)
-            .await
+        let token = self
+            .exchange_code(config, &redirect_uri, &code, &pkce.code_verifier)
+            .await;
+        tab.finish(token.is_ok()).await;
+        token
     }
 
     pub async fn exchange_code(
@@ -486,15 +548,19 @@ impl OAuthPkceFlow {
         Ok(to_record(config, tok, Some(refresh_token)))
     }
 
-    /// Email of the login that just signed in (Google `email`, Graph `mail` or UPN).
-    pub async fn account_email(
+    /// The login that just signed in: its email (Google `email`, Graph `mail` or UPN) and the
+    /// provider's stable id for it (Google `sub`, Graph `id`), which tells apart two logins that
+    /// report the same email (e.g. a personal and a work Microsoft account).
+    pub async fn account_identity(
         &self,
         config: &OAuthProviderConfig,
         access_token: &str,
-    ) -> VxResult<String> {
+    ) -> VxResult<AccountIdentity> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Me {
+            sub: Option<String>,
+            id: Option<String>,
             email: Option<String>,
             mail: Option<String>,
             user_principal_name: Option<String>,
@@ -513,12 +579,15 @@ impl OAuthPkceFlow {
             .json()
             .await
             .map_err(|_| config.auth_err("userinfo returned malformed JSON"))?;
-        me.email
+        let email = me
+            .email
             .or(me.mail)
             .or(me.user_principal_name)
             .map(|e| e.trim().to_ascii_lowercase())
             .filter(|e| e.contains('@'))
-            .ok_or_else(|| config.auth_err("userinfo returned no email"))
+            .ok_or_else(|| config.auth_err("userinfo returned no email"))?;
+        let subject = me.sub.or(me.id).filter(|s| !s.trim().is_empty());
+        Ok(AccountIdentity { email, subject })
     }
 
     async fn post_token(
@@ -589,6 +658,17 @@ mod tests {
         url::form_urlencoded::parse(body.as_bytes())
             .into_owned()
             .collect()
+    }
+
+    /// Wait for the sign-in's code and tell the tab it connected.
+    async fn code_of(
+        listener: LoopbackListener,
+        state: &'static str,
+        timeout: Duration,
+    ) -> VxResult<String> {
+        let (code, tab) = listener.wait_for_callback(state, timeout).await?;
+        tab.finish(true).await;
+        Ok(code)
     }
 
     fn get<'a>(pairs: &'a [(String, String)], k: &str) -> Option<&'a str> {
@@ -691,7 +771,7 @@ mod tests {
     async fn microsoft_admin_approval_refusal_is_explained_and_connects_nothing() {
         let listener = LoopbackListener::bind("127.0.0.1").await.unwrap();
         let redirect = listener.redirect_uri().to_owned();
-        let waiter = tokio::spawn(listener.wait_for_code("st", Duration::from_secs(5)));
+        let waiter = tokio::spawn(code_of(listener, "st", Duration::from_secs(5)));
         let page = reqwest::get(format!(
             "{redirect}?error=access_denied&error_description=AADSTS90094%3a+Admin+consent+is+required.&state=st"
         ))
@@ -736,7 +816,7 @@ mod tests {
         let listener = LoopbackListener::bind("127.0.0.1").await.unwrap();
         let redirect = listener.redirect_uri().to_owned();
         let base = redirect.trim_end_matches("/callback").to_owned();
-        let waiter = tokio::spawn(listener.wait_for_code("st", Duration::from_secs(5)));
+        let waiter = tokio::spawn(code_of(listener, "st", Duration::from_secs(5)));
         let client = reqwest::Client::new();
         let r = client
             .get(format!("{base}/favicon.ico"))
@@ -761,7 +841,7 @@ mod tests {
             .trim_start_matches("http://")
             .trim_end_matches("/callback")
             .to_owned();
-        let waiter = tokio::spawn(listener.wait_for_code("st", Duration::from_secs(20)));
+        let waiter = tokio::spawn(code_of(listener, "st", Duration::from_secs(20)));
         let _idle = tokio::net::TcpStream::connect(&addr).await.unwrap();
         drop(tokio::net::TcpStream::connect(&addr).await.unwrap()); // reset/empty connection
         let r = reqwest::get(format!("{redirect}?code=ok&state=st"))
@@ -777,7 +857,7 @@ mod tests {
     async fn a_callback_without_this_sign_ins_state_is_refused_and_the_sign_in_keeps_waiting() {
         let listener = LoopbackListener::bind("127.0.0.1").await.unwrap();
         let redirect = listener.redirect_uri().to_owned();
-        let waiter = tokio::spawn(listener.wait_for_code("st", Duration::from_secs(5)));
+        let waiter = tokio::spawn(code_of(listener, "st", Duration::from_secs(5)));
         for q in [
             "error=access_denied",
             "error=access_denied&state=evil",
@@ -823,13 +903,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn account_email_reads_google_email_and_graph_upn() {
+    async fn account_identity_reads_google_email_and_graph_upn_with_their_ids() {
         let server = MockServer::start(|_| {
             vec![
                 json(200, r#"{"sub":"1","email":"Someone@Example.com"}"#),
                 json(
                     200,
-                    r#"{"mail":null,"userPrincipalName":"someone@contoso.example"}"#,
+                    r#"{"id":"m-2","mail":null,"userPrincipalName":"someone@contoso.example"}"#,
                 ),
                 json(200, r#"{"sub":"1"}"#),
             ]
@@ -838,18 +918,16 @@ mod tests {
         let flow = OAuthPkceFlow::new();
         let mut g = OAuthProviderConfig::google(CloudAccountKind::GooglePersonal, "gid", None);
         g.userinfo_endpoint = format!("{}/userinfo", server.base);
-        assert_eq!(
-            flow.account_email(&g, "at").await.unwrap(),
-            "someone@example.com"
-        );
+        let g_id = flow.account_identity(&g, "at").await.unwrap();
+        assert_eq!(g_id.email, "someone@example.com");
+        assert_eq!(g_id.subject.as_deref(), Some("1"));
         let mut m = OAuthProviderConfig::microsoft365("mid");
         m.userinfo_endpoint = format!("{}/me", server.base);
-        assert_eq!(
-            flow.account_email(&m, "at").await.unwrap(),
-            "someone@contoso.example"
-        );
+        let m_id = flow.account_identity(&m, "at").await.unwrap();
+        assert_eq!(m_id.email, "someone@contoso.example");
+        assert_eq!(m_id.subject.as_deref(), Some("m-2"));
         assert!(
-            flow.account_email(&g, "at").await.is_err(),
+            flow.account_identity(&g, "at").await.is_err(),
             "no email -> error"
         );
         assert_eq!(

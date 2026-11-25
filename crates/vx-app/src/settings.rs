@@ -359,6 +359,14 @@ pub async fn save_oauth_client(
         Some(s) if !s.is_empty() && secret_name.is_some() => Some(clean_key(s)?),
         _ => None,
     };
+    // Google's token exchange for a Desktop app client needs its secret; without it the
+    // sign-in would fail only after consent.
+    if secret_name.is_some() && secret.is_none() {
+        return Err(VxError::InvalidInput(
+            "A Google sign-in app needs both its Client ID and its Client secret (Google Cloud › Credentials › your Desktop app client).".into(),
+        )
+        .into());
+    }
     update_secrets(&state, |s| {
         s.set_api_key(id_name, id);
         if let Some(name) = secret_name {

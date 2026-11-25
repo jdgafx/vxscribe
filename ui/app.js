@@ -134,8 +134,9 @@ $("btn-pair-qr").addEventListener("click", async () => {
 const KIND_TEXT = { google_personal: "Google", google_workspace: "Google Workspace", microsoft365: "Microsoft" };
 
 // One row per connected account: read its calendar, upload meetings to its Drive (Google
-// only), Work or Personal, Remove. Shared with the setup wizard (settings.js).
-async function renderAccounts(list) {
+// only), Work or Personal, Remove. Shared with the setup wizard (settings.js). `note` shows
+// what Remove did (it forgets the account on this computer only).
+async function renderAccounts(list, note) {
   let items;
   try {
     items = await api("/api/accounts");
@@ -165,7 +166,7 @@ async function renderAccounts(list) {
       } catch (err) {
         status.textContent = err.message;
         delete list.dataset.sig;
-        renderAccounts(list);
+        renderAccounts(list, note);
       }
     };
     const toggle = (field, text) => el("label", { class: "check" },
@@ -180,12 +181,13 @@ async function renderAccounts(list) {
       const btn = e.currentTarget;
       if (!btn.dataset.armed) {
         btn.dataset.armed = "1";
-        btn.textContent = "Click again to remove";
+        btn.textContent = "Click again to remove from VXScribe";
         return;
       }
       try {
-        await api(`/api/accounts/${a.id}`, { method: "DELETE" });
-        renderAccounts(list);
+        const res = await api(`/api/accounts/${a.id}`, { method: "DELETE" });
+        if (note && res.note) note.textContent = res.note;
+        renderAccounts(list, note);
       } catch (err) {
         status.textContent = err.message;
       }
@@ -211,21 +213,44 @@ function showAdminLink(status, text, link) {
   }
 }
 
-// A sign-in that ended without connecting (Microsoft: an admin must approve) says why here.
-async function loadSignInProblem(status) {
+// A sign-in that ended without connecting says why here (Microsoft: with the admin's link);
+// one that ended otherwise (connected, cancelled, replaced) clears the waiting text.
+async function loadSignIn(status) {
   try {
-    const { problem } = await api("/api/accounts/connect");
-    if (problem && status.dataset.problem !== problem.message) {
-      status.dataset.problem = problem.message;
-      showAdminLink(status, problem.message, problem.admin_link);
+    const { pending, problem } = await api("/api/accounts/connect");
+    if (problem) {
+      delete status.dataset.waiting;
+      if (status.dataset.problem !== problem.message) {
+        status.dataset.problem = problem.message;
+        showAdminLink(status, problem.message, problem.admin_link);
+      }
+    } else if (!pending && status.dataset.waiting) {
+      delete status.dataset.waiting;
+      status.textContent = "";
     }
   } catch {}
 }
 
 const loadAccounts = () => {
-  renderAccounts($("accounts-list"));
-  loadSignInProblem($("accounts-status"));
+  renderAccounts($("accounts-list"), $("accounts-status"));
+  loadSignIn($("accounts-status"));
 };
+
+// While a sign-in waits for its tab: what to do, and a way to stop it.
+function showWaiting(status, text, adminLink) {
+  if (adminLink) showAdminLink(status, text, adminLink);
+  else status.replaceChildren(text);
+  status.dataset.waiting = "1";
+  status.append(" ", el("button", { type: "button", class: "btn ghost", onclick: async () => {
+    try {
+      await api("/api/accounts/connect", { method: "DELETE" });
+      delete status.dataset.waiting;
+      status.textContent = "Sign-in cancelled. Nothing was connected.";
+    } catch (err) {
+      status.textContent = err.message;
+    }
+  } }, "Cancel sign-in"));
+}
 
 // Consent pages we are willing to open; anything else from the API is shown, not followed.
 const CONSENT_HOSTS = ["accounts.google.com", "login.microsoftonline.com"];
@@ -245,18 +270,12 @@ async function connectAccount(provider, status) {
     const tab = window.open(auth_url, "_blank");
     if (tab) {
       tab.opener = null;
-      status.textContent = "Finish signing in in the new tab, then come back here.";
-      if (admin_link) {
-        showAdminLink(status, "Finish signing in in the new tab, then come back here. If Microsoft says an admin of your organisation must approve VXScribe, nothing is connected: send an admin this link.", admin_link);
-      }
+      showWaiting(status, admin_link
+        ? "Finish signing in in the new tab, then come back here. If Microsoft says an admin of your organisation must approve VXScribe, nothing is connected: send an admin this link."
+        : "Finish signing in in the new tab, then come back here.", admin_link);
     } else {
-      status.replaceChildren("Popup blocked: ");
-      const link = document.createElement("a");
-      link.href = auth_url;
-      link.target = "_blank";
-      link.rel = "noopener";
-      link.textContent = "open the sign-in page";
-      status.append(link);
+      showWaiting(status, "Popup blocked:");
+      status.firstChild.after(" ", el("a", { href: auth_url, target: "_blank", rel: "noopener" }, "open the sign-in page"));
     }
   } catch (err) {
     status.textContent = err.message;

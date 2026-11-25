@@ -42,6 +42,8 @@ pub struct AppState {
     pub uploads_in_flight: std::sync::Mutex<std::collections::HashSet<Uuid>>,
     /// Why the last sign-in did not connect, for the account panel (`{message, admin_link}`).
     pub sign_in_problem: std::sync::Mutex<Option<serde_json::Value>>,
+    /// The sign-in waiting for its browser tab: provider and its task, to replace or cancel it.
+    pub sign_in_pending: std::sync::Mutex<Option<(String, tokio::task::AbortHandle)>>,
     /// Sign-in apps built into this binary (tests swap in their own).
     pub oauth_builtin: crate::accounts::BuiltinClients,
     pub provider_tests: std::sync::Mutex<
@@ -76,6 +78,7 @@ impl AppState {
             provider_tests: Default::default(),
             uploads_in_flight: Default::default(),
             sign_in_problem: Default::default(),
+            sign_in_pending: Default::default(),
             oauth_builtin: crate::accounts::BuiltinClients::COMPILED,
         }
     }
@@ -162,7 +165,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/accounts", get(list_accounts_handler))
         .route(
             "/api/accounts/connect",
-            post(connect_account_handler).get(sign_in_problem_handler),
+            post(connect_account_handler)
+                .get(sign_in_status_handler)
+                .delete(cancel_connect_handler),
         )
         .route(
             "/api/accounts/{id}",
@@ -388,18 +393,23 @@ async fn list_accounts_handler(
     Ok(Json(out))
 }
 
-/// The last sign-in that did not connect and why (`null` once one connects or a new one starts).
-async fn sign_in_problem_handler(
+/// Whether a sign-in is waiting for its tab, and the last one that did not connect and why
+/// (`null` once one connects or a new one starts).
+async fn sign_in_status_handler(
     State(state): State<Arc<AppState>>,
     Extension(caller): Extension<Caller>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_local_owner(&caller)?;
-    let problem = state
-        .sign_in_problem
-        .lock()
-        .map(|p| p.clone())
-        .unwrap_or_default();
-    Ok(Json(json!({ "problem": problem })))
+    Ok(Json(crate::accounts::sign_in_status(&state)))
+}
+
+async fn cancel_connect_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_local_owner(&caller)?;
+    crate::accounts::cancel_connect(&state);
+    Ok(Json(crate::accounts::sign_in_status(&state)))
 }
 
 #[derive(serde::Deserialize)]
@@ -494,9 +504,9 @@ async fn remove_account_handler(
     axum::extract::Path(id): axum::extract::Path<Uuid>,
 ) -> ApiResult<Response> {
     require_local_owner(&caller)?;
-    crate::accounts::remove_account(&state, id).await?;
+    let note = crate::accounts::remove_account(&state, id).await?;
     tracing::info!(account_id = %id, "account removed");
-    Ok(Json(json!({ "removed": id })).into_response())
+    Ok(Json(json!({ "removed": id, "note": note })).into_response())
 }
 
 /// With an `Idempotency-Key`, the (caller, key) scope that, with the body's SHA-256, names the

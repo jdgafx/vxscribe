@@ -1,5 +1,5 @@
 // Settings › Providers and the first-run setup wizard (desktop owner only).
-// Uses `api`, `$`, `el`, `android`, `connectAccount`, `renderAccounts` from app.js. Every API string goes in via textContent.
+// Uses `api`, `$`, `el`, `android`, `connectAccount`, `renderAccounts`, `loadSignIn` from app.js. Every API string goes in via textContent.
 
 const CAPS = { stt: "Speech-to-text", llm: "Meeting notes" };
 let settings = null;
@@ -363,11 +363,17 @@ function providerStep(cap, intro) {
 async function accountsStep() {
   const status = el("p", { class: "muted", role: "status" });
   const list = el("ul", { class: "list" });
-  renderAccounts(list);
-  const btn = (provider, text) => el("button", { type: "button", class: "btn", onclick: async () => {
-    await connectAccount(provider, status);
-    setTimeout(() => renderAccounts(list), 4000);
-  } }, text);
+  // Same refresh as the Recorder page, for as long as this step is on screen.
+  let shown = false;
+  const refresh = () => {
+    if (list.isConnected) shown = true;
+    else if (shown) return clearInterval(poll);
+    renderAccounts(list, status);
+    loadSignIn(status);
+  };
+  const poll = setInterval(refresh, 3000);
+  refresh();
+  const btn = (provider, text) => el("button", { type: "button", class: "btn", onclick: () => connectAccount(provider, status) }, text);
   return el("div", {},
     el("p", { class: "muted" }, "Connect your calendars and Drives: as many Google and Microsoft accounts as you use. You can skip this and connect later from the Recorder page."),
     el("div", { class: "controls" }, btn("google", "Connect Google"), btn("microsoft", "Connect Microsoft")),

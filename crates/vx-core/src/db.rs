@@ -119,6 +119,7 @@ impl Database {
         }
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA_SQL)?;
+        migrate(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -127,6 +128,7 @@ impl Database {
     pub fn open_in_memory() -> VxResult<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA_SQL)?;
+        migrate(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -522,6 +524,31 @@ impl Database {
         Ok(n > 0)
     }
 
+    /// Provider ids (Google `sub`, Graph `id`) of the accounts that have one, by account id.
+    /// Accounts saved by older builds have none until they sign in again.
+    pub fn account_subjects(&self) -> VxResult<std::collections::HashMap<Uuid, String>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, provider_subject FROM connected_accounts WHERE provider_subject IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((parse_uuid(r.get(0)?)?, r.get::<_, String>(1)?)))?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let (id, subject) = row?;
+            out.insert(id, subject);
+        }
+        Ok(out)
+    }
+
+    pub fn set_account_subject(&self, id: Uuid, subject: &str) -> VxResult<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE connected_accounts SET provider_subject = ?2 WHERE id = ?1",
+            params![id.to_string(), subject],
+        )?;
+        Ok(())
+    }
+
     pub fn insert_paired_device(&self, device: &PairedDevice) -> VxResult<()> {
         let conn = self.lock_conn()?;
         conn.execute(
@@ -734,6 +761,20 @@ fn row_to_model(row: &rusqlite::Row<'_>) -> rusqlite::Result<ModelCatalogEntry> 
         fetched_at: parse_dt(row.get(9)?)?,
         raw_metadata_json: row.get(10)?,
     })
+}
+
+/// Columns added after a table was first shipped; `CREATE TABLE IF NOT EXISTS` never adds them
+/// to a database an older build wrote.
+fn migrate(conn: &Connection) -> VxResult<()> {
+    let has_subject: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('connected_accounts') WHERE name = 'provider_subject'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_subject {
+        conn.execute_batch("ALTER TABLE connected_accounts ADD COLUMN provider_subject TEXT")?;
+    }
+    Ok(())
 }
 
 fn row_to_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConnectedAccount> {

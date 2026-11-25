@@ -5,13 +5,13 @@
    - Single Rust binary (`vxscribe`) with embedded SQLite (`rusqlite` bundled), pure-Rust TLS (`reqwest` + `rustls-tls`), pure-D-Bus KDE StatusNotifierItem tray (`ksni` over `zbus`), and compile-time embedded web UI (`rust-embed`).
    - **Zero runtime calls** to `rclone`, `gws`, `ffmpeg`, `parec`, `pactl`, `claude` CLI, or Docker.
    - **Native In-Process Audio & Encoding (Zero `-dev` Packages Needed):**
-     - Passive read-only PipeWire/PulseAudio capture via runtime `dlopen` (`libloading`) of `libpulse-simple.so.0` and `libpulse.so.0` (`PA_STREAM_RECORD` only). Never creates virtual sinks, never loads modules, never modifies card profiles or defaults — 100% compatible with `/home/chris2/.local/bin/audio-guard.py` (`audio-guard.service`).
+     - Passive read-only PipeWire/PulseAudio capture via runtime `dlopen` (`libloading`) of `libpulse-simple.so.0` and `libpulse.so.0` (`PA_STREAM_RECORD` only). Never creates virtual sinks, never loads modules, never modifies card profiles or defaults — so it coexists with any audio-routing guard the desktop runs.
      - In-process pure-Rust FLAC (`flacenc`) and WAV (`hound`) encoders, plus Ogg/Opus (`ogg` container + optional runtime `dlopen` of `libopus.so.0`).
 2. **100% Platform-Independent & Botless**
    - Never joins or requests admission to any call. Works across Chrome (Meet/Zoom/Teams/Webex), Zoom, Teams, Discord, Slack, speakerphone/Bluetooth HFP/A2DP, and Android phone companion.
 3. **Deepgram Credits Default + Pluggable STT/TTS/LLM + Live "Refresh to Newest"**
    - Default STT: Deepgram `nova-3`.
-   - **`Ctrl+G` Deepgram Key Auto-Discovery:** Chris's `/home/chris2/.local/bin/deepgram-codex-voice` reads `os.environ.get("DEEPGRAM_API_KEY", "")` (exported in `/home/chris2/.profile` and `/home/chris2/.bashrc`). `vx_core::config::SecretStore::resolve_provider_key` and `vx_core::discover_deepgram_api_key` check:
+   - **`Ctrl+G` Deepgram Key Auto-Discovery:** Other local tools commonly read `DEEPGRAM_API_KEY` from the environment (exported in `~/.profile` or `~/.bashrc`). `vx_core::config::SecretStore::resolve_provider_key` and `vx_core::discover_deepgram_api_key` check:
      1. Chmod-600 VXscribe secret store (`$XDG_CONFIG_HOME/universal-vxscribe/secrets.json`)
      2. Process environment variable `DEEPGRAM_API_KEY`
      3. Safe read-only parser (no shell execution, never prints values) of `~/.profile`, `~/.bashrc`, and `~/.config/environment.d/*.conf` so `systemd --user` services also discover the key automatically.
@@ -74,4 +74,6 @@ Connect Google / Connect Microsoft work with no setup because the sign-in apps a
 - **Google:** the Desktop-app client ID and secret come from the build environment, never from git. Build releases with:
   `VXSCRIBE_GOOGLE_CLIENT_ID=... VXSCRIBE_GOOGLE_CLIENT_SECRET=... cargo build --release -p vx-app`
   A build without them compiles with a `cargo:warning` and Connect Google then asks for a sign-in app in Settings.
+  Google treats a Desktop-app client as public: the built-in secret is readable from the binary and is not relied on to keep anything confidential (PKCE and the loopback `state` protect the sign-in).
+- **Where sign-ins are kept:** OAuth tokens and saved sign-in apps are plain JSON in `secrets.json` (file `0600`, folder `0700`), readable by any process of the same OS user, as with other local tools that cache tokens; no OS keyring is used. Remove (Recorder › Accounts) deletes the token and the account on this computer only; the grant stays at Google (myaccount.google.com/connections) or Microsoft (that account's app permissions) until withdrawn there.
 - **Microsoft:** a public client (no secret), so its Application (client) ID is the constant `MICROSOFT_CLIENT_ID` in `accounts.rs`. Registration: any organizational directory + personal accounts, platform "Mobile and desktop applications", redirect URIs `http://127.0.0.1/callback` (what the app sends; added through the manifest) and `http://localhost/callback` (older builds), public client flows on, delegated `openid email offline_access User.Read Calendars.Read`).
