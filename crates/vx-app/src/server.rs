@@ -1226,6 +1226,11 @@ pub(crate) mod tests {
             state.db.claim_next_job().unwrap().is_none(),
             "nothing to transcribe"
         );
+        // Retry says the same plain thing instead of sending it to the provider.
+        let retry = format!("/api/meetings/{}/retry", m.id);
+        let (status, text) = send(addr, "POST", &retry, LOCAL, b"").await;
+        assert!(status >= 400 && text.contains("cut off"), "{status} {text}");
+        assert!(state.db.claim_next_job().unwrap().is_none());
 
         // A finished older recording (moov written at stop) still goes to transcription.
         let mut whole = mp4_box(b"ftyp", b"M4A \0\0\0\0isomM4A ");

@@ -96,7 +96,7 @@ class PendingUploadWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, 
         val pairing = PairingStore.load(applicationContext) ?: return Result.failure()
         val dir = pendingDir(applicationContext)
         // A killed recording: Ogg plays up to its last page. A legacy MP4 `.part` has no index and
-        // is sent anyway, so it shows up on the desktop as a failed meeting instead of vanishing.
+        // is sent anyway: the desktop keeps it and says on the meeting that it was cut off.
         for (part in PendingRecordings.orphans(dir.listFiles().orEmpty().toList(), RecordingForegroundService.activeOutput)) {
             if (!part.renameTo(PendingRecordings.finalFile(part))) Log.w("VXScribe", "cannot finalize ${part.name}")
         }
