@@ -32,7 +32,11 @@ object Uploader {
         .readTimeout(5, TimeUnit.MINUTES)
         .build()
 
-    fun upload(pairing: Pairing, fileName: String, body: RequestBody): UploadResult {
+    /**
+     * [idempotencyKey] must be the same on every retry of one recording, so a retry whose first
+     * attempt reached the desktop (but whose response was lost) does not create a second meeting.
+     */
+    fun upload(pairing: Pairing, fileName: String, body: RequestBody, idempotencyKey: String): UploadResult {
         val multipart = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart("file", fileName, body)
@@ -40,6 +44,7 @@ object Uploader {
         val request = Request.Builder()
             .url("${pairing.server}/api/upload")
             .header("Authorization", "Bearer ${pairing.token}")
+            .header("Idempotency-Key", idempotencyKey)
             .post(multipart)
             .build()
         return try {
@@ -47,6 +52,7 @@ object Uploader {
                 when {
                     res.isSuccessful -> UploadResult.OK
                     res.code == 401 -> UploadResult.UNAUTHORIZED
+                    res.code == 409 -> UploadResult.RETRY // the same upload is still being received
                     res.code in 400..499 -> UploadResult.REJECTED
                     else -> UploadResult.RETRY
                 }
@@ -76,7 +82,9 @@ class PendingUploadWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, 
         val pairing = PairingStore.load(applicationContext) ?: return Result.failure()
         var retry = false
         for (file in pendingDir(applicationContext).listFiles().orEmpty().filter { it.extension == "m4a" }) {
-            when (Uploader.upload(pairing, file.name, file.asRequestBody("audio/mp4".toMediaTypeOrNull()))) {
+            // Name + size: stable across retries, different for every recording.
+            val key = "file:" + file.name.replace(Regex("[^A-Za-z0-9._-]"), "_").take(150) + ":" + file.length()
+            when (Uploader.upload(pairing, file.name, file.asRequestBody("audio/mp4".toMediaTypeOrNull()), key)) {
                 UploadResult.OK -> file.delete()
                 UploadResult.REJECTED -> file.renameTo(File(file.path + ".rejected"))
                 UploadResult.RETRY -> retry = true

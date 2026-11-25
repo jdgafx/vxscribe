@@ -38,6 +38,8 @@ pub struct AppState {
     /// Serializes start/stop so two clicks (UI + tray) cannot race the capturer.
     pub record_lock: tokio::sync::Mutex<()>,
     /// Last Settings "Test" result per provider and capability (memory only; never holds keys).
+    /// Idempotent upload ids being written right now (a retry racing its original gets 409).
+    pub uploads_in_flight: std::sync::Mutex<std::collections::HashSet<Uuid>>,
     pub provider_tests: std::sync::Mutex<
         std::collections::HashMap<
             (vx_core::ProviderVendor, vx_core::ModelCapability),
@@ -68,6 +70,7 @@ impl AppState {
             capturer,
             record_lock: tokio::sync::Mutex::new(()),
             provider_tests: Default::default(),
+            uploads_in_flight: Default::default(),
         }
     }
 }
@@ -76,6 +79,7 @@ impl AppState {
 pub enum ApiError {
     Vx(VxError),
     Forbidden(&'static str),
+    Conflict(&'static str),
 }
 
 impl From<VxError> for ApiError {
@@ -95,6 +99,9 @@ impl IntoResponse for ApiError {
         let err = match self {
             Self::Forbidden(msg) => {
                 return (StatusCode::FORBIDDEN, Json(json!({ "error": msg }))).into_response();
+            }
+            Self::Conflict(msg) => {
+                return (StatusCode::CONFLICT, Json(json!({ "error": msg }))).into_response();
             }
             Self::Vx(err) => err,
         };
@@ -304,13 +311,66 @@ async fn connect_account_handler(
     Ok(Json(json!({ "auth_url": auth_url })).into_response())
 }
 
+/// With an `Idempotency-Key`, the meeting id is derived from (caller, key), so a retry whose
+/// first attempt was stored (but whose response was lost) gets the same meeting back.
+fn upload_id(caller: &Caller, headers: &axum::http::HeaderMap) -> ApiResult<Uuid> {
+    let Some(key) = headers.get("idempotency-key") else {
+        return Ok(Uuid::new_v4());
+    };
+    let key = key
+        .to_str()
+        .ok()
+        .filter(|k| {
+            (1..=200).contains(&k.len())
+                && k.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+        })
+        .ok_or_else(|| {
+            VxError::InvalidInput("Idempotency-Key must be 1-200 of A-Z a-z 0-9 . _ : -".into())
+        })?;
+    let scope = match caller {
+        Caller::LocalOwner => "owner".to_string(),
+        Caller::Device(d) => d.id.to_string(),
+    };
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(format!("vx-upload\n{scope}\n{key}"));
+    let bytes: [u8; 16] = digest[..16].try_into().expect("sha256 is 32 bytes");
+    Ok(uuid::Builder::from_sha1_bytes(bytes).into_uuid())
+}
+
+/// Removes an upload id from [`AppState::uploads_in_flight`] however the handler returns.
+struct InFlight<'a>(&'a AppState, Uuid);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.0.uploads_in_flight.lock() {
+            set.remove(&self.1);
+        }
+    }
+}
+
 /// Multipart `file` field from the Android watcher/recorder (or desktop drag-drop). The stored
 /// name is server-generated; the client filename is only used for its extension and a title.
 async fn upload_handler(
     State(state): State<Arc<AppState>>,
     Extension(caller): Extension<Caller>,
+    headers: axum::http::HeaderMap,
     mut multipart: Multipart,
 ) -> ApiResult<Json<MeetingRecord>> {
+    let id = upload_id(&caller, &headers)?;
+    let fresh = state
+        .uploads_in_flight
+        .lock()
+        .map_err(|_| VxError::Config("upload lock poisoned".into()))?
+        .insert(id);
+    if !fresh {
+        return Err(ApiError::Conflict(
+            "this upload is still being received; retry shortly",
+        ));
+    }
+    let _in_flight = InFlight(&state, id);
+    if let Some(existing) = state.db.get_meeting(id)? {
+        return Ok(Json(existing)); // a retry of an upload we already stored and queued
+    }
     let bad = |e: axum::extract::multipart::MultipartError| VxError::InvalidInput(e.to_string());
     while let Some(field) = multipart.next_field().await.map_err(bad)? {
         if field.name() != Some("file") {
@@ -328,7 +388,6 @@ async fn upload_handler(
             ))
         })?;
 
-        let id = Uuid::new_v4();
         tokio::fs::create_dir_all(&state.paths.recordings_dir).await?;
         let path = state.paths.recordings_dir.join(format!("{id}.{ext}"));
         let byte_size = match write_field(field, &path).await {
@@ -749,6 +808,48 @@ mod tests {
             .unwrap()
             .expect("transcribe job queued");
         assert_eq!(job.meeting_id, Some(m.id));
+
+        // The phone retries after a lost response: same key -> same meeting, no second job.
+        let keyed = format!("{auth}{ct}Idempotency-Key: media:42\r\n");
+        let (status, first) = send(addr, "POST", "/api/upload", &keyed, &body).await;
+        assert_eq!(status, 200, "{first}");
+        let (status, again) = send(addr, "POST", "/api/upload", &keyed, &body).await;
+        assert_eq!(status, 200, "{again}");
+        let id_of = |raw: &str| {
+            let json: serde_json::Value =
+                serde_json::from_str(&raw[raw.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+            json["id"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(id_of(&first), id_of(&again));
+        assert_eq!(state.db.list_meetings(10).unwrap().len(), 2);
+        assert!(state.db.claim_next_job().unwrap().is_some());
+        assert!(
+            state.db.claim_next_job().unwrap().is_none(),
+            "retry queued a second job"
+        );
+        // A different key is a different recording; a malformed key is refused.
+        let other = format!("{auth}{ct}Idempotency-Key: media:43\r\n");
+        let (_, third) = send(addr, "POST", "/api/upload", &other, &body).await;
+        assert_ne!(id_of(&third), id_of(&first));
+        let bad_key = format!("{auth}{ct}Idempotency-Key: has space\r\n");
+        assert_eq!(
+            send(addr, "POST", "/api/upload", &bad_key, &body).await.0,
+            400
+        );
+        // A retry racing its still-running original is told to come back, not duplicated.
+        let mut h = axum::http::HeaderMap::new();
+        h.insert("idempotency-key", "file:x.m4a:9".parse().unwrap());
+        let Ok(racing) = upload_id(&Caller::LocalOwner, &h) else {
+            panic!("valid key")
+        };
+        state.uploads_in_flight.lock().unwrap().insert(racing);
+        let owner_keyed = format!("{LOCAL}{ct}Idempotency-Key: file:x.m4a:9\r\n");
+        assert_eq!(
+            send(addr, "POST", "/api/upload", &owner_keyed, &body)
+                .await
+                .0,
+            409
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
