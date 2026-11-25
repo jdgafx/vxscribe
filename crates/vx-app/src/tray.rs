@@ -214,6 +214,8 @@ pub fn tray_status(
     } else {
         "auto-detect off, records only when you press Start (mic not in use)"
     };
+    let mut idle_body = idle.to_owned();
+    idle_body[..1].make_ascii_uppercase();
     let status = |title: String, body: String| TrayStatus {
         title: format!("VXScribe: {title}"),
         body,
@@ -245,7 +247,7 @@ pub fn tray_status(
         let why = m.error_message.clone().unwrap_or_default();
         return status(
             format!("needs attention: {}", clip(&why)),
-            format!("\"{}\". {idle}.", short_title(&m.title)),
+            format!("\"{}\". {idle_body}.", short_title(&m.title)),
         );
     }
     if let Some(m) = meetings.iter().find(|m| {
@@ -265,7 +267,7 @@ pub fn tray_status(
         };
         return status(
             format!("{doing} \"{}\" …", short_title(&m.title)),
-            format!("Mic not in use; {idle}."),
+            format!("{idle_body}."),
         );
     }
     match meetings
@@ -285,7 +287,7 @@ pub fn tray_status(
             status(
                 format!("needs attention: {}", clip(&why)),
                 format!(
-                    "\"{}\" ({}). Open the dashboard to retry or delete it. {idle}.",
+                    "\"{}\" ({}). Open the dashboard to retry or delete it. {idle_body}.",
                     short_title(&m.title),
                     at(&m.updated_at)
                 ),
@@ -293,7 +295,7 @@ pub fn tray_status(
         }
         Some(m) if m.drive_folder_url.is_some() => status(
             format!("last meeting saved to Drive at {}", at(&m.updated_at)),
-            format!("\"{}\". {idle}.", short_title(&m.title)),
+            format!("\"{}\". {idle_body}.", short_title(&m.title)),
         ),
         Some(m) => status(
             format!(
@@ -301,7 +303,7 @@ pub fn tray_status(
                 at(&m.updated_at)
             ),
             format!(
-                "\"{}\": {} {idle}.",
+                "\"{}\": {} {idle_body}.",
                 short_title(&m.title),
                 m.error_message.clone().unwrap_or_default()
             ),
