@@ -255,49 +255,50 @@ impl SecretStore {
         self.oauth_tokens.remove(account_id).is_some()
     }
 
-    /// Resolve a provider API key with automatic `Ctrl+G` Deepgram fallback.
+    /// Resolve a provider API key: `secrets.json` first, then the process env and shell
+    /// profile files (so `systemd --user`, which sources neither, still finds existing keys).
     pub fn resolve_provider_key(
         &self,
         vendor: ProviderVendor,
     ) -> Option<(String, SecretKeySource)> {
-        let env_name = match vendor {
-            ProviderVendor::Deepgram => "DEEPGRAM_API_KEY",
-            ProviderVendor::OpenRouter => "OPENROUTER_API_KEY",
-            ProviderVendor::OpenAi => "OPENAI_API_KEY",
-            ProviderVendor::Anthropic => "ANTHROPIC_API_KEY",
-            ProviderVendor::Groq => "GROQ_API_KEY",
-            ProviderVendor::AssemblyAi => "ASSEMBLYAI_API_KEY",
-            ProviderVendor::Gemini => "GEMINI_API_KEY",
-            ProviderVendor::ElevenLabs => "ELEVENLABS_API_KEY",
-            ProviderVendor::LocalWhisper | ProviderVendor::LocalCli => return None,
-        };
-
+        let env_name = provider_key_name(vendor)?;
         if let Some(v) = self.get_api_key(env_name) {
             return Some((v.to_string(), SecretKeySource::VxSecretStore));
         }
-        if vendor == ProviderVendor::Deepgram {
-            return discover_deepgram_api_key();
-        }
-        if let Ok(v) = std::env::var(env_name) {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                return Some((trimmed.to_string(), SecretKeySource::ProcessEnv));
-            }
-        }
-        None
+        discover_api_key(env_name)
     }
 }
 
-/// Auto-discover `DEEPGRAM_API_KEY` matching Chris's `Ctrl+G` voice tool
-/// (`/home/chris2/.local/bin/deepgram-codex-voice`, which reads `os.environ.get("DEEPGRAM_API_KEY")`).
+/// The `secrets.json` / environment variable name holding a vendor's API key
+/// (`None` for local providers that need no key).
+pub fn provider_key_name(vendor: ProviderVendor) -> Option<&'static str> {
+    Some(match vendor {
+        ProviderVendor::Deepgram => "DEEPGRAM_API_KEY",
+        ProviderVendor::OpenRouter => "OPENROUTER_API_KEY",
+        ProviderVendor::OpenAi => "OPENAI_API_KEY",
+        ProviderVendor::Anthropic => "ANTHROPIC_API_KEY",
+        ProviderVendor::Groq => "GROQ_API_KEY",
+        ProviderVendor::AssemblyAi => "ASSEMBLYAI_API_KEY",
+        ProviderVendor::Gemini => "GEMINI_API_KEY",
+        ProviderVendor::ElevenLabs => "ELEVENLABS_API_KEY",
+        ProviderVendor::LocalWhisper | ProviderVendor::LocalCli => return None,
+    })
+}
+
+pub fn discover_deepgram_api_key() -> Option<(String, SecretKeySource)> {
+    discover_api_key("DEEPGRAM_API_KEY")
+}
+
+/// Auto-discover an existing key such as `DEEPGRAM_API_KEY` (Chris's `Ctrl+G` voice tool reads
+/// it from the environment).
 ///
 /// Lookup order (read-only, never executes shell code, never logs the value):
-/// 1. Process environment variable `DEEPGRAM_API_KEY`.
-/// 2. User shell/systemd environment files where `DEEPGRAM_API_KEY` is exported
+/// 1. Process environment variable `env_name`.
+/// 2. User shell/systemd environment files where it is exported
 ///    (`~/.profile`, `~/.bashrc`, `~/.config/environment.d/*.conf`), enabling
 ///    automatic discovery even under `systemd --user` where `.bashrc`/`.profile` are not sourced.
-pub fn discover_deepgram_api_key() -> Option<(String, SecretKeySource)> {
-    if let Ok(val) = std::env::var("DEEPGRAM_API_KEY") {
+pub fn discover_api_key(env_name: &str) -> Option<(String, SecretKeySource)> {
+    if let Ok(val) = std::env::var(env_name) {
         let trimmed = val.trim();
         if !trimmed.is_empty() {
             return Some((trimmed.to_string(), SecretKeySource::ProcessEnv));
@@ -319,7 +320,7 @@ pub fn discover_deepgram_api_key() -> Option<(String, SecretKeySource)> {
     }
 
     for path in candidates {
-        if let Some(val) = parse_env_assignment_from_file(&path, "DEEPGRAM_API_KEY") {
+        if let Some(val) = parse_env_assignment_from_file(&path, env_name) {
             return Some((val, SecretKeySource::ShellProfileFile(path)));
         }
     }

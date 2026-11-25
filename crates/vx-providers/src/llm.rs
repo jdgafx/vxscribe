@@ -19,6 +19,7 @@ pub struct LlmRouter {
     vendor: ProviderVendor,
     default_model: String,
     client: Client,
+    api_key: Option<String>,
 }
 
 impl LlmRouter {
@@ -27,6 +28,20 @@ impl LlmRouter {
             vendor,
             default_model: default_model.into(),
             client: common::http_client(),
+            api_key: None,
+        }
+    }
+
+    /// Use this key instead of the saved one (Settings "Test" on a key not yet saved).
+    pub fn with_api_key(mut self, key: impl Into<String>) -> Self {
+        self.api_key = Some(key.into());
+        self
+    }
+
+    fn key(&self) -> VxResult<String> {
+        match &self.api_key {
+            Some(key) => Ok(key.clone()),
+            None => common::api_key(self.vendor),
         }
     }
 
@@ -41,6 +56,7 @@ impl LlmRouter {
             ProviderVendor::OpenAi => self.openai(request, model).await,
             ProviderVendor::Anthropic => self.anthropic(request, model).await,
             ProviderVendor::Gemini => self.gemini(request, model).await,
+            ProviderVendor::LocalCli => local_cli(request, model).await,
             _ => Err(VxError::Config(format!(
                 "{} does not provide chat completions",
                 self.vendor.as_str()
@@ -49,7 +65,7 @@ impl LlmRouter {
     }
 
     async fn openrouter(&self, request: LlmRequest, model: &str) -> VxResult<LlmResponse> {
-        let key = common::api_key(self.vendor)?;
+        let key = self.key()?;
         let mut body = openai_compatible_body(&request, model);
         if request.expect_json {
             body["response_format"] = json!({"type":"json_object"});
@@ -67,7 +83,7 @@ impl LlmRouter {
     }
 
     async fn openai(&self, request: LlmRequest, model: &str) -> VxResult<LlmResponse> {
-        let key = common::api_key(self.vendor)?;
+        let key = self.key()?;
         let mut body = openai_compatible_body(&request, model);
         if request.expect_json {
             body["response_format"] = json!({"type":"json_object"});
@@ -85,7 +101,7 @@ impl LlmRouter {
     }
 
     async fn anthropic(&self, request: LlmRequest, model: &str) -> VxResult<LlmResponse> {
-        let key = common::api_key(self.vendor)?;
+        let key = self.key()?;
         let mut system = request
             .messages
             .iter()
@@ -140,7 +156,7 @@ impl LlmRouter {
     }
 
     async fn gemini(&self, request: LlmRequest, model: &str) -> VxResult<LlmResponse> {
-        let key = common::api_key(self.vendor)?;
+        let key = self.key()?;
         let mut system_parts = Vec::new();
         let mut contents = Vec::new();
         for message in &request.messages {
@@ -191,6 +207,176 @@ impl LlmRouter {
         let value: Value = common::response_json(response, self.vendor).await?;
         parse_gemini_response(value, self.vendor, model)
     }
+}
+
+const CLI_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Fixed argv for the user's own plan CLIs (same flags as meeting-recorder's helper): tools off,
+/// no settings/session files, read-only sandbox. `model` is `claude`, `codex`, or `<cli>:<model>`.
+pub fn cli_argv(model: &str) -> VxResult<(&'static str, Vec<String>)> {
+    let (cli, sub) = model.split_once(':').unwrap_or((model, ""));
+    let ok = sub.is_empty()
+        || (sub.len() <= 80
+            && sub.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && sub
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._:/-".contains(c)));
+    if !ok {
+        return Err(VxError::InvalidInput(
+            "that CLI model name is not valid".into(),
+        ));
+    }
+    let strs = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let (bin, mut argv) = match cli {
+        "claude" => (
+            "claude",
+            strs(&[
+                "-p",
+                "--tools",
+                "",
+                "--setting-sources",
+                "",
+                "--disable-slash-commands",
+                "--strict-mcp-config",
+                "--no-session-persistence",
+            ]),
+        ),
+        "codex" => (
+            "codex",
+            strs(&[
+                "exec",
+                "-s",
+                "read-only",
+                "--skip-git-repo-check",
+                "--ephemeral",
+                "--ignore-user-config",
+                "--ignore-rules",
+                "--color",
+                "never",
+            ]),
+        ),
+        _ => {
+            return Err(VxError::InvalidInput(
+                "local CLI model must be claude or codex (optionally claude:<model>)".into(),
+            ));
+        }
+    };
+    if !sub.is_empty() {
+        argv.extend([
+            if bin == "claude" { "--model" } else { "-m" }.to_string(),
+            sub.to_string(),
+        ]);
+    }
+    if bin == "codex" {
+        argv.push("-".into()); // prompt on stdin
+    }
+    Ok((bin, argv))
+}
+
+/// `systemd --user` has a thin PATH, so also look where these CLIs install themselves.
+pub fn find_cli(bin: &str) -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .chain(home.iter().flat_map(|h| {
+            [
+                h.join(".local/bin"),
+                h.join(".bun/bin"),
+                h.join(".npm-global/bin"),
+            ]
+        }))
+        .chain([std::path::PathBuf::from("/usr/local/bin")])
+        .map(|d| d.join(bin))
+        .find(|p| p.is_file())
+}
+
+async fn local_cli(request: LlmRequest, model: &str) -> VxResult<LlmResponse> {
+    let (bin, argv) = cli_argv(model)?;
+    let path = find_cli(bin).ok_or_else(|| {
+        VxError::Config(format!("the {bin} command was not found on this computer"))
+    })?;
+    let mut prompt = request
+        .messages
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if request.expect_json {
+        prompt.push_str("\n\nReturn only a valid JSON object, without markdown fences or prose.");
+    }
+    let content = run_cli(&path, &argv, &prompt).await?;
+    Ok(LlmResponse {
+        provider: ProviderVendor::LocalCli,
+        model_id: model.to_owned(),
+        content,
+        input_tokens: None,
+        output_tokens: None,
+    })
+}
+
+/// No shell, empty temp cwd, and every secret-looking variable removed: the plan login lives in
+/// the CLI's own files, and the CLI must not see our provider keys.
+async fn run_cli(path: &std::path::Path, argv: &[String], prompt: &str) -> VxResult<String> {
+    use tokio::io::AsyncWriteExt;
+    let fail = |detail: String| VxError::Provider {
+        provider: ProviderVendor::LocalCli.as_str().to_owned(),
+        detail,
+    };
+    let cwd = std::env::temp_dir().join(format!(
+        "vx-notes-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    std::fs::create_dir_all(&cwd)?;
+    let secret = |k: &str| {
+        let up = k.to_ascii_uppercase();
+        ["KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL"]
+            .iter()
+            .any(|w| up.contains(w))
+    };
+    let spawned = tokio::process::Command::new(path)
+        .args(argv)
+        .current_dir(&cwd)
+        .env_clear()
+        .envs(std::env::vars().filter(|(k, _)| !secret(k)))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn();
+    let result = async {
+        let mut child = spawned.map_err(|e| fail(format!("could not start the CLI: {e}")))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(prompt.as_bytes()).await;
+        }
+        let out = tokio::time::timeout(CLI_TIMEOUT, child.wait_with_output())
+            .await
+            .map_err(|_| fail("the CLI took longer than 5 minutes and was stopped".into()))?
+            .map_err(|e| fail(format!("the CLI failed: {e}")))?;
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let tail: String = err
+                .trim()
+                .chars()
+                .rev()
+                .take(300)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            return Err(fail(format!("the CLI stopped with an error: {tail}")));
+        }
+        if text.is_empty() {
+            return Err(fail("the CLI sent back nothing".into()));
+        }
+        Ok(text)
+    }
+    .await;
+    let _ = std::fs::remove_dir_all(&cwd);
+    result
 }
 
 #[async_trait]
@@ -443,5 +629,39 @@ mod tests {
     #[test]
     fn path_model_is_safely_encoded_for_gemini_endpoint() {
         assert_eq!(encode_path_component("models/foo"), "models%2Ffoo");
+    }
+
+    #[test]
+    fn cli_models_map_to_fixed_argv() {
+        let (bin, argv) = cli_argv("claude").unwrap();
+        assert_eq!(bin, "claude");
+        assert!(argv.contains(&"--tools".to_string()) && !argv.contains(&"--model".to_string()));
+        let (bin, argv) = cli_argv("codex:gpt-5").unwrap();
+        assert_eq!(bin, "codex");
+        assert_eq!(argv[argv.len() - 3..], ["-m", "gpt-5", "-"]);
+        assert!(cli_argv("bash").is_err());
+        assert!(cli_argv("claude:--dangerously-skip-permissions").is_err());
+        assert!(cli_argv("claude:a b").is_err());
+    }
+
+    #[tokio::test]
+    async fn cli_gets_prompt_on_stdin_without_secrets_in_env() {
+        let dir = std::env::temp_dir().join(format!("vx-cli-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-cli");
+        // Echo stdin, then list env names that look secret (there must be none).
+        std::fs::write(
+            &script,
+            "#!/bin/sh\ncat\nenv | cut -d= -f1 | grep -iE 'KEY|TOKEN|SECRET' || true\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = run_cli(&script, &[], "hello notes").await.unwrap();
+        assert_eq!(out, "hello notes");
+        std::fs::write(&script, "#!/bin/sh\necho boom >&2\nexit 3\n").unwrap();
+        let err = run_cli(&script, &[], "x").await.unwrap_err().to_string();
+        assert!(err.contains("boom"), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -17,11 +17,11 @@ use uuid::Uuid;
 use vx_audio::PulseRuntimeProbe;
 use vx_core::{
     AppConfig, AudioCapturer, AudioFormat, Database, MeetingRecord, MeetingStatus, SecretStore,
-    VxError, XdgPaths, discover_deepgram_api_key,
+    VxError, XdgPaths,
 };
 
 use crate::auth::{Caller, require_caller};
-use crate::{pairing, recording};
+use crate::{pairing, recording, settings};
 
 #[derive(RustEmbed)]
 #[folder = "../../ui/"]
@@ -35,6 +35,13 @@ pub struct AppState {
     pub capturer: Arc<dyn AudioCapturer>,
     /// Serializes start/stop so two clicks (UI + tray) cannot race the capturer.
     pub record_lock: tokio::sync::Mutex<()>,
+    /// Last Settings "Test" result per provider and capability (memory only; never holds keys).
+    pub provider_tests: std::sync::Mutex<
+        std::collections::HashMap<
+            (vx_core::ProviderVendor, vx_core::ModelCapability),
+            serde_json::Value,
+        >,
+    >,
 }
 
 impl AppState {
@@ -52,6 +59,7 @@ impl AppState {
             db,
             capturer,
             record_lock: tokio::sync::Mutex::new(()),
+            provider_tests: Default::default(),
         }
     }
 }
@@ -98,7 +106,7 @@ impl IntoResponse for ApiError {
     }
 }
 
-type ApiResult<T> = Result<T, ApiError>;
+pub(crate) type ApiResult<T> = Result<T, ApiError>;
 
 /// Phone call/voice recordings are small; 1 GiB leaves room for long meetings.
 const MAX_UPLOAD_BYTES: usize = 1 << 30;
@@ -121,6 +129,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/accounts", get(list_accounts_handler))
         .route("/api/accounts/connect", post(connect_account_handler))
         .route(
+            "/api/settings",
+            get(settings::get_settings).post(settings::update_settings),
+        )
+        .route(
+            "/api/providers/key",
+            post(settings::save_key).delete(settings::remove_key),
+        )
+        .route("/api/providers/test", post(settings::test_provider))
+        .route(
             "/api/upload",
             post(upload_handler).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
         )
@@ -137,7 +154,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-fn require_local_owner(caller: &Caller) -> ApiResult<()> {
+pub(crate) fn require_local_owner(caller: &Caller) -> ApiResult<()> {
     match caller {
         Caller::LocalOwner => Ok(()),
         Caller::Device(_) => Err(ApiError::Forbidden(
@@ -151,13 +168,16 @@ async fn health_handler(
     Extension(caller): Extension<Caller>,
 ) -> impl IntoResponse {
     let active_session = state.capturer.active_session().await;
-    let deepgram_ready = state
-        .secrets
+    let secrets = state.secrets.read().map(|s| s.clone()).unwrap_or_default();
+    let deepgram_ready = secrets
+        .resolve_provider_key(vx_core::ProviderVendor::Deepgram)
+        .is_some();
+    let stt_vendor = state
+        .config
         .read()
-        .ok()
-        .and_then(|s| s.resolve_provider_key(vx_core::ProviderVendor::Deepgram))
-        .is_some()
-        || discover_deepgram_api_key().is_some();
+        .map(|c| c.default_stt_vendor)
+        .unwrap_or(vx_core::ProviderVendor::Deepgram);
+    let stt_ready = secrets.resolve_provider_key(stt_vendor).is_some();
 
     Json(json!({
         "status": "ok",
@@ -166,6 +186,8 @@ async fn health_handler(
         "recording_active": active_session.is_some(),
         "active_session_id": active_session,
         "deepgram_key_ready": deepgram_ready,
+        "stt_vendor": stt_vendor,
+        "stt_key_ready": stt_ready,
         "audio_runtime": PulseRuntimeProbe::probe(),
     }))
 }
@@ -666,6 +688,183 @@ mod tests {
             .unwrap()
             .expect("transcribe job queued");
         assert_eq!(job.meeting_id, Some(m.id));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn settings_save_keys_masked_and_switch_defaults() {
+        let (addr, state, root) = spawn_app().await;
+        let json_ct = "Content-Type: application/json\r\n";
+        let local = format!("{LOCAL}{json_ct}");
+
+        let (status, body) = send(addr, "GET", "/api/settings", LOCAL, b"").await;
+        assert_eq!(status, 200);
+        assert!(body.contains("\"first_run\":true"), "{body}");
+        assert!(body.contains("\"vendor\":\"local_whisper\""), "{body}");
+
+        // An existing OAuth token must survive a key save (both live in secrets.json).
+        let mut store = SecretStore::default();
+        store.set_oauth_token(
+            "acct-1",
+            vx_core::config::OAuthTokenRecord {
+                access_token: "ya29.oauth".into(),
+                refresh_token: Some("1//refresh".into()),
+                token_type: "Bearer".into(),
+                scope: None,
+                expires_at: None,
+                client_id: None,
+            },
+        );
+        store.save(&state.paths).unwrap();
+
+        let secret = "aai_test_key_1234567890";
+        let req = format!(r#"{{"vendor":"assembly_ai","api_key":"  {secret} "}}"#);
+        let (status, body) = send(addr, "POST", "/api/providers/key", &local, req.as_bytes()).await;
+        assert_eq!(status, 200);
+        assert!(!body.contains(secret), "response leaked the key");
+        assert!(body.contains("••••7890") && body.contains("\"source\":\"saved\""));
+        let saved = SecretStore::load(&state.paths).unwrap();
+        assert!(
+            saved.get_api_key("ASSEMBLYAI_API_KEY") == Some(secret),
+            "key not trimmed+saved"
+        );
+        assert!(
+            saved.get_oauth_token("acct-1").is_some(),
+            "OAuth token was lost"
+        );
+        assert!(
+            state
+                .secrets
+                .read()
+                .unwrap()
+                .get_api_key("ASSEMBLYAI_API_KEY")
+                .is_some()
+        );
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&state.paths.secrets_file)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let (_, body) = send(addr, "GET", "/api/settings", LOCAL, b"").await;
+        assert!(!body.contains(secret));
+
+        let (status, _) = send(
+            addr,
+            "DELETE",
+            "/api/providers/key",
+            &local,
+            br#"{"vendor":"assembly_ai"}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(
+            SecretStore::load(&state.paths)
+                .unwrap()
+                .get_api_key("ASSEMBLYAI_API_KEY")
+                .is_none()
+        );
+
+        for bad in [
+            r#"{"vendor":"assembly_ai","api_key":"two words"}"#,
+            r#"{"vendor":"local_cli","api_key":"abcdefghijklmnop"}"#,
+        ] {
+            assert_eq!(
+                send(addr, "POST", "/api/providers/key", &local, bad.as_bytes())
+                    .await
+                    .0,
+                400,
+                "{bad}"
+            );
+        }
+
+        // A CLI override (`--bind`) lives in memory only and must not be written to config.json.
+        state.config.write().unwrap().bind_addr = "0.0.0.0:9".into();
+        let update = br#"{"stt":{"vendor":"groq","model":"whisper-large-v3-turbo"},
+            "llm":{"vendor":"local_cli","model":"codex"},"default_profile":"personal",
+            "work_domains":[" @Example.COM ",""]}"#;
+        let (status, body) = send(addr, "POST", "/api/settings", &local, update).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"first_run\":false"));
+        let disk = AppConfig::load_or_default(&state.paths).unwrap();
+        assert_eq!(disk.default_stt_vendor, vx_core::ProviderVendor::Groq);
+        assert_eq!(disk.default_llm_model, "codex");
+        assert_eq!(disk.work_domains, ["example.com"]);
+        assert_eq!(disk.bind_addr, AppConfig::default().bind_addr);
+        let live = state.config.read().unwrap().clone();
+        assert_eq!(live.default_stt_vendor, vx_core::ProviderVendor::Groq);
+        assert_eq!(live.default_profile, vx_core::AccountProfile::Personal);
+        assert_eq!(live.bind_addr, "0.0.0.0:9");
+
+        for bad in [
+            &br#"{"stt":{"vendor":"eleven_labs","model":"x"}}"#[..],
+            br#"{"stt":{"vendor":"local_whisper","model":"large-v3-turbo"}}"#,
+            br#"{"llm":{"vendor":"local_cli","model":"bash"}}"#,
+            br#"{"llm":{"vendor":"open_router","model":"  "}}"#,
+            br#"{"work_domains":["not a domain"]}"#,
+        ] {
+            let (status, body) = send(addr, "POST", "/api/settings", &local, bad).await;
+            assert_eq!(status, 400, "{body}");
+        }
+        assert_eq!(
+            state.config.read().unwrap().default_stt_vendor,
+            vx_core::ProviderVendor::Groq
+        );
+
+        // Rejected before any network call.
+        for bad in [
+            &br#"{"capability":"llm","vendor":"deepgram"}"#[..],
+            br#"{"capability":"stt","vendor":"deepgram","api_key":"has space"}"#,
+            br#"{"capability":"stt","vendor":"local_whisper"}"#,
+        ] {
+            assert_eq!(
+                send(addr, "POST", "/api/providers/test", &local, bad)
+                    .await
+                    .0,
+                400
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn paired_phone_cannot_see_or_change_provider_settings() {
+        let (addr, state, root) = spawn_app().await;
+        let bundle =
+            pairing::issue_device_pairing(&state.db, "P", "android", "http://100.1.1.1:47821")
+                .unwrap();
+        let data = bundle
+            .pairing_uri
+            .strip_prefix("vxscribe://pair?data=")
+            .unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(data).unwrap()).unwrap();
+        let auth = format!(
+            "{REMOTE}Authorization: Bearer {}\r\nContent-Type: application/json\r\n",
+            payload["token"].as_str().unwrap()
+        );
+        let key = br#"{"vendor":"deepgram","api_key":"abcdefghijklmnop"}"#;
+        for (method, path, body) in [
+            ("GET", "/api/settings", &b""[..]),
+            (
+                "POST",
+                "/api/settings",
+                br#"{"default_profile":"personal"}"#,
+            ),
+            ("POST", "/api/providers/key", key),
+            ("DELETE", "/api/providers/key", br#"{"vendor":"deepgram"}"#),
+            (
+                "POST",
+                "/api/providers/test",
+                br#"{"capability":"stt","vendor":"deepgram"}"#,
+            ),
+        ] {
+            assert_eq!(
+                send(addr, method, path, &auth, body).await.0,
+                403,
+                "{method} {path}"
+            );
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 }

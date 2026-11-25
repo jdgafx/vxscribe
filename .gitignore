@@ -20,3 +20,5 @@ android/.gradle/
 android/local.properties
 android/app/build/
 android/build/
+# Bundled 3 s speech clip for the Settings "Test" button (not a recording).
+!crates/vx-app/assets/provider-test.flac

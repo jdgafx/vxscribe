@@ -24,11 +24,33 @@ struct TranscribePayload {
 
 pub struct Pipeline {
     pub state: Arc<AppState>,
-    pub stt: Arc<dyn SttProvider>,
-    pub llm: Arc<dyn LlmProvider>,
+    /// Fixed providers (tests). `None` builds one from the current config for every job, so a
+    /// new default chosen in Settings applies to the next recording without a restart.
+    pub stt: Option<Arc<dyn SttProvider>>,
+    pub llm: Option<Arc<dyn LlmProvider>>,
 }
 
 impl Pipeline {
+    pub fn stt(&self) -> Arc<dyn SttProvider> {
+        self.stt.clone().unwrap_or_else(|| {
+            let c = self.state.config.read().unwrap();
+            Arc::new(vx_providers::SttRouter::new(
+                c.default_stt_vendor,
+                c.default_stt_model.clone(),
+            ))
+        })
+    }
+
+    pub fn llm(&self) -> Arc<dyn LlmProvider> {
+        self.llm.clone().unwrap_or_else(|| {
+            let c = self.state.config.read().unwrap();
+            Arc::new(vx_providers::LlmRouter::new(
+                c.default_llm_vendor,
+                c.default_llm_model.clone(),
+            ))
+        })
+    }
+
     /// Local finished meetings, mirroring the Drive root (`<root>/<meeting>/...`, `INDEX.md`).
     pub fn meetings_root(&self) -> std::path::PathBuf {
         self.state.paths.data_dir.join("meetings")
@@ -125,7 +147,7 @@ impl Pipeline {
             .unwrap_or(ChannelLayout::MonoExternal);
         self.save(&mut meeting, MeetingStatus::Transcribing)?;
         let mut transcript = self
-            .stt
+            .stt()
             .transcribe(SttRequest {
                 audio_path,
                 format,
@@ -163,7 +185,7 @@ impl Pipeline {
             ));
         }
         let notes = self
-            .llm
+            .llm()
             .generate_meeting_notes(&transcript, None, None)
             .await?;
         let bundle = PublishBundle {
@@ -311,8 +333,8 @@ mod tests {
         let meeting = recording::stop_recording(&state).await.unwrap();
         let pipeline = Pipeline {
             state: state.clone(),
-            stt: Arc::new(FakeStt),
-            llm: Arc::new(FakeLlm),
+            stt: Some(Arc::new(FakeStt)),
+            llm: Some(Arc::new(FakeLlm)),
         };
         assert!(pipeline.run_next().await.unwrap()); // transcribe
         assert!(pipeline.run_next().await.unwrap()); // summarize
@@ -367,8 +389,8 @@ mod tests {
         let meeting = recording::stop_recording(&state).await.unwrap();
         let pipeline = Pipeline {
             state: state.clone(),
-            stt: Arc::new(DownStt),
-            llm: Arc::new(FakeLlm),
+            stt: Some(Arc::new(DownStt)),
+            llm: Some(Arc::new(FakeLlm)),
         };
         assert!(pipeline.run_next().await.unwrap());
         let m = state.db.get_meeting(meeting.id).unwrap().unwrap();
@@ -401,13 +423,42 @@ mod tests {
         recording::enqueue_transcribe(&state.db, id, ChannelLayout::MonoExternal).unwrap();
         let pipeline = Pipeline {
             state: state.clone(),
-            stt: Arc::new(FakeStt),
-            llm: Arc::new(FakeLlm),
+            stt: Some(Arc::new(FakeStt)),
+            llm: Some(Arc::new(FakeLlm)),
         };
         assert!(pipeline.run_next().await.unwrap());
         let failed = state.db.get_meeting(id).unwrap().unwrap();
         assert_eq!(failed.status, MeetingStatus::Failed);
         assert!(failed.error_message.is_some());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn next_job_uses_the_default_saved_in_settings() {
+        let (state, root) = test_support::test_state();
+        let pipeline = Pipeline {
+            state: state.clone(),
+            stt: None,
+            llm: None,
+        };
+        assert_eq!(pipeline.stt().vendor(), ProviderVendor::Deepgram);
+        {
+            let mut c = state.config.write().unwrap();
+            c.default_stt_vendor = ProviderVendor::Groq;
+            c.default_stt_model = "whisper-large-v3-turbo".into();
+            c.default_llm_vendor = ProviderVendor::LocalCli;
+            c.default_llm_model = "claude".into();
+        }
+        let stt = pipeline.stt();
+        assert_eq!(
+            (stt.vendor(), stt.default_model()),
+            (ProviderVendor::Groq, "whisper-large-v3-turbo")
+        );
+        let llm = pipeline.llm();
+        assert_eq!(
+            (llm.vendor(), llm.default_model()),
+            (ProviderVendor::LocalCli, "claude")
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }

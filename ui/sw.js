@@ -1,7 +1,7 @@
 // Network-first: the daemon ships the UI inside its binary, so a fresh copy is always
 // preferred; the cache only keeps the shell usable when the desktop is unreachable.
-const CACHE_NAME = "vxscribe-shell-v2";
-const SHELL_ASSETS = ["/", "/styles.css", "/app.js", "/manifest.webmanifest", "/icon.svg"];
+const CACHE_NAME = "vxscribe-shell-v3";
+const SHELL_ASSETS = ["/", "/styles.css", "/app.js", "/settings.js", "/manifest.webmanifest", "/icon.svg"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL_ASSETS)));

@@ -10,7 +10,10 @@ pub mod traits;
 pub mod types;
 
 pub use bleed::dedupe_mic_bleed;
-pub use config::{AppConfig, SecretKeySource, SecretStore, XdgPaths, discover_deepgram_api_key};
+pub use config::{
+    AppConfig, SecretKeySource, SecretStore, XdgPaths, discover_api_key, discover_deepgram_api_key,
+    provider_key_name,
+};
 pub use db::Database;
 pub use error::{VxError, VxResult};
 pub use traits::{

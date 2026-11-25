@@ -18,7 +18,7 @@ use crate::server::AppState;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(12 * 60 * 60);
 
 /// Serializes load -> modify -> save of `secrets.json` across concurrent sign-ins.
-static SECRETS_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static SECRETS_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// OAuth client for `provider` ("google" | "microsoft"), read from `secrets.json` at request
 /// time (so a client saved after start works), falling back to the process env.

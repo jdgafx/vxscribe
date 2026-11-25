@@ -12,9 +12,14 @@
   <body>
     <header class="topbar">
       <h1>Universal VXScribe</h1>
+      <nav class="topnav" id="owner-nav" aria-label="Main">
+        <button type="button" class="btn ghost" id="nav-home" aria-current="page">Recorder</button>
+        <button type="button" class="btn ghost" id="nav-settings">Settings</button>
+        <button type="button" class="btn" id="btn-run-setup">Run setup</button>
+      </nav>
       <span id="status-badge" class="badge">Connecting…</span>
     </header>
-    <main class="grid">
+    <main class="grid" id="view-home">
       <section class="card" id="recorder-panel">
         <h2>Passive Recorder</h2>
         <p class="muted">Zero-bot capture (L=Mic, R=Speaker Monitor). Compatible with audio-guard.</p>
@@ -39,10 +44,9 @@
       </section>
 
       <section class="card" id="providers-panel">
-        <h2>AI Providers &amp; Live Models</h2>
-        <p class="muted">Default: Deepgram Nova-3 + OpenRouter. Refresh pulls live /models APIs.</p>
-        <button id="btn-refresh-models" class="btn">Refresh to Newest</button>
-        <pre id="models-output" class="output"></pre>
+        <h2>AI Providers</h2>
+        <p id="providers-summary" class="muted">Loading…</p>
+        <button type="button" id="btn-open-settings" class="btn">Open Settings › Providers</button>
       </section>
 
       <section class="card" id="accounts-panel">
@@ -71,6 +75,38 @@
         <ul id="meetings-list" class="list"></ul>
       </section>
     </main>
+
+    <main class="settings" id="view-settings" hidden>
+      <section class="card">
+        <h2>Defaults</h2>
+        <p class="muted">Used for the next recording. No restart needed.</p>
+        <div id="defaults-form" class="defaults"></div>
+        <div class="controls">
+          <button type="button" id="btn-refresh-models" class="btn">Refresh to Newest</button>
+          <span id="refresh-status" class="muted" role="status"></span>
+        </div>
+      </section>
+      <section class="card">
+        <h2>Providers</h2>
+        <p class="muted">Keys are saved only in <code>secrets.json</code> on this computer (owner-only file). A saved key is never shown again; you see its last 4 characters.</p>
+        <div id="providers-list" class="providers"></div>
+      </section>
+    </main>
+
+    <dialog id="wizard" aria-labelledby="wizard-title">
+      <div class="wizard-head">
+        <p id="wizard-step" class="muted"></p>
+        <h2 id="wizard-title"></h2>
+      </div>
+      <div id="wizard-body"></div>
+      <div class="wizard-actions">
+        <button type="button" class="btn ghost" id="wizard-close">Close</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn" id="wizard-back">Back</button>
+        <button type="button" class="btn primary" id="wizard-next">Next</button>
+      </div>
+    </dialog>
     <script src="/app.js" defer></script>
+    <script src="/settings.js" defer></script>
   </body>
 </html>

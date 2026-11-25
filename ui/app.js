@@ -22,7 +22,7 @@ async function loadHealth() {
   const badge = $("status-badge");
   try {
     const data = await api("/api/health");
-    badge.textContent = data.deepgram_key_ready ? "Ready · Deepgram OK" : "Ready · Set API Key";
+    badge.textContent = data.stt_key_ready ? "Ready" : "Set up a speech-to-text key";
     setRecording(data.recording_active);
   } catch (err) {
     badge.textContent = token || location.hostname.match(/^(127\.|localhost$|\[::1\]$)/)
@@ -94,16 +94,6 @@ function connectMeters() {
 $("btn-record").addEventListener("click", () => recordAction("/api/record/start"));
 $("btn-stop").addEventListener("click", () => recordAction("/api/record/stop"));
 
-$("btn-refresh-models").addEventListener("click", async () => {
-  const out = $("models-output");
-  out.textContent = "Refreshing live model catalogs…";
-  try {
-    out.textContent = JSON.stringify(await api("/api/models/refresh", { method: "POST" }), null, 2);
-  } catch (err) {
-    out.textContent = err.message;
-  }
-});
-
 $("btn-pair-qr").addEventListener("click", async () => {
   const box = $("qr-container");
   try {
@@ -134,43 +124,49 @@ async function loadAccounts() {
 // Consent pages we are willing to open; anything else from the API is shown, not followed.
 const CONSENT_HOSTS = ["accounts.google.com", "login.microsoftonline.com"];
 
-for (const id of ["btn-connect-google", "btn-connect-microsoft"]) {
-  $(id).addEventListener("click", async (event) => {
-    const status = $("accounts-status");
-    // Open the tab inside the click so popup blockers allow it; point it at consent below.
-    const tab = window.open("about:blank", "_blank");
-    status.textContent = "Starting sign-in…";
-    try {
-      const { auth_url } = await api("/api/accounts/connect", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ provider: event.currentTarget.dataset.provider }),
-      });
-      if (!CONSENT_HOSTS.includes(new URL(auth_url).hostname)) throw new Error("unexpected sign-in URL");
-      if (tab) {
-        tab.opener = null;
-        tab.location.href = auth_url;
-        status.textContent = "Finish signing in in the new tab, then come back here.";
-      } else {
-        status.replaceChildren("Popup blocked: ");
-        const link = document.createElement("a");
-        link.href = auth_url;
-        link.target = "_blank";
-        link.rel = "noopener";
-        link.textContent = "open the sign-in page";
-        status.append(link);
-      }
-    } catch (err) {
-      tab?.close();
-      status.textContent = err.message;
+// Shared with the setup wizard (settings.js).
+async function connectAccount(provider, status) {
+  // Open the tab inside the click so popup blockers allow it; point it at consent below.
+  const tab = window.open("about:blank", "_blank");
+  status.textContent = "Starting sign-in…";
+  try {
+    const { auth_url } = await api("/api/accounts/connect", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ provider }),
+    });
+    if (!CONSENT_HOSTS.includes(new URL(auth_url).hostname)) throw new Error("unexpected sign-in URL");
+    if (tab) {
+      tab.opener = null;
+      tab.location.href = auth_url;
+      status.textContent = "Finish signing in in the new tab, then come back here.";
+    } else {
+      status.replaceChildren("Popup blocked: ");
+      const link = document.createElement("a");
+      link.href = auth_url;
+      link.target = "_blank";
+      link.rel = "noopener";
+      link.textContent = "open the sign-in page";
+      status.append(link);
     }
-  });
+  } catch (err) {
+    tab?.close();
+    status.textContent = err.message;
+  }
+}
+
+for (const id of ["btn-connect-google", "btn-connect-microsoft"]) {
+  $(id).addEventListener("click", (event) =>
+    connectAccount(event.currentTarget.dataset.provider, $("accounts-status"))
+  );
 }
 
 if (android) {
   // A phone cannot mint pairing codes or sign in cloud accounts; it records natively instead.
   $("pairing-panel").hidden = true;
   $("accounts-panel").hidden = true;
+  $("providers-panel").hidden = true;
+  $("owner-nav").hidden = true;
   $("phone-panel").hidden = false;
   $("btn-phone-record").addEventListener("click", () => android.startRecording());
   $("btn-phone-stop").addEventListener("click", () => android.stopRecording());

@@ -1,0 +1,425 @@
+// Settings › Providers and the first-run setup wizard (desktop owner only).
+// Uses `api`, `$`, `android`, `connectAccount` from app.js. Every API string goes in via textContent.
+
+const CAPS = { stt: "Speech-to-text", llm: "Meeting notes", tts: "Voice" };
+let settings = null;
+let catalog = [];
+
+function el(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === "class") node.className = v;
+    else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else if (v !== undefined && v !== null && v !== false) node.setAttribute(k, v === true ? "" : v);
+  }
+  node.append(...children.filter((c) => c !== null && c !== undefined));
+  return node;
+}
+
+const jsonPost = (path, body, method = "POST") =>
+  api(path, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+
+async function loadSettings() {
+  settings = await api("/api/settings");
+  return settings;
+}
+
+async function loadCatalog() {
+  try {
+    catalog = await api("/api/models");
+  } catch {
+    catalog = [];
+  }
+}
+
+const provider = (vendor) => settings.providers.find((p) => p.vendor === vendor);
+const label = (vendor) => provider(vendor)?.label || vendor;
+
+function keyLine(p) {
+  const k = p.key;
+  if (p.vendor === "local_cli") return k.configured ? `Found: ${k.detail}` : "Neither claude nor codex was found";
+  if (!p.needs_key) return "No key needed";
+  if (!k.configured) return "No key yet";
+  if (k.source === "saved") return `Key saved ${k.masked}`;
+  if (k.source === "detected") return `Found in ${k.path} ${k.masked}`;
+  return `From the environment ${k.masked}`;
+}
+
+function testLine(result) {
+  if (!result) return null;
+  return el("span", { class: result.ok ? "pill ok" : "pill bad" },
+    `${result.ok ? "Test passed" : "Test failed"} · ${result.message}`);
+}
+
+function statusPill(p) {
+  if (p.unavailable) return el("span", { class: "pill" }, "Not available");
+  const tests = Object.values(p.tests || {});
+  if (tests.some((t) => !t.ok)) return el("span", { class: "pill bad" }, "Test failed");
+  if (tests.some((t) => t.ok)) return el("span", { class: "pill ok" }, "Test passed");
+  if (p.key.configured) return el("span", { class: "pill" }, p.needs_key ? "Key set" : "Ready");
+  return el("span", { class: "pill warn" }, p.needs_key ? "Key missing" : "Not found");
+}
+
+function modelsFor(vendor, cap) {
+  return catalog.filter((m) => m.vendor === vendor && m.capability === cap)
+    .sort((a, b) => (b.is_recommended_newest - a.is_recommended_newest) || a.model_id.localeCompare(b.model_id));
+}
+
+let listSeq = 0;
+function modelInput(vendor, cap, value, onChange) {
+  const id = `models-${++listSeq}`;
+  const list = el("datalist", { id });
+  const fill = () => list.replaceChildren(...modelsFor(vendor, cap).map((m) =>
+    el("option", { value: m.model_id }, m.is_recommended_newest ? "newest" : null)));
+  fill();
+  if (vendor === "local_cli") list.replaceChildren(el("option", { value: "claude" }), el("option", { value: "codex" }));
+  const input = el("input", { type: "text", class: "input", list: id, value, "aria-label": `${CAPS[cap]} model`,
+    spellcheck: "false", autocomplete: "off", oninput: (e) => onChange?.(e.target.value.trim()) });
+  input.refill = fill;
+  return el("span", { class: "model-field" }, input, list);
+}
+
+// Key box with Test (and Save/Remove in Settings). A typed key is tested as-is and saved only if it passes.
+function keyBox(p, cap, { getModel, manage = false, testOnly = false, onChange } = {}) {
+  const line = el("p", { class: "muted key-line" }, keyLine(p));
+  const result = el("p", { class: "test-result", role: "status" }, testLine(p.tests?.[cap]));
+  const box = el("div", { class: "key-box" }, testOnly ? null : line);
+  let input = null;
+  if (p.needs_key && !testOnly) {
+    input = el("input", { type: "password", class: "input", autocomplete: "off", spellcheck: "false",
+      placeholder: p.key.configured ? "Paste a new key to replace it" : `Paste your ${p.label} API key`,
+      "aria-label": `${p.label} API key` });
+    box.append(input);
+  }
+  const refresh = async (data) => {
+    settings = data || (await loadSettings());
+    const fresh = provider(p.vendor);
+    Object.assign(p, fresh);
+    line.textContent = keyLine(fresh);
+    onChange?.();
+  };
+  const buttons = el("div", { class: "controls" });
+  const test = el("button", { type: "button", class: "btn primary" }, "Test");
+  test.addEventListener("click", async () => {
+    test.disabled = true;
+    result.replaceChildren(el("span", { class: "pill" }, "Testing with a real tiny request…"));
+    try {
+      const body = { capability: cap, vendor: p.vendor, model: getModel?.() || null };
+      if (input?.value.trim()) body.api_key = input.value.trim();
+      const r = await jsonPost("/api/providers/test", body);
+      if (r.ok && input) input.value = "";
+      box.failedKey = r.ok ? null : body.api_key;
+      result.replaceChildren(testLine(r), r.ok && body.api_key ? " Key saved." : "");
+      await refresh();
+    } catch (err) {
+      result.replaceChildren(el("span", { class: "pill bad" }, err.message));
+    } finally {
+      test.disabled = false;
+    }
+  });
+  if (!p.unavailable) buttons.append(test);
+  if (manage && p.needs_key) {
+    const save = el("button", { type: "button", class: "btn" }, "Save key");
+    save.addEventListener("click", async () => {
+      if (!input.value.trim()) return input.focus();
+      try {
+        const data = await jsonPost("/api/providers/key", { vendor: p.vendor, api_key: input.value.trim() });
+        input.value = "";
+        result.replaceChildren(el("span", { class: "pill" }, "Key saved (not tested yet)"));
+        await refresh(data);
+      } catch (err) {
+        result.replaceChildren(el("span", { class: "pill bad" }, err.message));
+      }
+    });
+    const remove = el("button", { type: "button", class: "btn ghost" }, "Remove key");
+    remove.addEventListener("click", async () => {
+      try {
+        const data = await jsonPost("/api/providers/key", { vendor: p.vendor }, "DELETE");
+        await refresh(data);
+        const k = provider(p.vendor).key;
+        result.replaceChildren(el("span", { class: "pill" }, k.configured
+          ? `Removed from secrets.json, but a key is still found ${k.path ? `in ${k.path}` : "in the environment"}. Remove it there to stop using it.`
+          : "Key removed."));
+      } catch (err) {
+        result.replaceChildren(el("span", { class: "pill bad" }, err.message));
+      }
+    });
+    buttons.append(save, remove);
+  }
+  box.append(buttons, result);
+  box.saveTyped = async () => {
+    // Skip a key whose Test just failed: the server never saved it, and Next must not either.
+    if (!input?.value.trim() || input.value.trim() === box.failedKey) return;
+    await jsonPost("/api/providers/key", { vendor: p.vendor, api_key: input.value.trim() });
+    input.value = "";
+  };
+  return box;
+}
+
+// ---------- Settings page ----------
+
+function renderDefaults() {
+  const form = $("defaults-form");
+  form.replaceChildren(...Object.keys(CAPS).map((cap) => {
+    const current = settings[cap];
+    const options = settings.providers.filter((p) => p.models[cap] && !p.unavailable);
+    let model = current.model;
+    const select = el("select", { class: "input", "aria-label": `${CAPS[cap]} provider` },
+      ...options.map((p) => el("option", { value: p.vendor, selected: p.vendor === current.vendor }, p.label)));
+    const field = el("span");
+    const status = el("span", { class: "muted", role: "status" });
+    const drawModel = () => field.replaceChildren(modelInput(select.value, cap, model, (v) => (model = v)));
+    select.addEventListener("change", () => {
+      model = provider(select.value).models[cap];
+      drawModel();
+    });
+    drawModel();
+    const save = el("button", { type: "button", class: "btn primary" }, "Save");
+    save.addEventListener("click", async () => {
+      try {
+        settings = await jsonPost("/api/settings", { [cap]: { vendor: select.value, model } });
+        status.textContent = `Saved. The next recording uses ${label(select.value)} (${model}).`;
+        renderProviders();
+        renderSummary();
+      } catch (err) {
+        status.textContent = err.message;
+      }
+    });
+    return el("div", { class: "default-row" }, el("strong", {}, CAPS[cap]), select, field, save, status);
+  }));
+}
+
+function renderProviders() {
+  $("providers-list").replaceChildren(...settings.providers.map((p) => {
+    const caps = Object.keys(CAPS).filter((c) => p.models[c]);
+    const pill = el("span", {}, statusPill(p));
+    const changed = () => {
+      pill.replaceChildren(statusPill(provider(p.vendor)));
+      renderSummary();
+    };
+    const card = el("article", { class: "provider" },
+      el("div", { class: "provider-head" },
+        el("h3", {}, p.label), pill,
+        el("span", { class: "tags" }, ...caps.map((c) => el("span", { class: "tag" },
+          CAPS[c], settings[c].vendor === p.vendor ? " · default" : "")))));
+    if (p.unavailable) {
+      card.append(el("p", { class: "muted" }, p.unavailable));
+      return card;
+    }
+    caps.forEach((cap, i) => {
+      const getModel = () => (settings[cap].vendor === p.vendor ? settings[cap].model : p.models[cap]);
+      if (caps.length > 1) card.append(el("p", { class: "cap-label" }, `Test ${CAPS[cap]}`));
+      // One key box per provider manages the key; extra capabilities only get their own Test.
+      card.append(keyBox(p, cap, { getModel, manage: i === 0, testOnly: i > 0, onChange: changed }));
+    });
+    return card;
+  }));
+}
+
+function renderSummary() {
+  if (!settings) return;
+  const s = settings;
+  $("providers-summary").textContent =
+    `Speech: ${label(s.stt.vendor)} (${s.stt.model}) · Notes: ${label(s.llm.vendor)} (${s.llm.model}) · Voice: ${label(s.tts.vendor)}`;
+}
+
+async function showSettings() {
+  $("view-home").hidden = true;
+  $("view-settings").hidden = false;
+  $("nav-home").removeAttribute("aria-current");
+  $("nav-settings").setAttribute("aria-current", "page");
+  await Promise.all([loadSettings(), loadCatalog()]);
+  renderDefaults();
+  renderProviders();
+}
+
+function showHome() {
+  $("view-settings").hidden = true;
+  $("view-home").hidden = false;
+  $("nav-settings").removeAttribute("aria-current");
+  $("nav-home").setAttribute("aria-current", "page");
+}
+
+async function refreshModels(status) {
+  status.textContent = "Refreshing live model lists…";
+  try {
+    const reports = await api("/api/models/refresh", { method: "POST" });
+    await loadCatalog();
+    const ok = reports.filter((r) => !r.error).map((r) => `${label(r.vendor)} ${r.models_discovered}`);
+    const bad = reports.filter((r) => r.error).map((r) => `${label(r.vendor)}: ${r.error}`);
+    status.textContent = [ok.length ? `Updated: ${ok.join(", ")}` : "", ...bad].filter(Boolean).join(" · ") || "No providers with keys to refresh.";
+  } catch (err) {
+    status.textContent = err.message;
+  }
+}
+
+// ---------- Setup wizard ----------
+
+const wizard = { step: 0, stt: null, llm: null, profile: "work_pme", domains: "", boxes: {} };
+
+function choiceList(cap, selected, onPick) {
+  const name = `pick-${cap}`;
+  return el("div", { class: "choices", role: "radiogroup" }, ...settings.providers
+    .filter((p) => p.models[cap])
+    .map((p) => el("label", { class: `choice${p.unavailable ? " disabled" : ""}` },
+      el("input", { type: "radio", name, value: p.vendor, checked: p.vendor === selected, disabled: !!p.unavailable,
+        onchange: () => onPick(p.vendor) }),
+      el("span", {}, el("strong", {}, p.label),
+        el("small", { class: "muted" }, p.unavailable || keyLine(p))))));
+}
+
+function providerStep(cap, intro) {
+  const pick = wizard[cap];
+  const p = provider(pick.vendor);
+  const body = el("div", {}, el("p", { class: "muted" }, intro),
+    choiceList(cap, pick.vendor, (v) => {
+      wizard[cap] = { vendor: v, model: v === settings[cap].vendor ? settings[cap].model : provider(v).models[cap] };
+      renderWizard();
+    }));
+  const model = modelInput(pick.vendor, cap, pick.model, (v) => (wizard[cap].model = v));
+  const row = el("div", { class: "field" }, el("span", { class: "field-label" }, "Model"), model);
+  if (cap === "llm") {
+    const status = el("span", { class: "muted", role: "status" });
+    const refresh = el("button", { type: "button", class: "btn" }, "Refresh to Newest");
+    refresh.addEventListener("click", async () => {
+      refresh.disabled = true;
+      await refreshModels(status);
+      model.querySelector("input").refill();
+      refresh.disabled = false;
+    });
+    row.append(el("div", { class: "controls" }, refresh, status));
+  }
+  const box = keyBox(p, cap, { getModel: () => wizard[cap].model, onChange: () => {} });
+  wizard.boxes[cap] = box;
+  body.append(row, box);
+  return body;
+}
+
+async function accountsStep() {
+  const status = el("p", { class: "muted", role: "status" });
+  const list = el("ul", { class: "list" });
+  const load = async () => {
+    try {
+      const items = await api("/api/accounts");
+      list.replaceChildren(...items.map((a) => el("li", {}, `${a.email} · ${a.kind} · ${a.profile}`)));
+      if (!items.length) list.replaceChildren(el("li", { class: "muted" }, "No accounts connected yet."));
+    } catch (err) {
+      list.replaceChildren(el("li", { class: "muted" }, err.message));
+    }
+  };
+  load();
+  const btn = (provider, text) => el("button", { type: "button", class: "btn", onclick: async () => {
+    await connectAccount(provider, status);
+    setTimeout(load, 4000);
+  } }, text);
+  return el("div", {},
+    el("p", { class: "muted" }, "Connect your calendar and Drive once. Microsoft is optional. You can skip this and connect later from the Recorder page."),
+    el("div", { class: "controls" }, btn("google", "Connect Google"), btn("microsoft", "Connect Microsoft")),
+    status, list);
+}
+
+function routingStep() {
+  const opt = (value, title, text) => el("label", { class: "choice" },
+    el("input", { type: "radio", name: "route", value, checked: wizard.profile === value,
+      onchange: () => (wizard.profile = value) }),
+    el("span", {}, el("strong", {}, title), el("small", { class: "muted" }, text)));
+  const domains = el("input", { type: "text", class: "input", value: wizard.domains, spellcheck: "false",
+    "aria-label": "Work email domains", placeholder: "primemarketingexperts.com",
+    oninput: (e) => (wizard.domains = e.target.value) });
+  return el("div", {},
+    el("p", { class: "muted" }, "Where should meetings go when nothing else decides? Meetings with people from your work domains always go to Work."),
+    el("div", { class: "choices" },
+      opt("work_pme", "Work (PME Drive)", "Default for meetings with no calendar match."),
+      opt("personal", "Personal Drive", "Default for meetings with no calendar match.")),
+    el("div", { class: "field" }, el("span", { class: "field-label" }, "Work email domains (comma-separated)"), domains));
+}
+
+function finishStep() {
+  const route = wizard.profile === "personal" ? "Personal Drive" : "Work (PME Drive)";
+  return el("div", {},
+    el("p", { class: "muted" }, "Click Finish to save. You can change any of this later in Settings."),
+    el("ul", { class: "list" },
+      el("li", {}, `Speech-to-text: ${label(wizard.stt.vendor)} (${wizard.stt.model})`),
+      el("li", {}, `Meeting notes: ${label(wizard.llm.vendor)} (${wizard.llm.model})`),
+      el("li", {}, `Meetings go to: ${route}`)));
+}
+
+const STEPS = [
+  ["Pick speech-to-text", () => providerStep("stt", "Turns your recordings into text. Deepgram is the default and uses your existing credits.")],
+  ["Pick meeting notes", () => providerStep("llm", "Writes the summary, action items and folder name.")],
+  ["Connect accounts", accountsStep],
+  ["Where meetings go", routingStep],
+  ["Finish", finishStep],
+];
+
+async function renderWizard() {
+  const [title, render] = STEPS[wizard.step];
+  $("wizard-step").textContent = `Step ${wizard.step + 1} of ${STEPS.length}`;
+  $("wizard-title").textContent = title;
+  $("wizard-body").replaceChildren(await render());
+  $("wizard-back").hidden = wizard.step === 0;
+  $("wizard-next").textContent = wizard.step === STEPS.length - 1 ? "Finish" : "Next";
+}
+
+async function openWizard() {
+  await Promise.all([loadSettings(), loadCatalog()]);
+  Object.assign(wizard, {
+    step: 0,
+    stt: { ...settings.stt },
+    llm: { ...settings.llm },
+    profile: settings.default_profile === "personal" ? "personal" : "work_pme",
+    domains: settings.work_domains.join(", "),
+    boxes: {},
+  });
+  await renderWizard();
+  if (!$("wizard").open) $("wizard").showModal();
+}
+
+$("wizard-next").addEventListener("click", async () => {
+  const next = $("wizard-next");
+  next.disabled = true;
+  try {
+    const cap = ["stt", "llm"][wizard.step];
+    if (cap) await wizard.boxes[cap]?.saveTyped(); // a key typed but never tested still gets saved
+    if (wizard.step < STEPS.length - 1) {
+      wizard.step += 1;
+      await renderWizard();
+      return;
+    }
+    settings = await jsonPost("/api/settings", {
+      stt: wizard.stt,
+      llm: wizard.llm,
+      default_profile: wizard.profile,
+      work_domains: wizard.domains.split(","),
+    });
+    $("wizard").close();
+    renderSummary();
+    if (!$("view-settings").hidden) showSettings();
+  } catch (err) {
+    $("wizard-body").append(el("p", { class: "pill bad" }, err.message));
+  } finally {
+    next.disabled = false;
+  }
+});
+$("wizard-back").addEventListener("click", () => {
+  wizard.step = Math.max(0, wizard.step - 1);
+  renderWizard();
+});
+$("wizard-close").addEventListener("click", () => $("wizard").close());
+
+if (!android) {
+  $("nav-settings").addEventListener("click", showSettings);
+  $("btn-open-settings").addEventListener("click", showSettings);
+  $("nav-home").addEventListener("click", showHome);
+  $("btn-run-setup").addEventListener("click", openWizard);
+  $("btn-refresh-models").addEventListener("click", async () => {
+    await refreshModels($("refresh-status"));
+    renderDefaults();
+  });
+  loadSettings()
+    .then((s) => {
+      renderSummary();
+      if (s.first_run) openWizard();
+    })
+    .catch((err) => ($("providers-summary").textContent = err.message));
+}

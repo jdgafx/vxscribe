@@ -19,6 +19,7 @@ pub struct TtsRouter {
     vendor: ProviderVendor,
     default_model: String,
     client: Client,
+    api_key: Option<String>,
 }
 
 impl TtsRouter {
@@ -27,6 +28,20 @@ impl TtsRouter {
             vendor,
             default_model: default_model.into(),
             client: common::http_client(),
+            api_key: None,
+        }
+    }
+
+    /// Use this key instead of the saved one (Settings "Test" on a key not yet saved).
+    pub fn with_api_key(mut self, key: impl Into<String>) -> Self {
+        self.api_key = Some(key.into());
+        self
+    }
+
+    fn key(&self) -> VxResult<String> {
+        match &self.api_key {
+            Some(key) => Ok(key.clone()),
+            None => common::api_key(self.vendor),
         }
     }
 
@@ -58,7 +73,7 @@ impl TtsRouter {
     }
 
     async fn deepgram(&self, request: TtsRequest, model: &str) -> VxResult<TtsResponse> {
-        let key = common::api_key(self.vendor)?;
+        let key = self.key()?;
         let (encoding, container, fallback_mime) = match request.output_format {
             AudioFormat::Wav => ("linear16", Some("wav"), "audio/wav"),
             AudioFormat::Flac => ("flac", None, "audio/flac"),
@@ -101,7 +116,7 @@ impl TtsRouter {
     }
 
     async fn openai(&self, request: TtsRequest, model: &str) -> VxResult<TtsResponse> {
-        let key = common::api_key(self.vendor)?;
+        let key = self.key()?;
         let format = openai_output_format(request.output_format);
         let body = json!({
             "model": model,
@@ -131,7 +146,7 @@ impl TtsRouter {
     }
 
     async fn elevenlabs(&self, request: TtsRequest, model: &str) -> VxResult<TtsResponse> {
-        let key = common::api_key(self.vendor)?;
+        let key = self.key()?;
         let voice = request
             .voice
             .as_deref()
@@ -168,7 +183,7 @@ impl TtsRouter {
     }
 
     async fn gemini(&self, request: TtsRequest, model: &str) -> VxResult<TtsResponse> {
-        let key = common::api_key(self.vendor)?;
+        let key = self.key()?;
         let voice = request.voice.as_deref().unwrap_or("Kore");
         let body = json!({
             "contents": [{"role":"user","parts":[{"text":format!("Say exactly the following text: {}", request.text)}]}],
@@ -236,7 +251,7 @@ impl TtsRouter {
     }
 
     async fn openrouter(&self, request: TtsRequest, model: &str) -> VxResult<TtsResponse> {
-        let key = common::api_key(self.vendor)?;
+        let key = self.key()?;
         let voice = request.voice.as_deref().unwrap_or("alloy");
         let body = openrouter_tts_body(&request, model, voice);
         let response = self

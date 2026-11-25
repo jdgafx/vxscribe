@@ -26,6 +26,7 @@ pub struct SttRouter {
     vendor: ProviderVendor,
     default_model: String,
     client: Client,
+    api_key: Option<String>,
 }
 
 impl SttRouter {
@@ -34,6 +35,20 @@ impl SttRouter {
             vendor,
             default_model: default_model.into(),
             client: common::http_client(),
+            api_key: None,
+        }
+    }
+
+    /// Use this key instead of the saved one (Settings "Test" on a key not yet saved).
+    pub fn with_api_key(mut self, key: impl Into<String>) -> Self {
+        self.api_key = Some(key.into());
+        self
+    }
+
+    fn key(&self) -> VxResult<String> {
+        match &self.api_key {
+            Some(key) => Ok(key.clone()),
+            None => common::api_key(self.vendor),
         }
     }
 
@@ -70,7 +85,7 @@ impl SttRouter {
     }
 
     async fn transcribe_deepgram(&self, request: SttRequest, model: &str) -> VxResult<Transcript> {
-        let key = common::api_key(self.vendor)?;
+        let key = self.key()?;
         let bytes = common::read_audio(&request.audio_path).await?;
         let query = deepgram_query(&request, model);
         // Parse the way we asked: a mixed-down stereo file must not be labelled as mic channel 0.
@@ -97,7 +112,7 @@ impl SttRouter {
     }
 
     async fn transcribe_openai(&self, request: SttRequest, model: &str) -> VxResult<Transcript> {
-        let key = common::api_key(self.vendor)?;
+        let key = self.key()?;
         let bytes = common::read_audio(&request.audio_path).await?;
         let file = audio_part(&request.audio_path, request.format, bytes)?;
         let response_format = openai_response_format(model);
@@ -121,7 +136,7 @@ impl SttRouter {
     }
 
     async fn transcribe_groq(&self, request: SttRequest, model: &str) -> VxResult<Transcript> {
-        let key = common::api_key(self.vendor)?;
+        let key = self.key()?;
         let bytes = common::read_audio(&request.audio_path).await?;
         let file = audio_part(&request.audio_path, request.format, bytes)?;
         let mut form = multipart::Form::new()
@@ -148,7 +163,7 @@ impl SttRouter {
         request: SttRequest,
         model: &str,
     ) -> VxResult<Transcript> {
-        let key = common::api_key(self.vendor)?;
+        let key = self.key()?;
         let bytes = common::read_audio(&request.audio_path).await?;
         let upload = self
             .client
@@ -214,7 +229,7 @@ impl SttRouter {
     }
 
     async fn transcribe_gemini(&self, request: SttRequest, model: &str) -> VxResult<Transcript> {
-        let key = common::api_key(self.vendor)?;
+        let key = self.key()?;
         let bytes = common::read_audio(&request.audio_path).await?;
         let mut prompt = String::from(
             "Transcribe all speech in this recording. Return only a JSON object with fields language, duration_sec, full_text, and segments. Each segment must have start_sec, end_sec, speaker_id, optional channel, text, and optional confidence. Preserve speaker changes and use readable stable speaker labels. Do not invent words or speaker names.",
@@ -246,7 +261,7 @@ impl SttRouter {
         request: SttRequest,
         model: &str,
     ) -> VxResult<Transcript> {
-        let key = common::api_key(self.vendor)?;
+        let key = self.key()?;
         let bytes = common::read_audio(&request.audio_path).await?;
         let mut prompt = String::from(
             "Transcribe the attached audio. Return only JSON with language, duration_sec, full_text, and segments. Each segment needs start_sec, end_sec, speaker_id, optional channel, text, and optional confidence. Attribute speakers only when supported by the audio.",

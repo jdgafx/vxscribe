@@ -8,6 +8,7 @@ pub mod pairing;
 pub mod pipeline;
 pub mod recording;
 pub mod server;
+pub mod settings;
 pub mod systemd;
 pub mod tray;
 
