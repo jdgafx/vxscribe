@@ -421,5 +421,9 @@ if (!android) {
       renderSummary();
       if (s.first_run) openWizard();
     })
-    .catch((err) => ($("providers-summary").textContent = err.message));
+    .catch(() => {
+      // A daemon without the Settings API (older build): keep the page usable without it.
+      $("owner-nav").hidden = true;
+      $("providers-panel").hidden = true;
+    });
 }

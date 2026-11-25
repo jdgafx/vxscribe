@@ -348,10 +348,14 @@ async fn run_cli(path: &std::path::Path, argv: &[String], prompt: &str) -> VxRes
         .spawn();
     let result = async {
         let mut child = spawned.map_err(|e| fail(format!("could not start the CLI: {e}")))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(prompt.as_bytes()).await;
-        }
-        let out = tokio::time::timeout(CLI_TIMEOUT, child.wait_with_output())
+        // One timeout over write + wait: a CLI that stops reading stdin must not hang the job.
+        let io = async move {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(prompt.as_bytes()).await;
+            } // dropped here: EOF
+            child.wait_with_output().await
+        };
+        let out = tokio::time::timeout(CLI_TIMEOUT, io)
             .await
             .map_err(|_| fail("the CLI took longer than 5 minutes and was stopped".into()))?
             .map_err(|e| fail(format!("the CLI failed: {e}")))?;

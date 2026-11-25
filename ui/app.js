@@ -22,7 +22,7 @@ async function loadHealth() {
   const badge = $("status-badge");
   try {
     const data = await api("/api/health");
-    badge.textContent = data.stt_key_ready ? "Ready" : "Set up a speech-to-text key";
+    badge.textContent = (data.stt_key_ready ?? data.deepgram_key_ready) ? "Ready" : "Set up a speech-to-text key";
     setRecording(data.recording_active);
   } catch (err) {
     badge.textContent = token || location.hostname.match(/^(127\.|localhost$|\[::1\]$)/)

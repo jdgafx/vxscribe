@@ -61,7 +61,8 @@ quick-xml = "0.37.5"
 # App server, UI embedding, QR pairing, CLI, KDE tray (pure D-Bus zbus)
 axum = { version = "0.8.4", features = ["ws", "multipart"] }
 tower-http = { version = "0.6.6", features = ["cors", "trace"] }
-rust-embed = "8.7.2"
+# debug-embed: debug builds embed ui/ too, so a running binary never serves a newer checkout's files.
+rust-embed = { version = "8.7.2", features = ["debug-embed"] }
 mime_guess = "2.0.5"
 qrcode = "0.14.1"
 ksni = { version = "0.3.7", default-features = false, features = ["tokio"] }
