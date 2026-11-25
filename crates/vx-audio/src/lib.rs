@@ -17,6 +17,7 @@ pub mod pulse_ffi;
 pub use capture::NativeAudioCapturer;
 pub use detector::BotlessMeetingDetector;
 pub use encoder::{
-    AudioEncoder, create_audio_encoder, encode_interleaved_i16, verify_encoded_file,
+    AudioEncoder, create_audio_encoder, encode_interleaved_i16, verify_encoded_channels,
+    verify_encoded_file,
 };
 pub use pulse_ffi::{PulseAudioClient, PulseRuntimeProbe, PulseSink, PulseSnapshot, PulseSource};

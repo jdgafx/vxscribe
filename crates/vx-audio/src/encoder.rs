@@ -80,6 +80,16 @@ pub fn verify_encoded_file(
     channels: Option<u16>,
     frames: Option<u64>,
 ) -> VxResult<u64> {
+    verify_encoded_channels(path, format, channels, frames).map(|(_, frames)| frames)
+}
+
+/// [`verify_encoded_file`], returning the channel count too.
+pub fn verify_encoded_channels(
+    path: &Path,
+    format: AudioFormat,
+    channels: Option<u16>,
+    frames: Option<u64>,
+) -> VxResult<(u16, u64)> {
     let bad = |why: String| VxError::Encode(format!("{} is damaged: {why}", path.display()));
     let (found_channels, found_frames) = match format {
         AudioFormat::Wav => {
@@ -107,7 +117,7 @@ pub fn verify_encoded_file(
             "{found_channels} channels x {found_frames} frames, expected {channels:?} x {frames:?}"
         )));
     }
-    Ok(found_frames)
+    Ok((found_channels, found_frames))
 }
 
 fn verify_flac(mut file: File) -> Result<(u16, u64), String> {

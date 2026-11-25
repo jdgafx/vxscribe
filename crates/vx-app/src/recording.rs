@@ -256,29 +256,27 @@ pub async fn recover_interrupted_recordings(state: &AppState) -> usize {
             continue;
         };
         // No PCM is left to rebuild from: a damaged file is kept for diagnosis, never queued.
-        if let Err(err) = vx_audio::verify_encoded_file(&audio_path, format, None, None) {
-            mark_failed(
-                state,
-                meeting.id,
-                &format!(
-                    "the interrupted recording's audio file is damaged and was kept as is: {err}"
-                ),
-            );
-            continue;
-        }
+        let channels = match vx_audio::verify_encoded_channels(&audio_path, format, None, None) {
+            Ok((channels, _)) => channels,
+            Err(err) => {
+                mark_failed(
+                    state,
+                    meeting.id,
+                    &format!(
+                        "the interrupted recording's audio file is damaged and was kept as is: {err}"
+                    ),
+                );
+                continue;
+            }
+        };
         // The encode finished but the row was never updated (crash or DB error right after stop).
-        // shortcut: the layout is not recorded on disk, so stereo is assumed; store it if mono
-        // speakerphone files show up here.
         meeting.status = MeetingStatus::Captured;
         meeting.audio_path = Some(audio_path);
         meeting.updated_at = Utc::now();
-        let queued = state.db.upsert_meeting(&meeting).and_then(|()| {
-            enqueue_transcribe(
-                &state.db,
-                meeting.id,
-                ChannelLayout::StereoMicLeftMonitorRight,
-            )
-        });
+        let queued = state
+            .db
+            .upsert_meeting(&meeting)
+            .and_then(|()| enqueue_transcribe(&state.db, meeting.id, desktop_layout(channels)));
         match queued {
             Ok(()) => recovered += 1,
             Err(err) => {
@@ -289,15 +287,28 @@ pub async fn recover_interrupted_recordings(state: &AppState) -> usize {
     recovered + requeue_unqueued_captures(state)
 }
 
-/// The channel layout a re-queued transcription assumes for a meeting.
-/// shortcut: desktop captures are assumed stereo mic|monitor (the capture's own layout lives
-/// only in the first job's payload); store it on the meeting if mono captures appear.
-pub fn assumed_layout(meeting: &MeetingRecord) -> ChannelLayout {
-    if meeting.source == "desktop" {
-        ChannelLayout::StereoMicLeftMonitorRight
+/// A desktop capture is saved mono only when it was a speakerphone call (silent monitor).
+fn desktop_layout(channels: u16) -> ChannelLayout {
+    if channels == 1 {
+        ChannelLayout::MonoSpeakerphone
     } else {
-        ChannelLayout::MonoExternal
+        ChannelLayout::StereoMicLeftMonitorRight
     }
+}
+
+/// The channel layout a re-queued transcription uses for a meeting: a desktop capture's own
+/// file says whether it was saved mono or stereo (stereo if it cannot be read).
+pub fn assumed_layout(meeting: &MeetingRecord) -> ChannelLayout {
+    if meeting.source != "desktop" {
+        return ChannelLayout::MonoExternal;
+    }
+    let channels = meeting
+        .audio_path
+        .as_deref()
+        .zip(meeting.audio_format)
+        .and_then(|(path, format)| vx_audio::verify_encoded_channels(path, format, None, None).ok())
+        .map_or(2, |(channels, _)| channels);
+    desktop_layout(channels)
 }
 
 /// A crash between saving a Captured row and queueing its job (capture, upload or retry)
@@ -510,6 +521,40 @@ mod tests {
         // A queued or running job is left alone: no duplicate on the next start.
         assert_eq!(recover_interrupted_recordings(&state).await, 0);
         assert!(state.db.claim_next_job().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn daemon_start_keeps_a_mono_desktop_capture_mono_when_it_requeues_it() {
+        let (state, root) = test_state();
+        std::fs::create_dir_all(&state.paths.recordings_dir).unwrap();
+        let mono: Vec<i16> = (0..16_000).map(|n| (n % 300) as i16).collect();
+        // A speakerphone capture saved as Captured, crash before its job was written.
+        let captured = Uuid::new_v4();
+        let mut m = recording_row(captured);
+        m.status = MeetingStatus::Captured;
+        let audio = state.paths.recordings_dir.join(format!("{captured}.wav"));
+        vx_audio::encode_interleaved_i16(&audio, AudioFormat::Wav, 16_000, 1, &mono).unwrap();
+        m.audio_path = Some(audio);
+        state.db.upsert_meeting(&m).unwrap();
+        // A speakerphone capture encoded, crash before its row left "recording".
+        let encoded = Uuid::new_v4();
+        state.db.upsert_meeting(&recording_row(encoded)).unwrap();
+        let audio = state.paths.recordings_dir.join(format!("{encoded}.wav"));
+        vx_audio::encode_interleaved_i16(&audio, AudioFormat::Wav, 16_000, 1, &mono).unwrap();
+
+        assert_eq!(recover_interrupted_recordings(&state).await, 2);
+        let mut layouts = std::collections::HashMap::new();
+        while let Some(job) = state.db.claim_next_job().unwrap() {
+            layouts.insert(job.meeting_id.unwrap(), job.payload_json);
+        }
+        for id in [captured, encoded] {
+            assert!(
+                layouts[&id].contains("mono_speakerphone"),
+                "{id}: {}",
+                layouts[&id]
+            );
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
