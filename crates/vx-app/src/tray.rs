@@ -1,8 +1,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use ksni::TrayMethods;
-use vx_core::{VxError, VxResult};
+use vx_core::{MeetingRecord, MeetingStatus, VxError, VxResult};
 
 use crate::recording;
 use crate::server::AppState;
@@ -11,6 +12,8 @@ use crate::server::AppState;
 pub struct VxTray {
     pub ui_url: String,
     pub recording: bool,
+    /// What the hover tooltip and the item's Title say; refreshed by the sync loop.
+    pub status: TrayStatus,
     state: Arc<AppState>,
     runtime: tokio::runtime::Handle,
 }
@@ -65,11 +68,16 @@ impl ksni::Tray for VxTray {
         tray_icons(self.recording)
     }
 
+    // Same text as the tooltip's title, for trays that show only the Title.
     fn title(&self) -> String {
-        if self.recording {
-            "Universal VXScribe (Recording)".into()
-        } else {
-            "Universal VXScribe".into()
+        self.status.title.clone()
+    }
+
+    fn tool_tip(&self) -> ksni::ToolTip {
+        ksni::ToolTip {
+            title: self.status.title.clone(),
+            description: self.status.body.clone(),
+            ..Default::default()
         }
     }
 
@@ -174,11 +182,155 @@ pub fn tray_icons(recording: bool) -> Vec<ksni::Icon> {
         .collect()
 }
 
+/// Whether a capture is running, and the hover text for the app's state right now.
+async fn current_status(state: &AppState) -> (bool, TrayStatus) {
+    let recording = state.capturer.active_session().await.is_some();
+    let auto = state.config.read().is_ok_and(|c| c.auto_detect_meetings);
+    let meetings = state.db.list_meetings(20).unwrap_or_default();
+    (
+        recording,
+        tray_status(auto, recording, &meetings, Utc::now()),
+    )
+}
+
+/// The tray's hover text: a one-line title and a short body, in plain words.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrayStatus {
+    pub title: String,
+    pub body: String,
+}
+
+/// What VXScribe is doing now, from the state it really has: the active capture, the newest
+/// meetings (newest first, as `Database::list_meetings` returns them) and the auto-detect switch.
+pub fn tray_status(
+    auto_detect: bool,
+    recording: bool,
+    meetings: &[MeetingRecord],
+    now: DateTime<Utc>,
+) -> TrayStatus {
+    let at = |t: &DateTime<Utc>| t.with_timezone(&chrono::Local).format("%H:%M").to_string();
+    let idle = if auto_detect {
+        "idle, listening for meetings (mic not in use)"
+    } else {
+        "auto-detect off, records only when you press Start (mic not in use)"
+    };
+    let status = |title: String, body: String| TrayStatus {
+        title: format!("VXScribe: {title}"),
+        body,
+    };
+    if recording {
+        let current = meetings
+            .iter()
+            .find(|m| m.status == MeetingStatus::Recording);
+        let secs = current.map_or(0, |m| (now - m.started_at).num_seconds().max(0) / 5 * 5);
+        let what = current.map(|m| short_title(&m.title)).unwrap_or_default();
+        let what = if what.is_empty() || what == "Recording" {
+            String::new()
+        } else {
+            format!(" {what}")
+        };
+        let since = current.map(|m| at(&m.started_at)).unwrap_or_default();
+        return status(
+            format!("recording{what}, {}:{:02}", secs / 60, secs % 60),
+            format!("Microphone and speaker sound are being recorded since {since}."),
+        );
+    }
+    if let Some(m) = meetings.iter().find(|m| {
+        m.error_message
+            .as_deref()
+            .is_some_and(|e| e.starts_with("Waiting for a"))
+            && m.status != MeetingStatus::Failed
+            && m.status != MeetingStatus::Completed
+    }) {
+        let why = m.error_message.clone().unwrap_or_default();
+        return status(
+            format!("needs attention: {}", clip(&why)),
+            format!("\"{}\". {idle}.", short_title(&m.title)),
+        );
+    }
+    if let Some(m) = meetings.iter().find(|m| {
+        matches!(
+            m.status,
+            MeetingStatus::Captured
+                | MeetingStatus::Transcribing
+                | MeetingStatus::Summarizing
+                | MeetingStatus::Publishing
+        )
+    }) {
+        let doing = match m.status {
+            MeetingStatus::Captured => "waiting to transcribe",
+            MeetingStatus::Transcribing => "transcribing",
+            MeetingStatus::Summarizing => "writing notes for",
+            _ => "uploading to Drive:",
+        };
+        return status(
+            format!("{doing} \"{}\" …", short_title(&m.title)),
+            format!("Mic not in use; {idle}."),
+        );
+    }
+    match meetings
+        .iter()
+        .find(|m| matches!(m.status, MeetingStatus::Completed | MeetingStatus::Failed))
+    {
+        Some(m)
+            if m.status == MeetingStatus::Failed
+                || m.error_message
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with("Delete did not finish")) =>
+        {
+            let why = m
+                .error_message
+                .clone()
+                .unwrap_or_else(|| "it failed".into());
+            status(
+                format!("needs attention: {}", clip(&why)),
+                format!(
+                    "\"{}\" ({}). Open the dashboard to retry or delete it. {idle}.",
+                    short_title(&m.title),
+                    at(&m.updated_at)
+                ),
+            )
+        }
+        Some(m) if m.drive_folder_url.is_some() => status(
+            format!("last meeting saved to Drive at {}", at(&m.updated_at)),
+            format!("\"{}\". {idle}.", short_title(&m.title)),
+        ),
+        Some(m) => status(
+            format!(
+                "last meeting saved on this computer only, at {}",
+                at(&m.updated_at)
+            ),
+            format!(
+                "\"{}\": {} {idle}.",
+                short_title(&m.title),
+                m.error_message.clone().unwrap_or_default()
+            ),
+        ),
+        None => status(idle.into(), String::new()),
+    }
+}
+
+/// "Google Chrome meeting 2026-11-25 16:47 UTC" reads "Google Chrome meeting".
+fn short_title(title: &str) -> String {
+    match title.rsplit_once(" 20") {
+        Some((head, tail)) if tail.ends_with(" UTC") => head.trim().to_owned(),
+        _ => title.trim().to_owned(),
+    }
+}
+
+fn clip(text: &str) -> String {
+    match text.char_indices().nth(140) {
+        Some((i, _)) => format!("{}…", &text[..i]),
+        None => text.to_owned(),
+    }
+}
+
 /// Register the tray and keep its icon in sync with recordings started from the UI or phone.
 pub async fn spawn_kde_tray(ui_url: String, state: Arc<AppState>) -> VxResult<()> {
     let tray = VxTray {
         ui_url,
         recording: false,
+        status: TrayStatus::default(),
         state: state.clone(),
         runtime: tokio::runtime::Handle::current(),
     };
@@ -188,16 +340,24 @@ pub async fn spawn_kde_tray(ui_url: String, state: Arc<AppState>) -> VxResult<()
         .map_err(|e| VxError::Config(format!("failed to register KDE tray icon: {e}")))?;
 
     tokio::spawn(async move {
-        let mut last = false;
+        let mut last = None;
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         loop {
             tick.tick().await;
-            let now = state.capturer.active_session().await.is_some();
-            if now != last {
-                if handle.update(|t| t.recording = now).await.is_none() {
+            let now = current_status(&state).await;
+            if last.as_ref() != Some(&now) {
+                let (recording, status) = now.clone();
+                if handle
+                    .update(|t| {
+                        t.recording = recording;
+                        t.status = status;
+                    })
+                    .await
+                    .is_none()
+                {
                     break;
                 }
-                last = now;
+                last = Some(now);
             }
         }
     });
@@ -220,6 +380,7 @@ mod tests {
         let mut tray = VxTray {
             ui_url: String::new(),
             recording: false,
+            status: TrayStatus::default(),
             state: state.clone(),
             runtime: tokio::runtime::Handle::current(),
         };
@@ -256,5 +417,76 @@ mod tests {
         };
         assert!(shade(&idle[1]) < 150, "idle tile should be dark");
         assert!(shade(&rec[1]) > 400, "recording tile should be bright");
+    }
+
+    #[tokio::test]
+    async fn the_tooltip_always_says_what_vxscribe_is_doing() {
+        let (state, _root) = crate::test_support::test_state();
+        let mut tray = VxTray {
+            ui_url: String::new(),
+            recording: false,
+            status: TrayStatus::default(),
+            state: state.clone(),
+            runtime: tokio::runtime::Handle::current(),
+        };
+        let said = |tray: &mut VxTray, (recording, status): (bool, TrayStatus)| {
+            tray.recording = recording;
+            tray.status = status;
+            let tip = tray.tool_tip();
+            assert_eq!(tray.title(), tip.title, "Title matches the tooltip");
+            format!("{} | {}", tip.title, tip.description)
+        };
+        let idle = said(&mut tray, current_status(&state).await);
+        assert!(
+            idle.starts_with("VXScribe: idle, listening for meetings (mic not in use)"),
+            "{idle}"
+        );
+
+        recording::start_recording(&state).await.unwrap();
+        let rec = said(&mut tray, current_status(&state).await);
+        assert!(
+            rec.starts_with("VXScribe: recording, 0:00") && rec.contains("being recorded since"),
+            "{rec}"
+        );
+
+        let mut m = recording::stop_recording(&state).await.unwrap();
+        m.title = "Weekly sync".into();
+        state.db.upsert_meeting(&m).unwrap();
+        let queued = said(&mut tray, current_status(&state).await);
+        assert!(
+            queued.starts_with("VXScribe: waiting to transcribe \"Weekly sync\""),
+            "{queued}"
+        );
+
+        m.status = MeetingStatus::Publishing;
+        state.db.upsert_meeting(&m).unwrap();
+        let up = said(&mut tray, current_status(&state).await);
+        assert!(
+            up.starts_with("VXScribe: uploading to Drive: \"Weekly sync\""),
+            "{up}"
+        );
+
+        m.status = MeetingStatus::Completed;
+        m.drive_folder_url = Some("https://drive.google.com/drive/folders/x".into());
+        state.db.upsert_meeting(&m).unwrap();
+        let saved = said(&mut tray, current_status(&state).await);
+        assert!(
+            saved.starts_with("VXScribe: last meeting saved to Drive at "),
+            "{saved}"
+        );
+
+        m.status = MeetingStatus::Failed;
+        m.error_message = Some("No speech was heard in this recording.".into());
+        state.db.upsert_meeting(&m).unwrap();
+        let failed = said(&mut tray, current_status(&state).await);
+        assert!(
+            failed.starts_with("VXScribe: needs attention: No speech was heard in this recording."),
+            "{failed}"
+        );
+
+        state.db.delete_meeting(m.id).ok();
+        state.config.write().unwrap().auto_detect_meetings = false;
+        let off = said(&mut tray, current_status(&state).await);
+        assert!(off.starts_with("VXScribe: auto-detect off"), "{off}");
     }
 }
