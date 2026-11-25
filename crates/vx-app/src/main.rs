@@ -38,6 +38,12 @@ enum Command {
     Doctor,
     /// Generate and install `~/.config/systemd/user/vxscribe.service`.
     InstallSystemd,
+    /// Open the dashboard in the browser, signed in as the desktop owner.
+    Open {
+        /// Print the path of the launch page (it holds the owner token; 0600) instead of opening it.
+        #[arg(long)]
+        print: bool,
+    },
 }
 
 #[tokio::main]
@@ -77,6 +83,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::InstallSystemd => {
             let unit_path = systemd::install_user_unit()?;
             println!("Installed systemd user unit at {}", unit_path.display());
+        }
+        Command::Open { print } => {
+            let config = AppConfig::load_or_default(&paths)?;
+            let port = config.bind_addr.parse::<SocketAddr>()?.port();
+            let ui_url = format!("http://127.0.0.1:{port}");
+            let token = vx_app::auth::load_or_create_owner_token(&paths)?;
+            if print {
+                println!(
+                    "{}",
+                    vx_app::auth::write_open_page(&paths, &ui_url, &token)?.display()
+                );
+            } else {
+                vx_app::tray::open_dashboard(&paths, &ui_url, &token);
+            }
         }
         Command::Serve {
             bind,

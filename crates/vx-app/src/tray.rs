@@ -34,12 +34,19 @@ impl VxTray {
     // shortcut: shells out to xdg-open (desktop launcher, not a media tool); swap for the
     // org.freedesktop.portal.OpenURI D-Bus call if zbus becomes a direct dependency.
     fn open_dashboard(&mut self) {
-        if let Err(err) = std::process::Command::new("xdg-open")
-            .arg(&self.ui_url)
-            .spawn()
-        {
-            tracing::warn!(error = %err, "xdg-open unavailable");
-        }
+        open_dashboard(&self.state.paths, &self.ui_url, &self.state.owner_token);
+    }
+}
+
+/// Open the UI signed in as the owner, via the 0600 forwarding page (the token never goes on a
+/// command line).
+pub fn open_dashboard(paths: &vx_core::XdgPaths, ui_url: &str, owner_token: &str) {
+    let page = match crate::auth::write_open_page(paths, ui_url, owner_token) {
+        Ok(page) => page,
+        Err(err) => return tracing::warn!(error = %err, "cannot write the dashboard launch page"),
+    };
+    if let Err(err) = std::process::Command::new("xdg-open").arg(page).spawn() {
+        tracing::warn!(error = %err, "xdg-open unavailable");
     }
 }
 

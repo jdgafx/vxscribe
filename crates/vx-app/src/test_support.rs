@@ -64,6 +64,9 @@ impl AudioCapturer for FakeCapturer {
     }
 }
 
+/// The owner token every test state uses (see `server::tests::LOCAL`).
+pub const OWNER_TOKEN: &str = "test-owner-token-0123456789abcdefghijklmnopqrstuvwxyz";
+
 pub fn test_state() -> (Arc<AppState>, PathBuf) {
     let root = std::env::temp_dir().join(format!("vx-app-test-{}", Uuid::new_v4()));
     let paths = XdgPaths {
@@ -75,6 +78,8 @@ pub fn test_state() -> (Arc<AppState>, PathBuf) {
         secrets_file: root.join("config/secrets.json"),
         db_file: root.join("data/vxscribe.db"),
     };
+    std::fs::create_dir_all(&paths.config_dir).unwrap();
+    std::fs::write(paths.config_dir.join("owner_token"), OWNER_TOKEN).unwrap();
     let state = Arc::new(AppState::new(
         paths,
         AppConfig::default(),

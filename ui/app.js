@@ -1,15 +1,31 @@
-// Same UI runs in the desktop browser (trusted over loopback) and inside the Android APK,
-// whose WebView exposes the paired device token via the `VxAndroid` JS bridge.
+// Same UI runs in the desktop browser and inside the Android APK, whose WebView exposes the
+// paired device token via the `VxAndroid` JS bridge. The desktop owner token arrives once in
+// the URL fragment (from the tray / `vxscribe open`), is kept in this origin's storage, and is
+// stripped from the address bar.
 const android = window.VxAndroid;
-const token = android?.token?.() || null;
+const OWNER_KEY = "vx-owner-token";
+const store = {
+  get: () => { try { return localStorage.getItem(OWNER_KEY); } catch { return null; } },
+  set: (v) => { try { localStorage.setItem(OWNER_KEY, v); } catch {} },
+};
+const hashParams = new URLSearchParams(location.hash.slice(1));
+const fromHash = hashParams.get("token");
+if (fromHash) {
+  store.set(fromHash);
+  hashParams.delete("token");
+  const rest = hashParams.toString();
+  history.replaceState(null, "", location.pathname + location.search + (rest ? `#${rest}` : ""));
+}
+const token = android?.token?.() || fromHash || store.get();
 const $ = (id) => document.getElementById(id);
+const onLoopback = /^(127\.|localhost$|\[::1\]$)/.test(location.hostname);
 
 async function api(path, options = {}) {
   const headers = { ...(options.headers || {}) };
   if (token) headers.Authorization = `Bearer ${token}`;
   const res = await fetch(path, { ...options, headers });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { status: res.status });
   return data;
 }
 
@@ -25,9 +41,9 @@ async function loadHealth() {
     badge.textContent = (data.stt_key_ready ?? data.deepgram_key_ready) ? "Ready" : "Set up a speech-to-text key";
     setRecording(data.recording_active);
   } catch (err) {
-    badge.textContent = token || location.hostname.match(/^(127\.|localhost$|\[::1\]$)/)
-      ? `Offline · ${err.message}`
-      : "Not paired · scan the desktop QR in the app";
+    if (android || !onLoopback) badge.textContent = token ? `Offline · ${err.message}` : "Not paired · scan the desktop QR in the app";
+    else if (err.status === 401) badge.textContent = "Locked · open VXScribe from its tray icon or run `vxscribe open`";
+    else badge.textContent = `Offline · ${err.message}`;
   }
 }
 

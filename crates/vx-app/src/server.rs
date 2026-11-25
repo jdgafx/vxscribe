@@ -33,6 +33,8 @@ pub struct AppState {
     pub secrets: RwLock<SecretStore>,
     pub db: Database,
     pub capturer: Arc<dyn AudioCapturer>,
+    /// Required (with a loopback peer and Host) for [`Caller::LocalOwner`].
+    pub owner_token: String,
     /// Serializes start/stop so two clicks (UI + tray) cannot race the capturer.
     pub record_lock: tokio::sync::Mutex<()>,
     /// Last Settings "Test" result per provider and capability (memory only; never holds keys).
@@ -52,7 +54,13 @@ impl AppState {
         db: Database,
         capturer: Arc<dyn AudioCapturer>,
     ) -> Self {
+        let owner_token = crate::auth::load_or_create_owner_token(&paths).unwrap_or_else(|err| {
+            // Fail closed: nobody can act as the owner until the config dir is writable.
+            tracing::error!(error = %err, "cannot save the owner token; the desktop UI is locked");
+            uuid::Uuid::new_v4().to_string() + &uuid::Uuid::new_v4().to_string()
+        });
         Self {
+            owner_token,
             paths,
             config: RwLock::new(config),
             secrets: RwLock::new(secrets),
@@ -114,7 +122,8 @@ const UPLOAD_EXTENSIONS: &[&str] = &[
     "flac", "wav", "ogg", "opus", "m4a", "mp4", "aac", "mp3", "amr", "3gp", "webm",
 ];
 
-/// Routes under `/api` and `/ws` require a [`Caller`] (loopback owner or paired device).
+/// Routes under `/api` and `/ws` require a [`Caller`] (loopback owner with the owner token, or a
+/// paired device).
 /// The UI shell and the APK download stay public so an unpaired phone can bootstrap.
 pub fn build_router(state: Arc<AppState>) -> Router {
     let protected = Router::new()
@@ -512,7 +521,8 @@ mod tests {
         (text[9..12].parse().unwrap(), text)
     }
 
-    const LOCAL: &str = "Host: 127.0.0.1:47821\r\n";
+    /// The desktop browser: loopback Host plus the owner token (`test_support::OWNER_TOKEN`).
+    const LOCAL: &str = "Host: 127.0.0.1:47821\r\nAuthorization: Bearer test-owner-token-0123456789abcdefghijklmnopqrstuvwxyz\r\n";
     const REMOTE: &str = "Host: cgdarkstar-ws.example.ts.net\r\n";
 
     fn multipart(file_name: &str, bytes: &[u8]) -> (String, Vec<u8>) {
@@ -542,6 +552,31 @@ mod tests {
         assert!(body.contains("\"caller\":\"local\""));
 
         assert_eq!(send(addr, "GET", "/api/health", REMOTE, b"").await.0, 401);
+        // Another local account reaches loopback with a loopback Host, but has no owner token.
+        let other_user = "Host: 127.0.0.1:47821\r\n";
+        for (method, path) in [("GET", "/api/meetings"), ("POST", "/api/record/start")] {
+            assert_eq!(
+                send(addr, method, path, other_user, b"").await.0,
+                401,
+                "{path}"
+            );
+        }
+        let wrong = format!(
+            "{other_user}Authorization: Bearer {}x\r\n",
+            &crate::test_support::OWNER_TOKEN[1..]
+        );
+        assert_eq!(send(addr, "GET", "/api/meetings", &wrong, b"").await.0, 401);
+        // The owner token alone is not enough from a remote peer's Host (tailscale serve).
+        let remote_owner = format!(
+            "{REMOTE}Authorization: Bearer {}\r\n",
+            crate::test_support::OWNER_TOKEN
+        );
+        assert_eq!(
+            send(addr, "GET", "/api/meetings", &remote_owner, b"")
+                .await
+                .0,
+            401
+        );
         let csrf = format!("{LOCAL}Origin: https://evil.example\r\n");
         assert_eq!(
             send(addr, "POST", "/api/record/start", &csrf, b"").await.0,
@@ -556,7 +591,11 @@ mod tests {
         let ws = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
                   Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: http://127.0.0.1:47821\r\n";
         let mut stream = TcpStream::connect(addr).await.unwrap();
-        let handshake = format!("GET /ws/levels HTTP/1.1\r\n{LOCAL}{ws}\r\n");
+        // Browsers cannot set headers on a WebSocket, so the UI sends the owner token as `?token=`.
+        let handshake = format!(
+            "GET /ws/levels?token={} HTTP/1.1\r\n{other_user}{ws}\r\n",
+            crate::test_support::OWNER_TOKEN
+        );
         stream.write_all(handshake.as_bytes()).await.unwrap();
         let mut head = [0u8; 12];
         stream.read_exact(&mut head).await.unwrap();
