@@ -200,7 +200,7 @@ const speakerOf = (seg) => seg.speaker_name || seg.speaker_id || "Unknown";
 // Markdown from the notes step, shown as headings, bullets and paragraphs via textContent only.
 function renderNotes(md) {
   const box = $("meeting-summary");
-  if (!md) return box.replaceChildren(row("No notes yet.", "muted"));
+  if (!md) return box.replaceChildren(Object.assign(document.createElement("p"), { className: "muted", textContent: "No notes yet." }));
   const out = [];
   let list = null;
   for (const raw of md.split("\n")) {
