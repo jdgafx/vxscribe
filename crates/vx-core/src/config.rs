@@ -93,7 +93,7 @@ pub struct AppConfig {
     #[serde(default = "default_bleed_jaccard")]
     pub bleed_jaccard: f64,
     pub default_profile: AccountProfile,
-    /// Email domains automatically routed to Work PME Drive (e.g. `primemarketingexperts.com`).
+    /// Email domains whose meetings are routed to the Work account (e.g. `example.com`).
     pub work_domains: Vec<String>,
     /// Optional path to a built private Android APK served at `/download/vxscribe.apk`.
     pub android_apk_path: Option<PathBuf>,
@@ -122,8 +122,8 @@ impl Default for AppConfig {
             auto_detect_speakerphone: true,
             bleed_window_sec: default_bleed_window_sec(),
             bleed_jaccard: default_bleed_jaccard(),
-            default_profile: AccountProfile::WorkPme,
-            work_domains: vec!["primemarketingexperts.com".to_string()],
+            default_profile: AccountProfile::Personal,
+            work_domains: Vec::new(),
             android_apk_path: None,
         }
     }
@@ -285,8 +285,8 @@ pub fn discover_deepgram_api_key() -> Option<(String, SecretKeySource)> {
     discover_api_key("DEEPGRAM_API_KEY")
 }
 
-/// Auto-discover an existing key such as `DEEPGRAM_API_KEY` (Chris's `Ctrl+G` voice tool reads
-/// it from the environment).
+/// Auto-discover an existing key such as `DEEPGRAM_API_KEY` (other local tools often read it
+/// from the environment).
 ///
 /// Lookup order (read-only, never executes shell code, never logs the value):
 /// 1. Process environment variable `env_name`.

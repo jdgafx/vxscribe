@@ -87,6 +87,10 @@ body {
 }
 
 .list { list-style: none; padding: 0; margin: 0; }
+.account-head { overflow-wrap: anywhere; margin-bottom: 0.4rem; }
+.account-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; }
+.account-controls .input { width: auto; }
+.check { display: inline-flex; align-items: center; gap: 0.4rem; min-height: 44px; }
 .list li { padding: 0.5rem 0; border-bottom: 1px solid var(--border); font-size: 0.9rem; }
 
 /* Nav, Settings › Providers, setup wizard */

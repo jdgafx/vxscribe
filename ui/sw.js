@@ -1,6 +1,6 @@
 // Network-first: the daemon ships the UI inside its binary, so a fresh copy is always
 // preferred; the cache only keeps the shell usable when the desktop is unreachable.
-const CACHE_NAME = "vxscribe-shell-v3";
+const CACHE_NAME = "vxscribe-shell-v4";
 const SHELL_ASSETS = ["/", "/styles.css", "/app.js", "/settings.js", "/manifest.webmanifest", "/icon.svg"];
 
 self.addEventListener("install", (event) => {

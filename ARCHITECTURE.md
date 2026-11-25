@@ -31,7 +31,7 @@
 | **Stage 0 (Contract)** | `Cargo.toml`, `ARCHITECTURE.md`, `crates/vx-core/**` | Domain types, fail-closed `VxError`, XDG config + chmod-600 `SecretStore`, `Ctrl+G` Deepgram key discovery, bundled SQLite schema + crash-safe job queue, and all async trait contracts. |
 | **Worker 1 (`vx-audio`)** | `crates/vx-audio/**` | Runtime `dlopen` `libpulse.so.0` + `libpulse-simple.so.0` passive capture (`L=Mic`, `R=Speaker Monitor`), speakerphone mono auto-detect, mid-call device-switch resilience, live RMS/peak telemetry, pure-Rust FLAC/WAV + Ogg/Opus (`ogg` + `libopus.so.0`) encoding, and botless OS meeting detector (PulseAudio active streams + passive KWin/Wayland/X11/Chrome window titles). |
 | **Worker 2 (`vx-providers`)** | `crates/vx-providers/**` | Deepgram Nova-3 default + OpenAI + Groq + AssemblyAI + Gemini + OpenRouter + optional local whisper.cpp STT; Deepgram Aura + OpenAI + ElevenLabs + Gemini + OpenRouter TTS; OpenRouter default + OpenAI + Anthropic + Gemini + optional local CLI hook LLM; live `"Refresh to Newest"` `ModelCatalogRefresher` for all live `/models` APIs; smart creative folder namer, speaker mapping, and structured Markdown notes generator. |
-| **Worker 3 (`vx-cloud`)** | `crates/vx-cloud/**` | Built-in OAuth 2.0 + PKCE localhost callback (Google Workspace/Personal + Microsoft 365 `chris@ndai.dev`); native Google Drive REST API v3 publisher (`01_Summary_and_Notes.md`, `02_Transcript.md`, `03_Transcript.json`, `04_Recording.*`, `INDEX.md`, `_Inbox` poller); unified Google Calendar + Gmail invites, Microsoft Graph Calendar + Mail, Apple iCloud CalDAV, and generic ICS feed sync; per-meeting account router (PME vs Personal + 1-click override). |
+| **Worker 3 (`vx-cloud`)** | `crates/vx-cloud/**` | Built-in OAuth 2.0 + PKCE localhost callback (any number of Google Workspace/Personal and Microsoft 365 accounts); native Google Drive REST API v3 publisher (`01_Summary_and_Notes.md`, `02_Transcript.md`, `03_Transcript.json`, `04_Recording.*`, `INDEX.md`, `_Inbox` poller); unified Google Calendar + Gmail invites, Microsoft Graph Calendar + Mail, Apple iCloud CalDAV, and generic ICS feed sync; per-meeting account router (Work vs Personal + 1-click override). |
 | **Worker 4 (`vx-app`, `ui`, `android`)** | `crates/vx-app/**`, `ui/**`, `android/**` | Full `vxscribe` daemon & CLI (`serve`, `doctor`, `install-systemd`), `axum` HTTP + WebSocket server (record/stop, live L/R meters, calendar events, provider settings + `"Refresh to Newest"`, OAuth connect flows, meeting library with Drive links, Android upload endpoint, QR pairing + Bearer auth middleware, `/download/vxscribe.apk`), background SQLite job runner, `ksni` KDE tray controls, responsive desktop + mobile PWA (`ui/`), and Android APK wrapper (`android/` with Foreground Service recorder + `Recordings/Call` & `Voice Recorder` auto-watcher + reproducible Docker build). |
 
 ---
@@ -68,3 +68,12 @@
 
 ## Fail-Closed Policy
 All unimplemented scaffold methods return `Err(VxError::NotImplemented { subsystem, feature })`. No mock implementations, no synthetic fallback data, and no optimistic success returns on failure.
+
+---
+
+## Built-in Sign-in Apps
+Connect Google / Connect Microsoft work with no setup because the sign-in apps are built into the binary (`crates/vx-app/src/accounts.rs`, `BuiltinClients`). Settings › Sign-in apps (saved in `secrets.json`) or the process environment (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `MS_CLIENT_ID`) override them.
+- **Google:** the Desktop-app client ID and secret come from the build environment, never from git. Build releases with:
+  `VXSCRIBE_GOOGLE_CLIENT_ID=... VXSCRIBE_GOOGLE_CLIENT_SECRET=... cargo build --release -p vx-app`
+  A build without them compiles with a `cargo:warning` and Connect Google then asks for a sign-in app in Settings.
+- **Microsoft:** a public client (no secret), so its Application (client) ID is the constant `MICROSOFT_CLIENT_ID` in `accounts.rs`. It is empty until the Entra app is registered (any organizational directory + personal accounts, platform "Mobile and desktop applications", redirect URI `http://localhost/callback`, public client flows on, delegated `openid email offline_access User.Read Calendars.Read`).

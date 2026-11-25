@@ -40,6 +40,8 @@ pub struct AppState {
     /// Last Settings "Test" result per provider and capability (memory only; never holds keys).
     /// Idempotent upload ids being written right now (a retry racing its original gets 409).
     pub uploads_in_flight: std::sync::Mutex<std::collections::HashSet<Uuid>>,
+    /// Sign-in apps built into this binary (tests swap in their own).
+    pub oauth_builtin: crate::accounts::BuiltinClients,
     pub provider_tests: std::sync::Mutex<
         std::collections::HashMap<
             (vx_core::ProviderVendor, vx_core::ModelCapability),
@@ -71,6 +73,7 @@ impl AppState {
             record_lock: tokio::sync::Mutex::new(()),
             provider_tests: Default::default(),
             uploads_in_flight: Default::default(),
+            oauth_builtin: crate::accounts::BuiltinClients::COMPILED,
         }
     }
 }
@@ -155,6 +158,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/devices", get(list_devices_handler))
         .route("/api/accounts", get(list_accounts_handler))
         .route("/api/accounts/connect", post(connect_account_handler))
+        .route(
+            "/api/accounts/{id}",
+            post(update_account_handler).delete(remove_account_handler),
+        )
         .route(
             "/api/accounts/client",
             post(settings::save_oauth_client).delete(settings::remove_oauth_client),
@@ -371,9 +378,74 @@ async fn connect_account_handler(
     Json(req): Json<ConnectRequest>,
 ) -> ApiResult<Response> {
     require_local_owner(&caller)?;
-    let config = crate::accounts::provider_config(&req.provider, &state.paths)?;
-    let auth_url = crate::accounts::begin_connect(state, config).await?;
-    Ok(Json(json!({ "auth_url": auth_url })).into_response())
+    let started = match crate::accounts::provider_config(&req.provider, &state) {
+        Ok(config) => crate::accounts::begin_connect(state, config).await,
+        Err(err) => Err(err),
+    };
+    match started {
+        Ok(auth_url) => Ok(Json(json!({ "auth_url": auth_url })).into_response()),
+        Err(err) => {
+            tracing::warn!(provider = %req.provider, error = %err, "sign-in could not start");
+            Err(err.into())
+        }
+    }
+}
+
+/// What the account list can change: read this calendar, upload meetings to this Drive, and
+/// whether its meetings count as Work or Personal.
+#[derive(serde::Deserialize)]
+struct AccountChange {
+    calendar_enabled: Option<bool>,
+    drive_enabled: Option<bool>,
+    profile: Option<vx_core::AccountProfile>,
+}
+
+async fn update_account_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+    Json(req): Json<AccountChange>,
+) -> ApiResult<Json<vx_core::ConnectedAccount>> {
+    require_local_owner(&caller)?;
+    let mut acct = state
+        .db
+        .list_accounts()?
+        .into_iter()
+        .find(|a| a.id == id)
+        .ok_or_else(|| VxError::NotFound(format!("account {id}")))?;
+    if let Some(on) = req.calendar_enabled {
+        acct.calendar_enabled = on;
+    }
+    if let Some(on) = req.drive_enabled {
+        let google = matches!(
+            acct.kind,
+            vx_core::CloudAccountKind::GooglePersonal | vx_core::CloudAccountKind::GoogleWorkspace
+        );
+        if on && !google {
+            return Err(VxError::InvalidInput(
+                "only Google accounts can receive meeting uploads (Google Drive)".into(),
+            )
+            .into());
+        }
+        acct.drive_enabled = on;
+    }
+    if let Some(profile) = req.profile {
+        acct.profile = profile;
+    }
+    state.db.upsert_account(&acct)?;
+    tracing::info!(account_id = %id, calendar = acct.calendar_enabled, uploads = acct.drive_enabled, profile = acct.profile.as_str(), "account settings changed");
+    Ok(Json(acct))
+}
+
+async fn remove_account_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+) -> ApiResult<Response> {
+    require_local_owner(&caller)?;
+    crate::accounts::remove_account(&state, id).await?;
+    tracing::info!(account_id = %id, "account removed");
+    Ok(Json(json!({ "removed": id })).into_response())
 }
 
 /// With an `Idempotency-Key`, the (caller, key) scope that, with the body's SHA-256, names the
@@ -880,9 +952,14 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(status, 400);
-        if std::env::var_os("GOOGLE_CLIENT_ID").is_none() {
-            let (status, body) = send(addr, "POST", "/api/accounts/connect", &local, google).await;
-            assert_eq!(status, 412, "no OAuth client configured: {body}");
+        if std::env::var_os("MS_CLIENT_ID").is_none() {
+            let microsoft = br#"{"provider":"microsoft"}"#;
+            let (status, body) =
+                send(addr, "POST", "/api/accounts/connect", &local, microsoft).await;
+            assert_eq!(
+                status, 412,
+                "no Microsoft sign-in app in the test build: {body}"
+            );
         }
         let (status, body) = send(addr, "GET", "/api/accounts", LOCAL, b"").await;
         assert_eq!(status, 200);
@@ -1245,7 +1322,7 @@ pub(crate) mod tests {
             saved.get_oauth_token("acct-1").is_some(),
             "OAuth token was lost"
         );
-        let google = crate::accounts::provider_config("google", &state.paths).unwrap();
+        let google = crate::accounts::provider_config("google", &state).unwrap();
         assert_eq!(google.client_id, client_id);
         let (_, body) = send(addr, "GET", "/api/settings", LOCAL, b"").await;
         assert!(!body.contains(client_id) && !body.contains(client_secret));
@@ -1270,6 +1347,17 @@ pub(crate) mod tests {
         let saved = SecretStore::load(&state.paths).unwrap();
         assert!(saved.get_api_key("GOOGLE_CLIENT_ID").is_none());
         assert!(saved.get_api_key("GOOGLE_CLIENT_SECRET").is_none());
+        // Removing the override falls back to the built-in app, shown without any of its value.
+        if std::env::var_os("GOOGLE_CLIENT_ID").is_none() {
+            let google = crate::accounts::provider_config("google", &state).unwrap();
+            assert_eq!(google.client_id, "builtin-id.apps.googleusercontent.com");
+            let (_, body) = send(addr, "GET", "/api/settings", LOCAL, b"").await;
+            assert!(body.contains(r#""source":"built_in""#), "{body}");
+            assert!(
+                !body.contains("builtin-secret") && !body.contains("••••cret"),
+                "{body}"
+            );
+        }
 
         for bad in [
             r#"{"vendor":"assembly_ai","api_key":"two words"}"#,

@@ -728,11 +728,11 @@ mod tests {
             ]
         })
         .await;
-        let acct = account(CloudAccountKind::GoogleWorkspace, AccountProfile::WorkPme);
+        let acct = account(CloudAccountKind::GoogleWorkspace, AccountProfile::Work);
         let bundle = PublishBundle {
             meeting_id: uuid::Uuid::new_v4(),
             account_id: acct.id,
-            folder_name: "2026-11-24_14-00_PME-Launch's Review".into(),
+            folder_name: "2026-11-24_14-00_Launch's Review".into(),
             summary_md: "# Summary".into(),
             transcript_md: "# Transcript".into(),
             transcript_json: "{}".into(),

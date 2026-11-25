@@ -1169,12 +1169,12 @@ mod tests {
         let event: CalendarEvent = serde_json::from_value(json!({
             "external_id": "event",
             "account_id": "00000000-0000-0000-0000-000000000000",
-            "profile": "work_pme",
+            "profile": "work",
             "title": "Acme Roofing AI launch",
             "start_time": now,
             "end_time": now,
             "organizer_email": null,
-            "organizer_name": "Chris Gentile",
+            "organizer_name": "Alex Rivera",
             "attendees": [
                 {"email":"sarah@example.com","display_name":"Sarah Lee","response_status":null},
                 {"email":"other@example.com","display_name":"sarah lee","response_status":null}
@@ -1185,7 +1185,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             keyterms_for_calendar(&event),
-            ["Acme Roofing AI launch", "Chris Gentile", "Sarah Lee"]
+            ["Acme Roofing AI launch", "Alex Rivera", "Sarah Lee"]
         );
     }
 }

@@ -695,8 +695,11 @@ mod tests {
     async fn account_email_reads_google_email_and_graph_upn() {
         let server = MockServer::start(|_| {
             vec![
-                json(200, r#"{"sub":"1","email":"Chris@Example.com"}"#),
-                json(200, r#"{"mail":null,"userPrincipalName":"chris@ndai.dev"}"#),
+                json(200, r#"{"sub":"1","email":"Someone@Example.com"}"#),
+                json(
+                    200,
+                    r#"{"mail":null,"userPrincipalName":"someone@contoso.example"}"#,
+                ),
                 json(200, r#"{"sub":"1"}"#),
             ]
         })
@@ -706,13 +709,13 @@ mod tests {
         g.userinfo_endpoint = format!("{}/userinfo", server.base);
         assert_eq!(
             flow.account_email(&g, "at").await.unwrap(),
-            "chris@example.com"
+            "someone@example.com"
         );
         let mut m = OAuthProviderConfig::microsoft365("mid");
         m.userinfo_endpoint = format!("{}/me", server.base);
         assert_eq!(
             flow.account_email(&m, "at").await.unwrap(),
-            "chris@ndai.dev"
+            "someone@contoso.example"
         );
         assert!(
             flow.account_email(&g, "at").await.is_err(),

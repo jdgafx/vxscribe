@@ -1047,7 +1047,7 @@ mod tests {
         serde_json::from_value(json!({
             "external_id": "event-1",
             "account_id": "00000000-0000-0000-0000-000000000000",
-            "profile": "work_pme",
+            "profile": "work",
             "title": "Acme planning",
             "start_time": "2026-11-24T19:30:00Z",
             "end_time": "2026-11-24T20:00:00Z",

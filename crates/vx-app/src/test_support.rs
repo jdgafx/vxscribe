@@ -67,6 +67,14 @@ impl AudioCapturer for FakeCapturer {
 /// The owner token every test state uses (see `server::tests::LOCAL`).
 pub const OWNER_TOKEN: &str = "test-owner-token-0123456789abcdefghijklmnopqrstuvwxyz";
 
+/// The test build's sign-in apps: Google built in, Microsoft not (as in a build made before the
+/// Microsoft app is registered).
+pub const TEST_BUILTIN: crate::accounts::BuiltinClients = crate::accounts::BuiltinClients {
+    google_client_id: Some("builtin-id.apps.googleusercontent.com"),
+    google_client_secret: Some("builtin-secret"),
+    microsoft_client_id: None,
+};
+
 pub fn test_state() -> (Arc<AppState>, PathBuf) {
     let root = std::env::temp_dir().join(format!("vx-app-test-{}", Uuid::new_v4()));
     let paths = XdgPaths {
@@ -80,12 +88,13 @@ pub fn test_state() -> (Arc<AppState>, PathBuf) {
     };
     std::fs::create_dir_all(&paths.config_dir).unwrap();
     std::fs::write(paths.config_dir.join("owner_token"), OWNER_TOKEN).unwrap();
-    let state = Arc::new(AppState::new(
+    let mut state = AppState::new(
         paths,
         AppConfig::default(),
         SecretStore::default(),
         Database::open_in_memory().unwrap(),
         Arc::new(FakeCapturer::default()),
-    ));
-    (state, root)
+    );
+    state.oauth_builtin = TEST_BUILTIN;
+    (Arc::new(state), root)
 }

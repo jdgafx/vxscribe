@@ -66,16 +66,15 @@ impl Pipeline {
 
     /// OAuth tokens of the connected accounts, refreshed with the client saved in `secrets.json`.
     fn credentials(&self) -> Arc<dyn vx_cloud::CredentialSource> {
-        let paths = &self.state.paths;
         let mut providers = Vec::new();
-        if let Ok(google) = crate::accounts::provider_config("google", paths) {
+        if let Ok(google) = crate::accounts::provider_config("google", &self.state) {
             let mut workspace = google.clone();
             workspace.kind = vx_core::CloudAccountKind::GoogleWorkspace;
             providers.extend([google, workspace]);
         }
-        providers.extend(crate::accounts::provider_config("microsoft", paths).ok());
+        providers.extend(crate::accounts::provider_config("microsoft", &self.state).ok());
         Arc::new(vx_cloud::SecretStoreCredentials::new(
-            paths.clone(),
+            self.state.paths.clone(),
             providers,
         ))
     }

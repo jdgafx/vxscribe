@@ -1,20 +1,9 @@
 // Settings › Providers and the first-run setup wizard (desktop owner only).
-// Uses `api`, `$`, `android`, `connectAccount` from app.js. Every API string goes in via textContent.
+// Uses `api`, `$`, `el`, `android`, `connectAccount`, `renderAccounts` from app.js. Every API string goes in via textContent.
 
 const CAPS = { stt: "Speech-to-text", llm: "Meeting notes" };
 let settings = null;
 let catalog = [];
-
-function el(tag, props = {}, ...children) {
-  const node = document.createElement(tag);
-  for (const [k, v] of Object.entries(props)) {
-    if (k === "class") node.className = v;
-    else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
-    else if (v !== undefined && v !== null && v !== false) node.setAttribute(k, v === true ? "" : v);
-  }
-  node.append(...children.filter((c) => c !== null && c !== undefined));
-  return node;
-}
 
 const jsonPost = (path, body, method = "POST") =>
   api(path, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -158,7 +147,8 @@ function keyBox(p, cap, { getModel, manage = false, testOnly = false, onChange }
 
 // OAuth app ("client") a Connect button signs in with. Saved values come back masked only.
 const CLIENT_LABEL = { google: "Google", microsoft: "Microsoft" };
-const clientState = (s) => (!s?.configured ? "not set" : `${s.source === "environment" ? "from the environment" : "saved"} ${s.masked}`);
+const CLIENT_SOURCE = { environment: "from the environment", saved: "saved", built_in: "built into this app" };
+const clientState = (s) => (!s?.configured ? "not set" : `${CLIENT_SOURCE[s.source] || s.source}${s.masked ? ` ${s.masked}` : ""}`);
 
 function clientBox(c, onChange) {
   const name = CLIENT_LABEL[c.provider];
@@ -313,7 +303,7 @@ async function refreshModels(status) {
 
 // ---------- Setup wizard ----------
 
-const wizard = { step: 0, stt: null, llm: null, profile: "work_pme", domains: "", boxes: {} };
+const wizard = { step: 0, stt: null, llm: null, profile: "personal", domains: "", boxes: {} };
 
 function choiceList(cap, selected, onPick) {
   const name = `pick-${cap}`;
@@ -356,26 +346,13 @@ function providerStep(cap, intro) {
 async function accountsStep() {
   const status = el("p", { class: "muted", role: "status" });
   const list = el("ul", { class: "list" });
-  const load = async () => {
-    try {
-      const items = await api("/api/accounts");
-      list.replaceChildren(...items.map((a) => el("li", {}, `${a.email} · ${a.kind} · ${a.profile}`)));
-      if (!items.length) list.replaceChildren(el("li", { class: "muted" }, "No accounts connected yet."));
-    } catch (err) {
-      list.replaceChildren(el("li", { class: "muted" }, err.message));
-    }
-  };
-  load();
+  renderAccounts(list);
   const btn = (provider, text) => el("button", { type: "button", class: "btn", onclick: async () => {
     await connectAccount(provider, status);
-    setTimeout(load, 4000);
+    setTimeout(() => renderAccounts(list), 4000);
   } }, text);
-  // Connect needs the OAuth app first; ask for it here unless it is already set.
-  const clients = (settings.oauth_clients || []).filter((c) => !c.client_id.configured).map((c) => clientBox(c));
   return el("div", {},
-    el("p", { class: "muted" }, "Connect your calendar and Drive once. Microsoft is optional. You can skip this and connect later from the Recorder page."),
-    clients.length ? el("p", { class: "muted" }, "Each Connect button needs the Client ID of your own OAuth app (Google Cloud console › Credentials › Desktop app; Microsoft Entra › App registrations). Paste it once:") : null,
-    ...clients,
+    el("p", { class: "muted" }, "Connect your calendars and Drives: as many Google and Microsoft accounts as you use. You can skip this and connect later from the Recorder page."),
     el("div", { class: "controls" }, btn("google", "Connect Google"), btn("microsoft", "Connect Microsoft")),
     status, list);
 }
@@ -386,18 +363,18 @@ function routingStep() {
       onchange: () => (wizard.profile = value) }),
     el("span", {}, el("strong", {}, title), el("small", { class: "muted" }, text)));
   const domains = el("input", { type: "text", class: "input", value: wizard.domains, spellcheck: "false",
-    "aria-label": "Work email domains", placeholder: "primemarketingexperts.com",
+    "aria-label": "Work email domains", placeholder: "example.com",
     oninput: (e) => (wizard.domains = e.target.value) });
   return el("div", {},
     el("p", { class: "muted" }, "Where should meetings go when nothing else decides? Meetings with people from your work domains always go to Work."),
     el("div", { class: "choices" },
-      opt("work_pme", "Work (PME Drive)", "Default for meetings with no calendar match."),
+      opt("work", "Work Drive", "Default for meetings with no calendar match."),
       opt("personal", "Personal Drive", "Default for meetings with no calendar match.")),
     el("div", { class: "field" }, el("span", { class: "field-label" }, "Work email domains (comma-separated)"), domains));
 }
 
 function finishStep() {
-  const route = wizard.profile === "personal" ? "Personal Drive" : "Work (PME Drive)";
+  const route = wizard.profile === "personal" ? "Personal Drive" : "Work Drive";
   return el("div", {},
     el("p", { class: "muted" }, "Click Finish to save. You can change any of this later in Settings."),
     el("ul", { class: "list" },
@@ -429,7 +406,7 @@ async function openWizard() {
     step: 0,
     stt: { ...settings.stt },
     llm: { ...settings.llm },
-    profile: settings.default_profile === "personal" ? "personal" : "work_pme",
+    profile: settings.default_profile === "work" ? "work" : "personal",
     domains: settings.work_domains.join(", "),
     boxes: {},
   });

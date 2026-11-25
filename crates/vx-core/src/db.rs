@@ -512,6 +512,16 @@ impl Database {
         Ok(out)
     }
 
+    /// Forget a connected account; false when no such account exists.
+    pub fn delete_account(&self, id: Uuid) -> VxResult<bool> {
+        let conn = self.lock_conn()?;
+        let n = conn.execute(
+            "DELETE FROM connected_accounts WHERE id = ?1",
+            params![id.to_string()],
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn insert_paired_device(&self, device: &PairedDevice) -> VxResult<()> {
         let conn = self.lock_conn()?;
         conn.execute(
@@ -593,7 +603,7 @@ fn parse_uuid(s: String) -> rusqlite::Result<Uuid> {
 
 fn parse_profile(s: &str) -> AccountProfile {
     match s {
-        "work_pme" => AccountProfile::WorkPme,
+        "work" | "work_pme" => AccountProfile::Work, // work_pme: older builds' name
         "personal" => AccountProfile::Personal,
         _ => AccountProfile::Custom,
     }

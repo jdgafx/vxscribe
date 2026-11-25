@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use vx_core::{AccountProfile, CalendarEvent, ConnectedAccount};
 
-/// Deterministic target-account routing decision (Work PME vs Personal + 1-click UI override).
+/// Deterministic target-account routing decision (Work vs Personal + 1-click UI override).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteDecision {
     pub profile: AccountProfile,
@@ -85,14 +85,18 @@ impl AccountRouter {
                 });
 
             let target_profile = if has_work_domain {
-                AccountProfile::WorkPme
+                AccountProfile::Work
             } else {
                 ev.profile
             };
 
+            // The event's own account first, so two same-profile Drives do not both get it.
+            let uploads = |a: &&ConnectedAccount| a.drive_enabled && a.profile == target_profile;
             if let Some(acct) = accounts
                 .iter()
-                .find(|a| a.drive_enabled && a.profile == target_profile)
+                .filter(uploads)
+                .find(|a| a.id == ev.account_id)
+                .or_else(|| accounts.iter().find(uploads))
             {
                 return RouteDecision {
                     profile: target_profile,
@@ -145,33 +149,27 @@ mod tests {
     }
 
     fn setup() -> (AccountRouter, Vec<ConnectedAccount>) {
-        let pme = account(CloudAccountKind::GoogleWorkspace, AccountProfile::WorkPme);
+        let work = account(CloudAccountKind::GoogleWorkspace, AccountProfile::Work);
         let personal = account(CloudAccountKind::GooglePersonal, AccountProfile::Personal);
-        let router = AccountRouter::new(
-            vec![" PrimeMarketingExperts.com ".into()],
-            AccountProfile::Personal,
-        );
-        (router, vec![pme, personal])
+        let router = AccountRouter::new(vec![" Example.COM ".into()], AccountProfile::Personal);
+        (router, vec![work, personal])
     }
 
     #[test]
-    fn pme_attendee_routes_to_pme_drive() {
+    fn work_domain_attendee_routes_to_work_drive() {
         let (r, accts) = setup();
         let d = r.resolve(
             &accts,
-            Some(&event(
-                AccountProfile::Personal,
-                "Bob@PrimeMarketingExperts.com",
-            )),
+            Some(&event(AccountProfile::Personal, "Bob@Example.com")),
             None,
         );
-        assert_eq!(d.profile, AccountProfile::WorkPme);
+        assert_eq!(d.profile, AccountProfile::Work);
         assert_eq!(d.target_account_id, Some(accts[0].id));
         assert!(!d.overridden_by_user);
     }
 
     #[test]
-    fn non_pme_meeting_routes_to_personal_drive() {
+    fn other_meeting_routes_to_personal_drive() {
         let (r, accts) = setup();
         let d = r.resolve(
             &accts,
@@ -185,20 +183,50 @@ mod tests {
     }
 
     #[test]
-    fn pme_calendar_event_routes_to_pme_even_without_pme_attendees() {
+    fn work_calendar_event_routes_to_work_even_without_work_attendees() {
         let (r, accts) = setup();
         let d = r.resolve(
             &accts,
-            Some(&event(AccountProfile::WorkPme, "client@acme.com")),
+            Some(&event(AccountProfile::Work, "client@acme.com")),
             None,
         );
         assert_eq!(d.target_account_id, Some(accts[0].id));
     }
 
     #[test]
+    fn microsoft_work_calendar_routes_to_the_google_work_drive() {
+        let (r, mut accts) = setup();
+        let mut ms = account(CloudAccountKind::Microsoft365, AccountProfile::Work);
+        ms.drive_enabled = false; // no Drive behind a Microsoft account
+        accts.push(ms);
+        let mut ev = event(AccountProfile::Work, "client@acme.com");
+        ev.account_id = accts[2].id;
+        let d = r.resolve(&accts, Some(&ev), None);
+        assert_eq!(d.target_account_id, Some(accts[0].id), "{}", d.reason);
+    }
+
+    #[test]
+    fn event_goes_to_its_own_account_when_two_share_a_profile() {
+        let (r, mut accts) = setup();
+        let second = account(CloudAccountKind::GoogleWorkspace, AccountProfile::Work);
+        accts.push(second);
+        let mut ev = event(AccountProfile::Work, "client@acme.com");
+        ev.account_id = accts[2].id;
+        assert_eq!(
+            r.resolve(&accts, Some(&ev), None).target_account_id,
+            Some(accts[2].id)
+        );
+        accts[2].drive_enabled = false; // uploads turned off there: the other Work Drive
+        assert_eq!(
+            r.resolve(&accts, Some(&ev), None).target_account_id,
+            Some(accts[0].id)
+        );
+    }
+
+    #[test]
     fn one_click_override_wins() {
         let (r, accts) = setup();
-        let ev = event(AccountProfile::WorkPme, "bob@primemarketingexperts.com");
+        let ev = event(AccountProfile::Work, "bob@example.com");
         let d = r.resolve(&accts, Some(&ev), Some(accts[1].id));
         assert_eq!(d.target_account_id, Some(accts[1].id));
         assert!(d.overridden_by_user);
@@ -207,7 +235,7 @@ mod tests {
     #[test]
     fn invalid_override_is_reported_and_auto_routed() {
         let (r, mut accts) = setup();
-        let ev = event(AccountProfile::Personal, "bob@primemarketingexperts.com");
+        let ev = event(AccountProfile::Personal, "bob@example.com");
         let unknown = Uuid::new_v4();
         let d = r.resolve(&accts, Some(&ev), Some(unknown));
         assert!(!d.overridden_by_user);

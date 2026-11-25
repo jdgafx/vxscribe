@@ -18,6 +18,17 @@ if (fromHash) {
 }
 const token = android?.token?.() || fromHash || store.get();
 const $ = (id) => document.getElementById(id);
+
+function el(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === "class") node.className = v;
+    else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else if (v !== undefined && v !== null && v !== false) node.setAttribute(k, v === true ? "" : v);
+  }
+  node.append(...children.filter((c) => c !== null && c !== undefined));
+  return node;
+}
 const onLoopback = /^(127\.|localhost$|\[::1\]$)/.test(location.hostname);
 
 async function api(path, options = {}) {
@@ -120,29 +131,83 @@ $("btn-pair-qr").addEventListener("click", async () => {
   }
 });
 
-async function loadAccounts() {
-  const list = $("accounts-list");
+const KIND_TEXT = { google_personal: "Google", google_workspace: "Google Workspace", microsoft_365: "Microsoft" };
+
+// One row per connected account: read its calendar, upload meetings to its Drive (Google
+// only), Work or Personal, Remove. Shared with the setup wizard (settings.js).
+async function renderAccounts(list) {
+  let items;
   try {
-    const items = await api("/api/accounts");
-    list.replaceChildren(
-      ...items.map((a) => {
-        const li = document.createElement("li");
-        li.textContent = `${a.email} · ${a.kind} · ${a.profile}`;
-        return li;
-      })
-    );
+    items = await api("/api/accounts");
   } catch (err) {
-    list.replaceChildren();
+    list.replaceChildren(el("li", { class: "muted" }, err.message));
+    return;
   }
+  // Polled every few seconds: redraw only when something changed, so a half-done Remove or an
+  // open menu is not reset.
+  const sig = JSON.stringify(items);
+  if (list.dataset.sig === sig) return;
+  list.dataset.sig = sig;
+  if (!items.length) {
+    list.replaceChildren(el("li", { class: "muted" }, "No accounts connected yet."));
+    return;
+  }
+  list.replaceChildren(...items.map((a) => {
+    const status = el("span", { class: "muted", role: "status" });
+    const change = async (body) => {
+      try {
+        await api(`/api/accounts/${a.id}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        status.textContent = "Saved.";
+      } catch (err) {
+        status.textContent = err.message;
+        delete list.dataset.sig;
+        renderAccounts(list);
+      }
+    };
+    const toggle = (field, text) => el("label", { class: "check" },
+      el("input", { type: "checkbox", checked: a[field], onchange: (e) => change({ [field]: e.target.checked }) }),
+      text);
+    const google = a.kind !== "microsoft_365";
+    const profile = el("select", { class: "input", "aria-label": `Meetings from ${a.email} are`,
+      onchange: (e) => change({ profile: e.target.value }) },
+      ...[["work", "Work meetings"], ["personal", "Personal meetings"]]
+        .map(([v, t]) => el("option", { value: v, selected: a.profile === v }, t)));
+    const remove = el("button", { type: "button", class: "btn ghost", onclick: async (e) => {
+      const btn = e.currentTarget;
+      if (!btn.dataset.armed) {
+        btn.dataset.armed = "1";
+        btn.textContent = "Click again to remove";
+        return;
+      }
+      try {
+        await api(`/api/accounts/${a.id}`, { method: "DELETE" });
+        renderAccounts(list);
+      } catch (err) {
+        status.textContent = err.message;
+      }
+    } }, "Remove");
+    return el("li", { class: "account" },
+      el("div", { class: "account-head" }, el("strong", {}, a.email), " ",
+        el("span", { class: "muted" }, KIND_TEXT[a.kind] || a.kind)),
+      el("div", { class: "account-controls" },
+        toggle("calendar_enabled", "Read calendar"),
+        google ? toggle("drive_enabled", "Upload meetings to Drive") : el("span", { class: "muted" }, "No Drive uploads"),
+        profile, remove, status));
+  }));
 }
+
+const loadAccounts = () => renderAccounts($("accounts-list"));
 
 // Consent pages we are willing to open; anything else from the API is shown, not followed.
 const CONSENT_HOSTS = ["accounts.google.com", "login.microsoftonline.com"];
 
-// Shared with the setup wizard (settings.js).
+// Shared with the setup wizard (settings.js). The tab opens only once the server has a sign-in
+// page for it; if sign-in cannot start, the reason shows here and no tab opens.
 async function connectAccount(provider, status) {
-  // Open the tab inside the click so popup blockers allow it; point it at consent below.
-  const tab = window.open("about:blank", "_blank");
   status.textContent = "Starting sign-in…";
   try {
     const { auth_url } = await api("/api/accounts/connect", {
@@ -151,9 +216,9 @@ async function connectAccount(provider, status) {
       body: JSON.stringify({ provider }),
     });
     if (!CONSENT_HOSTS.includes(new URL(auth_url).hostname)) throw new Error("unexpected sign-in URL");
+    const tab = window.open(auth_url, "_blank");
     if (tab) {
       tab.opener = null;
-      tab.location.href = auth_url;
       status.textContent = "Finish signing in in the new tab, then come back here.";
     } else {
       status.replaceChildren("Popup blocked: ");
@@ -165,7 +230,6 @@ async function connectAccount(provider, status) {
       status.append(link);
     }
   } catch (err) {
-    tab?.close();
     status.textContent = err.message;
   }
 }

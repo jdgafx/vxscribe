@@ -152,7 +152,7 @@ fn key_status(secrets: &SecretStore, vendor: ProviderVendor) -> Value {
 }
 
 /// The OAuth app each "Connect" button signs in with: (provider, client id name, secret name).
-/// Same names `accounts::provider_config` reads, in `secrets.json` or the environment.
+/// Same names `accounts::provider_config` reads, in `secrets.json`, the environment, or built in.
 const OAUTH_CLIENTS: &[(&str, &str, Option<&str>)] = &[
     ("google", "GOOGLE_CLIENT_ID", Some("GOOGLE_CLIENT_SECRET")),
     ("microsoft", "MS_CLIENT_ID", None),
@@ -171,13 +171,15 @@ fn oauth_client(provider: &str) -> VxResult<(&'static str, Option<&'static str>)
 }
 
 /// Configured or not, and only ever masked.
-fn named_secret_status(secrets: &SecretStore, name: &str) -> Value {
+fn named_secret_status(secrets: &SecretStore, name: &str, builtin: Option<&str>) -> Value {
     let saved = secrets.get_api_key(name).map(|v| ("saved", v.to_owned()));
     let env = || std::env::var(name).ok().filter(|v| !v.trim().is_empty());
     match saved.or_else(|| env().map(|v| ("environment", v))) {
         Some((source, v)) => {
             json!({ "configured": true, "source": source, "masked": mask_key(&v) })
         }
+        // Built into the binary: nothing of the value is shown.
+        None if builtin.is_some() => json!({ "configured": true, "source": "built_in" }),
         None => json!({ "configured": false, "source": null }),
     }
 }
@@ -228,14 +230,19 @@ fn view(state: &AppState) -> VxResult<Value> {
     out["default_profile"] = json!(config.default_profile);
     out["work_domains"] = json!(config.work_domains);
     out["providers"] = json!(providers);
+    let builtin = &state.oauth_builtin;
     out["oauth_clients"] = OAUTH_CLIENTS
         .iter()
         .map(|(provider, id, secret)| {
             json!({
                 "provider": provider,
                 "client_id_name": id,
-                "client_id": named_secret_status(&secrets, id),
-                "client_secret": secret.map(|s| named_secret_status(&secrets, s)),
+                "client_id": named_secret_status(&secrets, id, builtin.get(id)),
+                // The built-in secret only pairs with the built-in ID.
+                "client_secret": secret.map(|s| {
+                    let paired = secrets.get_api_key(id).is_none() && std::env::var(id).is_err();
+                    named_secret_status(&secrets, s, builtin.get(s).filter(|_| paired))
+                }),
             })
         })
         .collect();

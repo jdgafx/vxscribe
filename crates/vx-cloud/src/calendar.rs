@@ -901,8 +901,8 @@ mod tests {
         let server = MockServer::start(|_| {
             vec![
                 json(200, r#"{"nextPageToken":"p2","items":[
-                  {"id":"g1","summary":"PME Launch","start":{"dateTime":"2026-11-24T09:00:00-05:00"},"end":{"dateTime":"2026-11-24T10:00:00-05:00"},
-                   "organizer":{"email":"boss@primemarketingexperts.com","displayName":"Boss"},
+                  {"id":"g1","summary":"Launch","start":{"dateTime":"2026-11-24T09:00:00-05:00"},"end":{"dateTime":"2026-11-24T10:00:00-05:00"},
+                   "organizer":{"email":"boss@example.com","displayName":"Boss"},
                    "attendees":[{"email":"a@x.com","displayName":"A","responseStatus":"accepted"},{"email":"room@resource.calendar.google.com","resource":true}],
                    "hangoutLink":"https://meet.google.com/abc-defg-hij"},
                   {"id":"g2","status":"cancelled","start":{"dateTime":"2026-11-24T11:00:00Z"},"end":{"dateTime":"2026-11-24T12:00:00Z"}}]}"#),
@@ -911,7 +911,7 @@ mod tests {
             ]
         })
         .await;
-        let acct = account(CloudAccountKind::GoogleWorkspace, AccountProfile::WorkPme);
+        let acct = account(CloudAccountKind::GoogleWorkspace, AccountProfile::Work);
         let (s, e) = window();
         let evs = agg(&server, vec![]).list_events(&acct, s, e).await.unwrap();
         assert_eq!(evs.len(), 2);
@@ -920,16 +920,13 @@ mod tests {
             g1.start_time,
             Utc.with_ymd_and_hms(2026, 11, 24, 14, 0, 0).unwrap()
         );
-        assert_eq!(
-            g1.organizer_email.as_deref(),
-            Some("boss@primemarketingexperts.com")
-        );
+        assert_eq!(g1.organizer_email.as_deref(), Some("boss@example.com"));
         assert_eq!(g1.attendees.len(), 1);
         assert_eq!(
             g1.meeting_url.as_deref(),
             Some("https://meet.google.com/abc-defg-hij")
         );
-        assert_eq!(g1.profile, AccountProfile::WorkPme);
+        assert_eq!(g1.profile, AccountProfile::Work);
         let g3 = evs.iter().find(|e| e.external_id == "g3").unwrap();
         assert_eq!(g3.title, "(no title)");
         assert_eq!(g3.meeting_url.as_deref(), Some("https://zoom.us/j/1"));
@@ -1016,8 +1013,8 @@ mod tests {
     }
 
     const ICS: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n\
-BEGIN:VEVENT\r\nUID:u1\r\nSUMMARY:Weekly\\, PME sync\r\nDTSTART:20261124T140000Z\r\nDTEND:20261124T150000Z\r\n\
-ORGANIZER;CN=\"Boss Person\":mailto:boss@primemarketingexperts.com\r\n\
+BEGIN:VEVENT\r\nUID:u1\r\nSUMMARY:Weekly\\, team sync\r\nDTSTART:20261124T140000Z\r\nDTEND:20261124T150000Z\r\n\
+ORGANIZER;CN=\"Boss Person\":mailto:boss@example.com\r\n\
 ATTENDEE;CN=Al;PARTSTAT=ACCEPTED:MAILTO:al@x.com\r\nATTENDEE;CUTYPE=ROOM:mailto:room@x.com\r\n\
 DESCRIPTION:Join: https://meet.google.com/aaa-bbbb-ccc\\nThanks\r\nEND:VEVENT\r\n\
 BEGIN:VEVENT\r\nUID:u2\r\nSUMMARY:Lunch\r\nDTSTART;TZID=America/New_York:20261124T120000\r\nDURATION:PT1H30M\r\nEND:VEVENT\r\n\
@@ -1049,11 +1046,8 @@ END:VCALENDAR\r\n";
         assert!(ids.contains(&"u1") && ids.contains(&"u2") && ids.contains(&"u3"));
         assert!(!ids.contains(&"u4") && !ids.contains(&"u5"));
         let u1 = evs.iter().find(|e| e.external_id == "u1").unwrap();
-        assert_eq!(u1.title, "Weekly, PME sync");
-        assert_eq!(
-            u1.organizer_email.as_deref(),
-            Some("boss@primemarketingexperts.com")
-        );
+        assert_eq!(u1.title, "Weekly, team sync");
+        assert_eq!(u1.organizer_email.as_deref(), Some("boss@example.com"));
         assert_eq!(u1.organizer_name.as_deref(), Some("Boss Person"));
         assert_eq!(u1.attendees.len(), 1);
         assert_eq!(u1.attendees[0].email, "al@x.com");
