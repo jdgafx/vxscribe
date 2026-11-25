@@ -286,9 +286,7 @@ impl Pipeline {
             .ok_or_else(|| VxError::InvalidInput("meeting has no transcript".into()))?;
         let transcript: Transcript = serde_json::from_str(&transcript_json)?;
         if transcript.full_text.trim().is_empty() {
-            return Err(VxError::InvalidInput(
-                "transcript is empty; nothing to summarize".into(),
-            ));
+            return Err(VxError::Refused(vx_providers::stt::NO_SPEECH.into()));
         }
         let calendar_event = serde_json::from_str::<SummarizePayload>(&job.payload_json)
             .unwrap_or_default()
@@ -753,6 +751,49 @@ mod tests {
             .unwrap()
             .expect("requeued");
         assert_eq!((retry.kind, retry.attempts), (JobKind::Transcribe, 2));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Answers like Deepgram when it heard no words.
+    struct SilentStt;
+
+    #[async_trait]
+    impl SttProvider for SilentStt {
+        fn vendor(&self) -> ProviderVendor {
+            ProviderVendor::Deepgram
+        }
+        fn default_model(&self) -> &str {
+            "fake"
+        }
+        async fn transcribe(&self, _request: SttRequest) -> VxResult<Transcript> {
+            Err(VxError::Refused(vx_providers::stt::NO_SPEECH.into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recording_with_no_words_says_so_once_and_is_not_retried() {
+        let (state, root) = test_support::test_state();
+        recording::start_recording(&state).await.unwrap();
+        let meeting = recording::stop_recording(&state).await.unwrap();
+        let pipeline = Pipeline {
+            state: state.clone(),
+            stt: Some(Arc::new(SilentStt)),
+            llm: Some(Arc::new(FakeLlm)),
+            calendar: None,
+            drive: None,
+        };
+        assert!(pipeline.run_next().await.unwrap());
+        let m = state.db.get_meeting(meeting.id).unwrap().unwrap();
+        assert_eq!(m.status, MeetingStatus::Failed);
+        assert_eq!(
+            m.error_message.as_deref(),
+            Some("No speech was heard in this recording.")
+        );
+        let later = Utc::now() + chrono::Duration::hours(1);
+        assert!(
+            state.db.claim_next_job_at(later).unwrap().is_none(),
+            "no retry queued"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

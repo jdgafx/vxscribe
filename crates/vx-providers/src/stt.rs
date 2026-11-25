@@ -12,6 +12,10 @@ use vx_core::{
 
 use crate::common;
 
+/// What a meeting says when the transcription service heard no words in it. It is not a provider
+/// failure, so the pipeline does not retry it.
+pub const NO_SPEECH: &str = "No speech was heard in this recording.";
+
 const DEEPGRAM_LISTEN_URL: &str = "https://api.deepgram.com/v1/listen";
 const OPENAI_TRANSCRIPTIONS_URL: &str = "https://api.openai.com/v1/audio/transcriptions";
 const GROQ_TRANSCRIPTIONS_URL: &str = "https://api.groq.com/openai/v1/audio/transcriptions";
@@ -531,10 +535,8 @@ fn parse_deepgram_response(
         }
     }
     if segments.is_empty() {
-        return Err(VxError::Provider {
-            provider: vendor.as_str().to_owned(),
-            detail: "Deepgram response contained no transcript segments".to_owned(),
-        });
+        // Deepgram answered and heard no words: retrying the same audio cannot change that.
+        return Err(VxError::Refused(NO_SPEECH.to_owned()));
     }
     let full_text = segments
         .iter()
@@ -1094,6 +1096,25 @@ mod tests {
         assert_eq!(t.segments[0].start_sec, 0.2);
         assert_eq!(t.segments[0].speaker_id, "Speaker 2");
         assert_eq!(t.language.as_deref(), Some("en"));
+    }
+
+    #[test]
+    fn a_deepgram_answer_with_no_words_says_no_speech_was_heard_and_is_not_a_provider_failure() {
+        let empty = json!({"metadata":{"duration":26.2},"results":{"channels":[
+            {"alternatives":[{"transcript":"","confidence":0.0,"words":[]}]},
+            {"alternatives":[{"transcript":"","confidence":0.0,"words":[]}]}]}});
+        let err = parse_deepgram_response(
+            empty,
+            ProviderVendor::Deepgram,
+            "nova-3",
+            ChannelLayout::StereoMicLeftMonitorRight,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, VxError::Refused(m) if m == NO_SPEECH),
+            "{err:?}"
+        );
+        assert_eq!(err.to_string(), "No speech was heard in this recording.");
     }
 
     #[test]
