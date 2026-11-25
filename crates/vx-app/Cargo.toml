@@ -34,5 +34,6 @@ vx-core.workspace = true
 vx-providers.workspace = true
 
 [dev-dependencies]
+hound.workspace = true
 async-trait.workspace = true
 url.workspace = true

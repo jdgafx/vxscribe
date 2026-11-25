@@ -3,8 +3,8 @@
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 use vx_core::{
-    AccountProfile, CaptureConfig, ChannelLayout, Database, JobKind, MeetingRecord, MeetingStatus,
-    VxError, VxResult,
+    AccountProfile, CaptureArtifact, CaptureConfig, ChannelLayout, Database, JobKind,
+    MeetingRecord, MeetingStatus, VxError, VxResult,
 };
 
 use crate::server::AppState;
@@ -98,8 +98,40 @@ pub async fn stop_recording(state: &AppState) -> VxResult<MeetingRecord> {
         .active_session()
         .await
         .ok_or_else(|| VxError::InvalidInput("no active recording".into()))?;
-    let artifact = state.capturer.stop(session_id).await?;
+    let artifact = match state.capturer.stop(session_id).await {
+        Ok(artifact) => artifact,
+        // The capturer has already let the session go, so a second stop cannot help: salvage
+        // what it staged now, or fail the row instead of leaving it "recording" forever.
+        Err(err) => match recover_session(state, session_id).await {
+            Ok(Some(artifact)) => {
+                tracing::warn!(error = %err, %session_id, "capture stop failed; finalized its staged audio instead");
+                artifact
+            }
+            Ok(None) => {
+                mark_failed(state, session_id, &format!("recording failed: {err}"));
+                return Err(err);
+            }
+            Err(recover_err) => {
+                mark_failed(
+                    state,
+                    session_id,
+                    &format!(
+                        "recording failed: {err}; finalizing its staged audio also failed: {recover_err} (retried at next start)"
+                    ),
+                );
+                return Err(err);
+            }
+        },
+    };
+    finish_capture(state, session_id, artifact)
+}
 
+/// Store the finished capture on its meeting (re-creating a missing row) and queue transcription.
+fn finish_capture(
+    state: &AppState,
+    session_id: Uuid,
+    artifact: CaptureArtifact,
+) -> VxResult<MeetingRecord> {
     let mut meeting = match state.db.get_meeting(session_id)? {
         Some(m) => m,
         None => new_meeting(
@@ -118,10 +150,130 @@ pub async fn stop_recording(state: &AppState) -> VxResult<MeetingRecord> {
     meeting.audio_format = Some(artifact.format);
     meeting.duration_ms = Some(artifact.duration_ms);
     meeting.ended_at = Some(artifact.ended_at);
+    meeting.error_message = None;
     meeting.updated_at = Utc::now();
     state.db.upsert_meeting(&meeting)?;
     enqueue_transcribe(&state.db, session_id, artifact.layout)?;
     Ok(meeting)
+}
+
+/// Encode whatever PCM the capturer staged for `session_id` (crash or failed stop).
+async fn recover_session(state: &AppState, session_id: Uuid) -> VxResult<Option<CaptureArtifact>> {
+    let config = config_snapshot(state)?;
+    let format = state
+        .db
+        .get_meeting(session_id)?
+        .and_then(|m| m.audio_format)
+        .unwrap_or(config.default_audio_format);
+    let dir = state.paths.recordings_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        vx_audio::capture::recover_partial_capture(
+            &dir,
+            session_id,
+            format,
+            config.auto_detect_speakerphone,
+        )
+    })
+    .await
+    .map_err(|err| VxError::Audio(format!("capture recovery task failed: {err}")))?
+}
+
+fn mark_failed(state: &AppState, session_id: Uuid, message: &str) {
+    let result = state.db.get_meeting(session_id).and_then(|meeting| {
+        let Some(mut meeting) = meeting else {
+            return Ok(());
+        };
+        meeting.status = MeetingStatus::Failed;
+        meeting.error_message = Some(message.to_owned());
+        meeting.updated_at = Utc::now();
+        state.db.upsert_meeting(&meeting)
+    });
+    if let Err(err) = result {
+        tracing::error!(error = %err, %session_id, "failed to mark recording as failed");
+    }
+}
+
+/// Daemon start: a kill -9, crash or power loss leaves the capture staged and its row
+/// "recording". Finalize every staged capture into a playable file and queue it; fail rows that
+/// have nothing to recover. Returns how many recordings were recovered.
+pub async fn recover_interrupted_recordings(state: &AppState) -> usize {
+    let active = state.capturer.active_session().await;
+    let mut recovered = 0;
+    for session_id in vx_audio::capture::staged_capture_sessions(&state.paths.recordings_dir) {
+        if Some(session_id) == active {
+            continue;
+        }
+        let outcome = match recover_session(state, session_id).await {
+            Ok(Some(artifact)) => finish_capture(state, session_id, artifact).map(|_| true),
+            Ok(None) => Ok(false),
+            Err(err) => Err(err),
+        };
+        match outcome {
+            Ok(true) => {
+                recovered += 1;
+                tracing::info!(%session_id, "recovered an interrupted recording and queued it");
+            }
+            Ok(false) => {}
+            Err(err) => {
+                tracing::error!(error = %err, %session_id, "could not finalize an interrupted recording; its staged audio is kept");
+                mark_failed(
+                    state,
+                    session_id,
+                    &format!(
+                        "could not finalize the interrupted recording: {err} (retried at next start)"
+                    ),
+                );
+            }
+        }
+    }
+    let stuck = state.db.list_meetings(10_000).unwrap_or_else(|err| {
+        tracing::error!(error = %err, "could not list meetings for capture recovery");
+        Vec::new()
+    });
+    let default_format = config_snapshot(state).map(|c| c.default_audio_format);
+    for mut meeting in stuck
+        .into_iter()
+        .filter(|m| m.status == MeetingStatus::Recording && Some(m.id) != active)
+    {
+        let encoded = meeting
+            .audio_format
+            .or(default_format.as_ref().ok().copied())
+            .map(|format| {
+                state
+                    .paths
+                    .recordings_dir
+                    .join(format!("{}.{}", meeting.id, format.extension()))
+            })
+            .filter(|path| path.exists());
+        let Some(audio_path) = encoded else {
+            mark_failed(
+                state,
+                meeting.id,
+                "recording was interrupted before any audio was saved",
+            );
+            continue;
+        };
+        // The encode finished but the row was never updated (crash or DB error right after stop).
+        // shortcut: the layout is not recorded on disk, so stereo is assumed; store it if mono
+        // speakerphone files show up here.
+        meeting.status = MeetingStatus::Captured;
+        meeting.audio_path = Some(audio_path);
+        meeting.updated_at = Utc::now();
+        let queued = state.db.upsert_meeting(&meeting).and_then(|()| {
+            enqueue_transcribe(
+                &state.db,
+                meeting.id,
+                ChannelLayout::StereoMicLeftMonitorRight,
+            )
+        });
+        match queued {
+            Ok(()) => recovered += 1,
+            Err(err) => {
+                tracing::error!(error = %err, meeting_id = %meeting.id, "could not queue an encoded but unrecorded capture")
+            }
+        }
+    }
+    recovered
 }
 
 /// Called on SIGTERM/Ctrl-C and tray Quit so an in-flight capture is finalized, not lost.
@@ -134,5 +286,172 @@ pub async fn finalize_active_recording(state: &AppState) {
         Err(err) => {
             tracing::error!(error = %err, "failed to finalize active recording before exit")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use tokio::sync::{Mutex, broadcast};
+    use vx_core::{AppConfig, AudioCapturer, AudioFormat, AudioLevels, SecretStore, XdgPaths};
+
+    use super::*;
+    use crate::test_support::test_state;
+
+    /// What a killed capture leaves behind: hidden staged PCM (L=mic, R=monitor).
+    fn stage_pcm(dir: &std::path::Path, id: Uuid, seconds: usize) {
+        std::fs::create_dir_all(dir).unwrap();
+        let mut bytes = Vec::new();
+        for n in 0..seconds * 16_000 {
+            bytes.extend_from_slice(&((n % 200) as i16 * 50).to_le_bytes());
+            bytes.extend_from_slice(&(-3000i16).to_le_bytes());
+        }
+        std::fs::write(dir.join(format!(".{id}.pcm.partial")), bytes).unwrap();
+    }
+
+    fn recording_row(id: Uuid) -> MeetingRecord {
+        let mut m = new_meeting(
+            id,
+            "Recording".into(),
+            "desktop".into(),
+            AppConfig::default().default_profile,
+            Utc::now(),
+        );
+        m.audio_format = Some(AudioFormat::Wav);
+        m
+    }
+
+    fn queued_transcribe(db: &Database) -> Vec<Uuid> {
+        std::iter::from_fn(|| db.claim_next_job().unwrap())
+            .filter(|job| job.kind == JobKind::Transcribe)
+            .filter_map(|job| job.meeting_id)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn daemon_start_finalizes_a_killed_capture_and_fails_rows_with_nothing_staged() {
+        let (state, root) = test_state();
+        let killed = Uuid::new_v4();
+        let empty = Uuid::new_v4();
+        state.db.upsert_meeting(&recording_row(killed)).unwrap();
+        state.db.upsert_meeting(&recording_row(empty)).unwrap();
+        stage_pcm(&state.paths.recordings_dir, killed, 2);
+
+        assert_eq!(recover_interrupted_recordings(&state).await, 1);
+
+        let m = state.db.get_meeting(killed).unwrap().unwrap();
+        assert_eq!(m.status, MeetingStatus::Captured);
+        assert_eq!(m.duration_ms, Some(2_000));
+        let audio = m.audio_path.unwrap();
+        let reader = hound::WavReader::open(&audio).unwrap();
+        assert_eq!(reader.spec().channels, 2);
+        assert_eq!(reader.duration(), 32_000);
+        let gone = state.db.get_meeting(empty).unwrap().unwrap();
+        assert_eq!(gone.status, MeetingStatus::Failed);
+        assert!(gone.error_message.is_some());
+        assert_eq!(queued_transcribe(&state.db), vec![killed]);
+        // Idempotent: a second start finds nothing left to do.
+        assert_eq!(recover_interrupted_recordings(&state).await, 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn daemon_start_queues_an_encoded_capture_whose_row_was_never_updated() {
+        let (state, root) = test_state();
+        let id = Uuid::new_v4();
+        state.db.upsert_meeting(&recording_row(id)).unwrap();
+        std::fs::create_dir_all(&state.paths.recordings_dir).unwrap();
+        let audio = state.paths.recordings_dir.join(format!("{id}.wav"));
+        std::fs::write(&audio, b"RIFF").unwrap();
+
+        assert_eq!(recover_interrupted_recordings(&state).await, 1);
+        let m = state.db.get_meeting(id).unwrap().unwrap();
+        assert_eq!(m.status, MeetingStatus::Captured);
+        assert_eq!(m.audio_path, Some(audio));
+        assert_eq!(queued_transcribe(&state.db), vec![id]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A capturer whose stop fails after staging audio (e.g. a write/sync error).
+    struct FailingStop {
+        active: Mutex<Option<CaptureConfig>>,
+        stage_audio: bool,
+    }
+
+    #[async_trait]
+    impl AudioCapturer for FailingStop {
+        async fn start(&self, config: CaptureConfig) -> VxResult<()> {
+            if self.stage_audio {
+                stage_pcm(&config.output_dir, config.session_id, 1);
+            }
+            *self.active.lock().await = Some(config);
+            Ok(())
+        }
+        async fn stop(&self, _: Uuid) -> VxResult<CaptureArtifact> {
+            self.active.lock().await.take();
+            Err(VxError::Audio(
+                "sync failed: no space left on device".into(),
+            ))
+        }
+        async fn active_session(&self) -> Option<Uuid> {
+            self.active.lock().await.as_ref().map(|c| c.session_id)
+        }
+        fn subscribe_levels(&self) -> broadcast::Receiver<AudioLevels> {
+            broadcast::channel(1).1
+        }
+    }
+
+    fn failing_state(stage_audio: bool) -> (Arc<AppState>, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("vx-rec-test-{}", Uuid::new_v4()));
+        let paths = XdgPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            state_dir: root.join("state"),
+            recordings_dir: root.join("data/recordings"),
+            config_file: root.join("config/config.json"),
+            secrets_file: root.join("config/secrets.json"),
+            db_file: root.join("data/vxscribe.db"),
+        };
+        let config = AppConfig {
+            default_audio_format: AudioFormat::Wav,
+            ..AppConfig::default()
+        };
+        let capturer = Arc::new(FailingStop {
+            active: Mutex::new(None),
+            stage_audio,
+        });
+        let state = AppState::new(
+            paths,
+            config,
+            SecretStore::default(),
+            Database::open_in_memory().unwrap(),
+            capturer,
+        );
+        (Arc::new(state), root)
+    }
+
+    #[tokio::test]
+    async fn a_failed_stop_salvages_the_staged_audio() {
+        let (state, root) = failing_state(true);
+        let id = start_recording(&state).await.unwrap();
+        let meeting = stop_recording(&state).await.unwrap();
+        assert_eq!(meeting.id, id);
+        assert_eq!(meeting.status, MeetingStatus::Captured);
+        assert!(hound::WavReader::open(meeting.audio_path.unwrap()).is_ok());
+        assert_eq!(queued_transcribe(&state.db), vec![id]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_failed_stop_with_nothing_staged_fails_the_row_instead_of_leaving_it_recording() {
+        let (state, root) = failing_state(false);
+        let id = start_recording(&state).await.unwrap();
+        assert!(stop_recording(&state).await.is_err());
+        let m = state.db.get_meeting(id).unwrap().unwrap();
+        assert_eq!(m.status, MeetingStatus::Failed);
+        assert!(m.error_message.unwrap().contains("no space left"));
+        let _ = std::fs::remove_dir_all(root);
     }
 }

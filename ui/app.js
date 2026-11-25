@@ -69,6 +69,7 @@ async function loadMeetings() {
 async function recordAction(path) {
   const status = $("recorder-status");
   status.textContent = "…";
+  $("mic-warning").hidden = true;
   try {
     const data = await api(path, { method: "POST" });
     status.textContent = data.session_id ? `Recording ${data.session_id}` : `Saved: ${data.title}`;
@@ -87,6 +88,7 @@ function connectMeters() {
     const lv = JSON.parse(event.data);
     $("meter-left").value = lv.left_mic_peak;
     $("meter-right").value = lv.right_monitor_peak;
+    $("mic-warning").hidden = !lv.mic_too_quiet;
   };
   ws.onclose = () => setTimeout(connectMeters, 3000);
 }

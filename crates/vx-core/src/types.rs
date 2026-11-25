@@ -71,6 +71,9 @@ pub struct AudioLevels {
     /// Elapsed recording duration in milliseconds.
     pub elapsed_ms: u64,
     pub timestamp: DateTime<Utc>,
+    /// The mic carries speech but too quietly to transcribe well (raise the mic input level).
+    #[serde(default)]
+    pub mic_too_quiet: bool,
 }
 
 /// Parameters to start an in-process passive capture session.
