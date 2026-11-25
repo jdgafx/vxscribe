@@ -36,7 +36,14 @@ object Uploader {
      * [idempotencyKey] must be the same on every retry of one recording, so a retry whose first
      * attempt reached the desktop (but whose response was lost) does not create a second meeting.
      */
-    fun upload(pairing: Pairing, fileName: String, body: RequestBody, idempotencyKey: String): UploadResult {
+    fun upload(
+        pairing: Pairing,
+        fileName: String,
+        body: RequestBody,
+        idempotencyKey: String,
+        startMs: Long? = null,
+        endMs: Long? = null,
+    ): UploadResult {
         val multipart = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart("file", fileName, body)
@@ -45,6 +52,13 @@ object Uploader {
             .url("${pairing.server}/api/upload")
             .header("Authorization", "Bearer ${pairing.token}")
             .header("Idempotency-Key", idempotencyKey)
+            .apply {
+                // When the call happened, so the desktop matches it to the right calendar event.
+                if (startMs != null && endMs != null) {
+                    header("X-Recording-Start", startMs.toString())
+                    header("X-Recording-End", endMs.toString())
+                }
+            }
             .post(multipart)
             .build()
         return try {
@@ -80,11 +94,18 @@ object Uploader {
 class PendingUploadWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params) {
     override fun doWork(): Result {
         val pairing = PairingStore.load(applicationContext) ?: return Result.failure()
+        val dir = pendingDir(applicationContext)
+        // A killed recording: Ogg plays up to its last page. A legacy MP4 `.part` has no index and
+        // is sent anyway, so it shows up on the desktop as a failed meeting instead of vanishing.
+        for (part in PendingRecordings.orphans(dir.listFiles().orEmpty().toList(), RecordingForegroundService.activeOutput)) {
+            if (!part.renameTo(PendingRecordings.finalFile(part))) Log.w("VXScribe", "cannot finalize ${part.name}")
+        }
         var retry = false
-        for (file in pendingDir(applicationContext).listFiles().orEmpty().filter { it.extension == "m4a" }) {
-            // Name + size: stable across retries, different for every recording.
-            val key = "file:" + file.name.replace(Regex("[^A-Za-z0-9._-]"), "_").take(150) + ":" + file.length()
-            when (Uploader.upload(pairing, file.name, file.asRequestBody("audio/mp4".toMediaTypeOrNull()), key)) {
+        for (file in dir.listFiles().orEmpty().filter(PendingRecordings::isUploadable)) {
+            val up = PendingRecordings.upload(file)
+            val mime = if (file.extension == "ogg") "audio/ogg" else "audio/mp4"
+            val body = file.asRequestBody(mime.toMediaTypeOrNull())
+            when (Uploader.upload(pairing, up.displayName, body, up.key, up.startMs, up.endMs)) {
                 UploadResult.OK -> file.delete()
                 UploadResult.REJECTED -> file.renameTo(File(file.path + ".rejected"))
                 UploadResult.RETRY -> retry = true

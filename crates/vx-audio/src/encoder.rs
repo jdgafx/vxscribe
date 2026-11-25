@@ -69,6 +69,147 @@ pub fn encode_interleaved_i16(
     encoder.finish()
 }
 
+/// Checks that a file this crate encoded is decodable to its end and complete (the stream's
+/// final frame/page is intact and its declared length matches): WAV by decoding every sample,
+/// FLAC by STREAMINFO plus the CRC-16 and frame number of the last frame, Ogg/Opus by reading
+/// every page to the end-of-stream page. `channels` / `frames` (per channel) are checked when
+/// known. Returns the frame count.
+pub fn verify_encoded_file(
+    path: &Path,
+    format: AudioFormat,
+    channels: Option<u16>,
+    frames: Option<u64>,
+) -> VxResult<u64> {
+    let bad = |why: String| VxError::Encode(format!("{} is damaged: {why}", path.display()));
+    let (found_channels, found_frames) = match format {
+        AudioFormat::Wav => {
+            let mut reader = hound::WavReader::open(path).map_err(|e| bad(e.to_string()))?;
+            let spec = reader.spec();
+            let declared = u64::from(reader.duration());
+            let mut samples = 0u64;
+            for sample in reader.samples::<i16>() {
+                sample.map_err(|e| bad(e.to_string()))?;
+                samples += 1;
+            }
+            if samples != declared * u64::from(spec.channels) {
+                return Err(bad(format!(
+                    "{samples} samples, header declares {declared} frames"
+                )));
+            }
+            (spec.channels, declared)
+        }
+        AudioFormat::Flac => verify_flac(File::open(path)?).map_err(bad)?,
+        AudioFormat::OggOpus => verify_ogg_opus(File::open(path)?).map_err(bad)?,
+        AudioFormat::M4a => return Err(bad("m4a is not a capture format".into())),
+    };
+    if channels.is_some_and(|c| c != found_channels) || frames.is_some_and(|f| f != found_frames) {
+        return Err(bad(format!(
+            "{found_channels} channels x {found_frames} frames, expected {channels:?} x {frames:?}"
+        )));
+    }
+    Ok(found_frames)
+}
+
+fn verify_flac(mut file: File) -> Result<(u16, u64), String> {
+    use std::io::Read;
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut head = [0u8; 42];
+    file.read_exact(&mut head)
+        .map_err(|_| "no FLAC STREAMINFO")?;
+    if &head[..4] != b"fLaC" {
+        return Err("no FLAC STREAMINFO".into());
+    }
+    let info = &head[8..42];
+    let max_block = u64::from(u16::from_be_bytes([info[2], info[3]]));
+    let max_frame = u64::from(u32::from_be_bytes([0, info[7], info[8], info[9]]));
+    let channels = u16::from((info[12] >> 1) & 0x7) + 1;
+    let total = (u64::from(info[13] & 0x0f) << 32)
+        | u64::from(u32::from_be_bytes([info[14], info[15], info[16], info[17]]));
+    if total == 0 || max_block == 0 || len < 42 + 8 {
+        return Err("no audio frames".into());
+    }
+    // Only the tail that can hold the last frame is read (an unknown max size reads it all).
+    let start = if max_frame == 0 {
+        42
+    } else {
+        len.saturating_sub(max_frame + 16).max(42)
+    };
+    file.seek(SeekFrom::Start(start))
+        .map_err(|e| e.to_string())?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail).map_err(|e| e.to_string())?;
+    let end = tail.len() - 2;
+    let crc = u16::from_be_bytes([tail[end], tail[end + 1]]);
+    let last_number = (total - 1) / max_block;
+    // The file must end exactly with the last frame: sync code, matching CRC-16, right number.
+    let intact = (0..end.saturating_sub(5)).rev().any(|i| {
+        tail[i] == 0xFF
+            && tail[i + 1] == 0xF8
+            && flac_utf8_number(&tail[i + 4..end]) == Some(last_number)
+            && flac_crc16(&tail[i..end]) == crc
+    });
+    if !intact {
+        return Err("the last FLAC frame is missing or torn".into());
+    }
+    Ok((channels, total))
+}
+
+fn flac_crc16(bytes: &[u8]) -> u16 {
+    bytes.iter().fold(0u16, |mut crc, byte| {
+        crc ^= u16::from(*byte) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x8005
+            } else {
+                crc << 1
+            };
+        }
+        crc
+    })
+}
+
+/// FLAC's UTF-8-style coded frame number.
+fn flac_utf8_number(bytes: &[u8]) -> Option<u64> {
+    let first = *bytes.first()?;
+    let extra = match first.leading_ones() {
+        0 => return Some(u64::from(first)),
+        n @ 2..=7 => n as usize - 1,
+        _ => return None,
+    };
+    let mut value = u64::from(first & (0x7F >> (extra + 1)));
+    for byte in bytes.get(1..=extra)? {
+        if byte & 0xC0 != 0x80 {
+            return None;
+        }
+        value = (value << 6) | u64::from(byte & 0x3F);
+    }
+    Some(value)
+}
+
+fn verify_ogg_opus(file: File) -> Result<(u16, u64), String> {
+    let mut reader = ogg::PacketReader::new(std::io::BufReader::new(file));
+    let head = reader
+        .read_packet()
+        .map_err(|e| e.to_string())?
+        .filter(|p| p.data.len() >= 19 && p.data.starts_with(b"OpusHead"))
+        .ok_or("no OpusHead")?;
+    let channels = u16::from(head.data[9]);
+    let pre_skip = u64::from(u16::from_le_bytes([head.data[10], head.data[11]]));
+    let rate = u64::from(u32::from_le_bytes(
+        head.data[12..16].try_into().expect("4 bytes"),
+    ));
+    let mut last = None;
+    while let Some(packet) = reader.read_packet().map_err(|e| e.to_string())? {
+        last = Some((packet.last_in_stream(), packet.absgp_page()));
+    }
+    match last {
+        Some((true, granule)) if granule > pre_skip && rate > 0 => {
+            Ok((channels, (granule - pre_skip) * rate / 48_000))
+        }
+        _ => Err("the Ogg stream has no end-of-stream page".into()),
+    }
+}
+
 struct WavEncoder {
     writer: Option<hound::WavWriter<BufWriter<File>>>,
     path: std::path::PathBuf,
@@ -678,6 +819,53 @@ mod tests {
             }
             assert!(audio_packets >= 3);
             let _ = fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn verify_accepts_every_complete_encode_and_rejects_torn_ones() {
+        // 40 s: past FLAC frame 128 (~33 s), where frame numbers become multi-byte.
+        let frames = 40 * 16_000 + 123;
+        for format in [AudioFormat::Wav, AudioFormat::Flac, AudioFormat::OggOpus] {
+            for channels in [1u16, 2] {
+                let path = temp_path(format.extension());
+                let pcm = synthetic(usize::from(channels), frames);
+                match encode_interleaved_i16(&path, format, 16_000, channels, &pcm) {
+                    Err(VxError::Encode(m)) if m.contains("libopus.so.0 is unavailable") => {
+                        continue;
+                    }
+                    other => other.unwrap(),
+                };
+                let label = format!("{format:?} x{channels}");
+                let n = frames as u64;
+                assert_eq!(
+                    verify_encoded_file(&path, format, Some(channels), Some(n)).unwrap(),
+                    n,
+                    "{label}"
+                );
+                assert_eq!(
+                    verify_encoded_file(&path, format, None, None).unwrap(),
+                    n,
+                    "{label}"
+                );
+                assert!(
+                    verify_encoded_file(&path, format, Some(3 - channels), None).is_err(),
+                    "{label}"
+                );
+                assert!(
+                    verify_encoded_file(&path, format, None, Some(n + 1)).is_err(),
+                    "{label}"
+                );
+                let whole = fs::read(&path).unwrap();
+                for cut in [1, 2, 3, 100, 5_000, whole.len() / 2, whole.len() - 30] {
+                    fs::write(&path, &whole[..whole.len() - cut]).unwrap();
+                    assert!(
+                        verify_encoded_file(&path, format, None, None).is_err(),
+                        "{label} cut {cut} bytes"
+                    );
+                }
+                let _ = fs::remove_file(path);
+            }
         }
     }
 

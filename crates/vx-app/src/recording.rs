@@ -239,13 +239,15 @@ pub async fn recover_interrupted_recordings(state: &AppState) -> usize {
             .audio_format
             .or(default_format.as_ref().ok().copied())
             .map(|format| {
-                state
-                    .paths
-                    .recordings_dir
-                    .join(format!("{}.{}", meeting.id, format.extension()))
+                let path = state.paths.recordings_dir.join(format!(
+                    "{}.{}",
+                    meeting.id,
+                    format.extension()
+                ));
+                (path, format)
             })
-            .filter(|path| path.exists());
-        let Some(audio_path) = encoded else {
+            .filter(|(path, _)| path.exists());
+        let Some((audio_path, format)) = encoded else {
             mark_failed(
                 state,
                 meeting.id,
@@ -253,6 +255,17 @@ pub async fn recover_interrupted_recordings(state: &AppState) -> usize {
             );
             continue;
         };
+        // No PCM is left to rebuild from: a damaged file is kept for diagnosis, never queued.
+        if let Err(err) = vx_audio::verify_encoded_file(&audio_path, format, None, None) {
+            mark_failed(
+                state,
+                meeting.id,
+                &format!(
+                    "the interrupted recording's audio file is damaged and was kept as is: {err}"
+                ),
+            );
+            continue;
+        }
         // The encode finished but the row was never updated (crash or DB error right after stop).
         // shortcut: the layout is not recorded on disk, so stereo is assumed; store it if mono
         // speakerphone files show up here.
@@ -273,7 +286,48 @@ pub async fn recover_interrupted_recordings(state: &AppState) -> usize {
             }
         }
     }
-    recovered
+    recovered + requeue_unqueued_captures(state)
+}
+
+/// The channel layout a re-queued transcription assumes for a meeting.
+/// shortcut: desktop captures are assumed stereo mic|monitor (the capture's own layout lives
+/// only in the first job's payload); store it on the meeting if mono captures appear.
+pub fn assumed_layout(meeting: &MeetingRecord) -> ChannelLayout {
+    if meeting.source == "desktop" {
+        ChannelLayout::StereoMicLeftMonitorRight
+    } else {
+        ChannelLayout::MonoExternal
+    }
+}
+
+/// A crash between saving a Captured row and queueing its job (capture, upload or retry)
+/// leaves audio no step will ever pick up: queue it.
+fn requeue_unqueued_captures(state: &AppState) -> usize {
+    let meetings = state.db.list_meetings(10_000).unwrap_or_default();
+    let mut queued = 0;
+    for meeting in meetings.iter().filter(|m| {
+        m.status == MeetingStatus::Captured && m.audio_path.as_ref().is_some_and(|p| p.exists())
+    }) {
+        let result = state
+            .db
+            .has_open_job(meeting.id, JobKind::Transcribe)
+            .and_then(|open| {
+                (!open)
+                    .then(|| enqueue_transcribe(&state.db, meeting.id, assumed_layout(meeting)))
+                    .transpose()
+            });
+        match result {
+            Ok(Some(())) => {
+                queued += 1;
+                tracing::info!(meeting_id = %meeting.id, "queued a captured meeting whose transcription job was lost");
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::error!(error = %err, meeting_id = %meeting.id, "could not queue a captured meeting")
+            }
+        }
+    }
+    queued
 }
 
 /// Called on SIGTERM/Ctrl-C and tray Quit so an in-flight capture is finalized, not lost.
@@ -357,6 +411,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    fn write_wav(path: &std::path::Path, frames: usize) {
+        let pcm: Vec<i16> = (0..frames * 2).map(|n| (n % 300) as i16).collect();
+        vx_audio::encode_interleaved_i16(path, AudioFormat::Wav, 16_000, 2, &pcm).unwrap();
+    }
+
     #[tokio::test]
     async fn daemon_start_queues_an_encoded_capture_whose_row_was_never_updated() {
         let (state, root) = test_state();
@@ -364,13 +423,93 @@ mod tests {
         state.db.upsert_meeting(&recording_row(id)).unwrap();
         std::fs::create_dir_all(&state.paths.recordings_dir).unwrap();
         let audio = state.paths.recordings_dir.join(format!("{id}.wav"));
-        std::fs::write(&audio, b"RIFF").unwrap();
+        write_wav(&audio, 16_000);
 
         assert_eq!(recover_interrupted_recordings(&state).await, 1);
         let m = state.db.get_meeting(id).unwrap().unwrap();
         assert_eq!(m.status, MeetingStatus::Captured);
         assert_eq!(m.audio_path, Some(audio));
         assert_eq!(queued_transcribe(&state.db), vec![id]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn daemon_start_fails_a_torn_encoded_capture_with_no_pcm_and_keeps_the_file() {
+        let (state, root) = test_state();
+        let id = Uuid::new_v4();
+        state.db.upsert_meeting(&recording_row(id)).unwrap();
+        std::fs::create_dir_all(&state.paths.recordings_dir).unwrap();
+        let audio = state.paths.recordings_dir.join(format!("{id}.wav"));
+        std::fs::write(&audio, b"RIFF").unwrap();
+
+        assert_eq!(recover_interrupted_recordings(&state).await, 0);
+        let m = state.db.get_meeting(id).unwrap().unwrap();
+        assert_eq!(m.status, MeetingStatus::Failed);
+        assert!(m.error_message.unwrap().contains("damaged"));
+        assert_eq!(
+            std::fs::read(&audio).unwrap(),
+            b"RIFF",
+            "kept for diagnosis"
+        );
+        assert!(queued_transcribe(&state.db).is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn daemon_start_rebuilds_a_torn_final_file_from_the_staged_pcm() {
+        let (state, root) = test_state();
+        let id = Uuid::new_v4();
+        state.db.upsert_meeting(&recording_row(id)).unwrap();
+        stage_pcm(&state.paths.recordings_dir, id, 2);
+        let audio = state.paths.recordings_dir.join(format!("{id}.wav"));
+        std::fs::write(&audio, b"RIFF").unwrap();
+
+        assert_eq!(recover_interrupted_recordings(&state).await, 1);
+        let m = state.db.get_meeting(id).unwrap().unwrap();
+        assert_eq!(m.status, MeetingStatus::Captured);
+        let reader = hound::WavReader::open(m.audio_path.unwrap()).unwrap();
+        assert_eq!(reader.duration(), 32_000);
+        assert!(
+            !state
+                .paths
+                .recordings_dir
+                .join(format!(".{id}.pcm.partial"))
+                .exists()
+        );
+        assert_eq!(queued_transcribe(&state.db), vec![id]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn daemon_start_queues_a_captured_meeting_whose_job_was_never_written() {
+        let (state, root) = test_state();
+        let id = Uuid::new_v4();
+        let mut m = recording_row(id);
+        m.status = MeetingStatus::Captured;
+        m.source = "android:P".into();
+        std::fs::create_dir_all(&state.paths.recordings_dir).unwrap();
+        let audio = state.paths.recordings_dir.join(format!("{id}.m4a"));
+        std::fs::write(&audio, b"phone audio").unwrap();
+        m.audio_path = Some(audio);
+        m.audio_format = Some(AudioFormat::M4a);
+        // Crash after the Captured upsert, before enqueue_transcribe.
+        state.db.upsert_meeting(&m).unwrap();
+
+        assert_eq!(recover_interrupted_recordings(&state).await, 1);
+        let job = state
+            .db
+            .claim_next_job()
+            .unwrap()
+            .expect("transcribe queued");
+        assert_eq!((job.kind, job.meeting_id), (JobKind::Transcribe, Some(id)));
+        assert!(
+            job.payload_json.contains("mono_external"),
+            "{}",
+            job.payload_json
+        );
+        // A queued or running job is left alone: no duplicate on the next start.
+        assert_eq!(recover_interrupted_recordings(&state).await, 0);
+        assert!(state.db.claim_next_job().unwrap().is_none());
         let _ = std::fs::remove_dir_all(root);
     }
 

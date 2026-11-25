@@ -288,6 +288,17 @@ impl Database {
         Ok(())
     }
 
+    /// Whether `meeting_id` has a `kind` job still queued or running.
+    pub fn has_open_job(&self, meeting_id: Uuid, kind: JobKind) -> VxResult<bool> {
+        let conn = self.lock_conn()?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE meeting_id = ?1 AND kind = ?2 \
+             AND status IN ('queued', 'running'))",
+            params![meeting_id.to_string(), kind.as_str()],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn claim_next_job(&self) -> VxResult<Option<PipelineJob>> {
         self.claim_next_job_at(Utc::now())
     }

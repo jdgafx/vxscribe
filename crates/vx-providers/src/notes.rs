@@ -28,7 +28,8 @@ impl MeetingNotesGenerator {
         model_override: Option<&str>,
     ) -> VxResult<MeetingNotes> {
         let model = model_override.filter(|m| !m.trim().is_empty());
-        let parts = split_segments(&transcript.segments, MAX_TRANSCRIPT_CHARS);
+        let segments = bound_segments(&transcript.segments, MAX_TRANSCRIPT_CHARS);
+        let parts = split_segments(&segments, MAX_TRANSCRIPT_CHARS);
         if parts.len() <= 1 {
             let request = notes_request(transcript, calendar_event, model);
             let response = llm.complete(request).await?;
@@ -88,6 +89,52 @@ impl MeetingNotesGenerator {
             .collect::<HashMap<_, _>>();
         render_transcript(transcript, &speakers)
     }
+}
+
+/// Cuts any segment whose JSON alone exceeds `budget` into pieces that fit, at word boundaries
+/// (or char boundaries inside an over-long word), each keeping the segment's speaker, channel
+/// and timing.
+fn bound_segments(segments: &[TranscriptSegment], budget: usize) -> Vec<TranscriptSegment> {
+    let size = |s: &TranscriptSegment| segment_json(s).to_string().len() + 1;
+    let mut out = Vec::with_capacity(segments.len());
+    for segment in segments {
+        if size(segment) <= budget {
+            out.push(segment.clone());
+            continue;
+        }
+        let empty = TranscriptSegment {
+            text: String::new(),
+            ..segment.clone()
+        };
+        let room = budget.saturating_sub(size(&empty)).max(1);
+        let escaped = |text: &str| Value::from(text).to_string().len() - 2;
+        let mut pieces = vec![String::new()];
+        let mut used = 0;
+        let mut add = |text: &str, n: usize, pieces: &mut Vec<String>| {
+            if used + n > room && pieces.last().is_some_and(|p| !p.is_empty()) {
+                pieces.push(String::new());
+                used = 0;
+            }
+            pieces.last_mut().expect("never empty").push_str(text);
+            used += n;
+        };
+        for word in segment.text.split_inclusive(char::is_whitespace) {
+            let n = escaped(word);
+            if n <= room {
+                add(word, n, &mut pieces);
+            } else {
+                for ch in word.chars() {
+                    let ch = ch.encode_utf8(&mut [0; 4]).to_owned();
+                    add(&ch, escaped(&ch), &mut pieces);
+                }
+            }
+        }
+        out.extend(pieces.into_iter().map(|text| TranscriptSegment {
+            text,
+            ..empty.clone()
+        }));
+    }
+    out
 }
 
 /// Consecutive runs of segments whose JSON stays under `budget` characters each.
@@ -777,6 +824,62 @@ mod tests {
         assert_eq!(notes.title, format!("Notes {}", calls.len()));
         // The speaker map is checked against the whole meeting's speakers.
         assert_eq!(notes.speaker_map.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn one_oversized_segment_is_split_into_bounded_parts_without_losing_words() {
+        for spaced in [true, false] {
+            let mut transcript = transcript();
+            let words: Vec<String> = (0..30_000).map(|i| format!("w{i:05}\"")).collect();
+            let text = if spaced {
+                words.join(" ")
+            } else {
+                words.concat()
+            };
+            transcript.segments = vec![TranscriptSegment {
+                index: 0,
+                start_sec: 0.0,
+                end_sec: 3600.0,
+                channel: Some(1),
+                speaker_id: "Speaker 1".into(),
+                speaker_name: None,
+                text,
+                confidence: Some(0.9),
+            }];
+            let llm = RecordingLlm(Default::default());
+            MeetingNotesGenerator::generate(&llm, &transcript, None, None)
+                .await
+                .unwrap();
+            let calls = llm.0.lock().unwrap();
+            assert!(calls.len() >= 3, "{} requests", calls.len());
+            for (i, call) in calls.iter().enumerate() {
+                assert!(
+                    call.len() <= MAX_TRANSCRIPT_CHARS + 5_000,
+                    "request {i} is {} chars",
+                    call.len()
+                );
+            }
+            let parts = &calls[..calls.len() - 1];
+            for part in parts {
+                assert!(
+                    part.contains(r#""speaker_id":"Speaker 1""#) && part.contains(r#""channel":1"#)
+                );
+            }
+            // Every word carries one quote: none dropped or repeated, even when cut mid-word.
+            let quotes: usize = parts.iter().map(|c| c.matches(r#"\""#).count()).sum();
+            assert_eq!(quotes, 30_000, "spaced: {spaced}");
+            for i in [0, 1, 14_999, 29_999].into_iter().filter(|_| spaced) {
+                let word = format!("w{i:05}");
+                assert_eq!(
+                    parts
+                        .iter()
+                        .map(|c| c.matches(&word).count())
+                        .sum::<usize>(),
+                    1,
+                    "{word} (spaced: {spaced})"
+                );
+            }
+        }
     }
 
     #[tokio::test]

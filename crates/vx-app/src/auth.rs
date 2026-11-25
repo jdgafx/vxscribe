@@ -105,20 +105,28 @@ fn same_secret(a: &str, b: &str) -> bool {
             == 0
 }
 
+/// Subprotocol that carries the bearer token on a WebSocket handshake; the server only ever
+/// echoes [`WS_PROTOCOL`], never this one.
+pub const WS_BEARER_PREFIX: &str = "vx-bearer.";
+pub const WS_PROTOCOL: &str = "vx-levels";
+
 fn bearer_token(req: &Request) -> Option<&str> {
     let from_header = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "));
-    // Browsers cannot set headers on a WebSocket handshake, so only the WS route takes `?token=`.
-    let from_query = || {
-        (req.uri().path() == "/ws/levels")
-            .then(|| req.uri().query())
-            .flatten()
-            .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("token=")))
+    // Browsers cannot set headers on a WebSocket handshake, so the UI offers the token as the
+    // subprotocol `vx-bearer.<token>` (never in the URL, which logs and proxies keep).
+    let from_protocol = || {
+        req.headers()
+            .get_all(header::SEC_WEBSOCKET_PROTOCOL)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .find_map(|p| p.trim().strip_prefix(WS_BEARER_PREFIX))
     };
-    from_header.or_else(from_query).map(str::trim)
+    from_header.or_else(from_protocol).map(str::trim)
 }
 
 pub async fn require_caller(

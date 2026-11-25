@@ -1058,9 +1058,18 @@ pub fn recover_partial_capture(
     } else {
         ChannelLayout::StereoMicLeftMonitorRight
     };
-    // The final file is linked only after a complete, synced encode; if it exists, the crash
-    // came after encoding and only the staged PCM is left to clean up.
-    if !audio_path.exists() {
+    let channels = if layout == ChannelLayout::MonoSpeakerphone {
+        1
+    } else {
+        2
+    };
+    // A final file here means the crash came after encoding; it is kept only if it decodes to
+    // the full staged length, otherwise it is rebuilt from the PCM (which outlives both).
+    let encoded = audio_path.exists()
+        && crate::encoder::verify_encoded_file(&audio_path, format, Some(channels), Some(frames))
+            .inspect_err(|err| tracing::warn!(%session_id, error = %err, "rebuilding a damaged capture from its staged PCM"))
+            .is_ok();
+    if !encoded {
         let _ = fs::remove_file(encoded_partial_path(&audio_path));
         finalize_raw_capture(
             &raw_path,
@@ -1084,11 +1093,7 @@ pub fn recover_partial_capture(
         audio_path,
         format,
         sample_rate: SAMPLE_RATE,
-        channels: if layout == ChannelLayout::MonoSpeakerphone {
-            1
-        } else {
-            2
-        },
+        channels,
         layout,
         duration_ms,
         started_at: ended_at - chrono::Duration::milliseconds(duration_ms as i64),
@@ -1164,8 +1169,11 @@ fn finalize_raw_capture(
         .write(true)
         .open(&partial_path)?
         .sync_all()?;
-    fs::hard_link(&partial_path, audio_path)?;
-    fs::remove_file(&partial_path)?;
+    // Callers delete the staged PCM after this returns, so the encode must prove complete first.
+    let frames = fs::metadata(raw_path)?.len() / 4;
+    crate::encoder::verify_encoded_file(&partial_path, format, Some(channels), Some(frames))?;
+    // rename, not hard_link: recovery may be replacing a damaged final file.
+    fs::rename(&partial_path, audio_path)?;
     Ok(())
 }
 

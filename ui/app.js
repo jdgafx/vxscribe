@@ -94,8 +94,9 @@ async function recordAction(path) {
 
 function connectMeters() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  const query = token ? `?token=${encodeURIComponent(token)}` : "";
-  const ws = new WebSocket(`${proto}://${location.host}/ws/levels${query}`);
+  // The token rides as a subprotocol, never in the URL; the server answers with "vx-levels".
+  const protocols = token ? ["vx-levels", `vx-bearer.${token}`] : ["vx-levels"];
+  const ws = new WebSocket(`${proto}://${location.host}/ws/levels`, protocols);
   ws.onmessage = (event) => {
     const lv = JSON.parse(event.data);
     $("meter-left").value = lv.left_mic_peak;

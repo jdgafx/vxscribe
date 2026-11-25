@@ -12,14 +12,13 @@ import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.util.UUID
 
 /**
- * Screen-off microphone recording (`FOREGROUND_SERVICE_MICROPHONE`) to AAC/m4a in app-private
+ * Screen-off microphone recording (`FOREGROUND_SERVICE_MICROPHONE`) to Ogg/Opus in app-private
  * storage; on stop the file is queued for [PendingUploadWorker], which deletes it only after
- * the desktop acknowledged the upload.
+ * the desktop acknowledged the upload. A force-stop or crash leaves a `.part` file that the
+ * worker finalizes (see [PendingRecordings.orphans]).
  */
 class RecordingForegroundService : Service() {
     private var recorder: MediaRecorder? = null
@@ -37,15 +36,20 @@ class RecordingForegroundService : Service() {
         startForegroundCompat(buildNotification())
         if (recorder != null) return
 
-        val stamp = SimpleDateFormat("yyyy-MM-dd HH-mm-ss", Locale.US).format(Date())
-        val file = File(PendingUploadWorker.pendingDir(this), "Phone recording $stamp.m4a.part")
+        val file = File(
+            PendingUploadWorker.pendingDir(this),
+            PendingRecordings.partName(UUID.randomUUID(), System.currentTimeMillis()),
+        )
+        // Marked live before the file exists, so the upload worker never finalizes it mid-recording.
+        activeOutput = file
         val r = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(this) else @Suppress("DEPRECATION") MediaRecorder()
         try {
             r.setAudioSource(MediaRecorder.AudioSource.MIC)
-            r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-            r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-            r.setAudioSamplingRate(44_100)
-            r.setAudioEncodingBitRate(96_000)
+            // Ogg (not MP4, whose index is written only at stop) survives a process kill.
+            r.setOutputFormat(MediaRecorder.OutputFormat.OGG)
+            r.setAudioEncoder(MediaRecorder.AudioEncoder.OPUS)
+            r.setAudioSamplingRate(48_000) // an Opus rate; 44.1 kHz is not
+            r.setAudioEncodingBitRate(64_000)
             r.setOutputFile(file.absolutePath)
             r.prepare()
             r.start()
@@ -53,6 +57,7 @@ class RecordingForegroundService : Service() {
             Log.e("VXScribe", "microphone unavailable", e)
             r.release()
             file.delete()
+            activeOutput = null
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return
@@ -76,11 +81,12 @@ class RecordingForegroundService : Service() {
                 r.release()
             }
             // `.part` -> `.m4a` only once finalized, so the uploader never sends a half-written file.
-            if (ok && file.renameTo(File(file.path.removeSuffix(".part")))) {
+            if (ok && file.renameTo(PendingRecordings.finalFile(file))) {
                 PendingUploadWorker.enqueue(this)
             } else {
                 file.delete()
             }
+            activeOutput = null
         }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -118,6 +124,11 @@ class RecordingForegroundService : Service() {
     }
 
     companion object {
+        /** The `.part` file being recorded right now in this process; null after a process death. */
+        @Volatile
+        var activeOutput: File? = null
+            private set
+
         const val ACTION_STOP = "com.vxscribe.android.STOP_RECORDING"
         private const val CHANNEL_ID = "vx-recording"
         private const val NOTIFICATION_ID = 4701

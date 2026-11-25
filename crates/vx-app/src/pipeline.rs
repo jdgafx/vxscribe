@@ -99,8 +99,6 @@ impl Pipeline {
     /// The connected-calendar event this recording overlaps most. A calendar outage never
     /// blocks the transcript; the meeting is then named from the transcript alone.
     async fn calendar_event(&self, meeting: &MeetingRecord) -> Option<CalendarEvent> {
-        // shortcut: uploads carry the upload time, not the call time, so they are not matched;
-        // upgrade when the phone sends the call's start/end.
         let start = meeting.started_at;
         let end = meeting.ended_at?.max(start + chrono::TimeDelta::minutes(1));
         let slack = chrono::TimeDelta::minutes(30);
@@ -429,7 +427,10 @@ mod tests {
             "fake"
         }
         async fn transcribe(&self, request: SttRequest) -> VxResult<Transcript> {
-            assert!(request.enable_multichannel);
+            assert_eq!(
+                request.enable_multichannel,
+                request.layout == ChannelLayout::StereoMicLeftMonitorRight
+            );
             let text = "We launch the receptionist on Tuesday.".to_string();
             Ok(Transcript {
                 provider: ProviderVendor::Deepgram,
@@ -891,6 +892,80 @@ mod tests {
         assert_eq!(Some(b.folder_name.clone()), done.folder_name);
         assert!(b.summary_md.contains("Launch is Tuesday"));
         assert!(b.transcript_json.contains("receptionist"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A phone call two hours ago, and an unrelated meeting going on at upload time.
+    struct PastCallCalendar;
+
+    #[async_trait]
+    impl CalendarProvider for PastCallCalendar {
+        async fn list_events(
+            &self,
+            account: &ConnectedAccount,
+            _start: chrono::DateTime<Utc>,
+            _end: chrono::DateTime<Utc>,
+        ) -> VxResult<Vec<CalendarEvent>> {
+            let now = Utc::now();
+            let ev = |id: &str, from, to| CalendarEvent {
+                external_id: id.into(),
+                account_id: account.id,
+                profile: account.profile,
+                title: id.into(),
+                start_time: now + chrono::Duration::minutes(from),
+                end_time: now + chrono::Duration::minutes(to),
+                organizer_email: None,
+                organizer_name: None,
+                attendees: vec![],
+                meeting_url: None,
+                description: None,
+            };
+            Ok(vec![
+                ev("phone-call", -125, -95),
+                ev("at-upload-time", -5, 25),
+            ])
+        }
+    }
+
+    #[tokio::test]
+    async fn a_phone_upload_is_matched_to_the_event_of_the_call_not_of_the_upload() {
+        use crate::server::tests::{LOCAL, multipart, send, spawn_app};
+        let (addr, state, root) = spawn_app().await;
+        state.db.upsert_account(&personal_account()).unwrap();
+        let ms =
+            |minutes: i64| (Utc::now() + chrono::Duration::minutes(minutes)).timestamp_millis();
+        let (call_start, call_end) = (ms(-120), ms(-100));
+        let (ct, body) = multipart("Call with Bob.m4a", b"phone audio");
+        let headers = format!(
+            "{LOCAL}{ct}X-Recording-Start: {call_start}\r\nX-Recording-End: {call_end}\r\n"
+        );
+        let (status, text) = send(addr, "POST", "/api/upload", &headers, &body).await;
+        assert_eq!(status, 200, "{text}");
+        let id = state.db.list_meetings(1).unwrap()[0].id;
+        let m = state.db.get_meeting(id).unwrap().unwrap();
+        assert_eq!(m.started_at.timestamp_millis(), call_start);
+        assert_eq!(m.ended_at.map(|t| t.timestamp_millis()), Some(call_end));
+        assert_eq!(m.duration_ms, Some(20 * 60 * 1000));
+
+        let pipeline = Pipeline {
+            state: state.clone(),
+            stt: Some(Arc::new(FakeStt)),
+            llm: Some(Arc::new(FakeLlm)),
+            calendar: Some(Arc::new(PastCallCalendar)),
+            drive: None,
+        };
+        assert!(pipeline.run_next().await.unwrap()); // transcribe
+        let m = state.db.get_meeting(id).unwrap().unwrap();
+        assert_eq!(m.calendar_event_id.as_deref(), Some("phone-call"));
+
+        // Garbage times fall back to the upload time instead of refusing the recording.
+        let (ct, body) = multipart("Other.m4a", b"more audio");
+        let headers = format!(
+            "{LOCAL}{ct}X-Recording-Start: soon\r\nX-Recording-End: {}\r\n",
+            ms(600)
+        );
+        let (status, text) = send(addr, "POST", "/api/upload", &headers, &body).await;
+        assert_eq!(status, 200, "{text}");
         let _ = std::fs::remove_dir_all(root);
     }
 }

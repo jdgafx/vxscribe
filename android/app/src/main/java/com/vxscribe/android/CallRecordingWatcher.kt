@@ -30,6 +30,8 @@ class CallRecordingWatcher(ctx: Context, params: WorkerParameters) : Worker(ctx,
             MediaStore.Audio.Media._ID,
             MediaStore.Audio.Media.DISPLAY_NAME,
             MediaStore.Audio.Media.MIME_TYPE,
+            MediaStore.Audio.Media.DATE_MODIFIED,
+            MediaStore.Audio.Media.DURATION,
         )
         val path = MediaStore.Audio.Media.RELATIVE_PATH
         val selection = "($path LIKE ? OR $path LIKE ? OR $path LIKE ?) AND " +
@@ -44,7 +46,12 @@ class CallRecordingWatcher(ctx: Context, params: WorkerParameters) : Worker(ctx,
                 if (done.contains(key)) continue
                 val name = c.getString(1) ?: "recording_$id.m4a"
                 val uri = ContentUris.withAppendedId(collection, id)
-                when (Uploader.upload(pairing, name, Uploader.contentBody(resolver, uri, c.getString(2)), "media:$id")) {
+                // The file was last written when the call ended; no duration -> no times sent.
+                val endMs = c.getLong(3) * 1000
+                val durationMs = if (c.isNull(4)) 0L else c.getLong(4)
+                val startMs = if (endMs > 0 && durationMs > 0) endMs - durationMs else null
+                val body = Uploader.contentBody(resolver, uri, c.getString(2))
+                when (Uploader.upload(pairing, name, body, "media:$id", startMs, endMs.takeIf { startMs != null })) {
                     UploadResult.OK, UploadResult.REJECTED -> done.edit().putBoolean(key, true).apply()
                     UploadResult.RETRY -> retry = true
                     UploadResult.UNAUTHORIZED -> return Result.failure()

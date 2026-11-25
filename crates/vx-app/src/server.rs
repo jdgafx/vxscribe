@@ -260,16 +260,9 @@ async fn retry_meeting_handler(
     if meeting.status != MeetingStatus::Failed {
         return Err(ApiError::Conflict("only a failed meeting can be retried"));
     }
-    use vx_core::{ChannelLayout, JobKind};
+    use vx_core::JobKind;
     let (kind, payload, status) = if meeting.transcript_json.is_none() {
-        // shortcut: desktop captures are assumed stereo mic|monitor (the capture's own layout
-        // lives only in the first job's payload); store it on the meeting if mono captures appear.
-        let layout = if meeting.source == "desktop" {
-            ChannelLayout::StereoMicLeftMonitorRight
-        } else {
-            ChannelLayout::MonoExternal
-        };
-        let payload = json!({ "layout": layout }).to_string();
+        let payload = json!({ "layout": recording::assumed_layout(&meeting) }).to_string();
         (JobKind::Transcribe, payload, MeetingStatus::Captured)
     } else if meeting.folder_name.is_none()
         || meeting.target_account_id.is_none()
@@ -383,11 +376,15 @@ async fn connect_account_handler(
     Ok(Json(json!({ "auth_url": auth_url })).into_response())
 }
 
-/// With an `Idempotency-Key`, the meeting id is derived from (caller, key), so a retry whose
-/// first attempt was stored (but whose response was lost) gets the same meeting back.
-fn upload_id(caller: &Caller, headers: &axum::http::HeaderMap) -> ApiResult<Uuid> {
+/// With an `Idempotency-Key`, the (caller, key) scope that, with the body's SHA-256, names the
+/// meeting: a retry whose first attempt was stored (but whose response was lost) gets the same
+/// meeting back, while a different recording that happens to reuse the key gets its own.
+fn idempotency_scope(
+    caller: &Caller,
+    headers: &axum::http::HeaderMap,
+) -> ApiResult<Option<String>> {
     let Some(key) = headers.get("idempotency-key") else {
-        return Ok(Uuid::new_v4());
+        return Ok(None);
     };
     let key = key
         .to_str()
@@ -404,9 +401,43 @@ fn upload_id(caller: &Caller, headers: &axum::http::HeaderMap) -> ApiResult<Uuid
         Caller::LocalOwner => "owner".to_string(),
         Caller::Device(d) => d.id.to_string(),
     };
-    let digest = <sha2::Sha256 as sha2::Digest>::digest(format!("vx-upload\n{scope}\n{key}"));
+    Ok(Some(format!("vx-upload\n{scope}\n{key}")))
+}
+
+fn derived_id(seed: &str) -> Uuid {
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(seed);
     let bytes: [u8; 16] = digest[..16].try_into().expect("sha256 is 32 bytes");
-    Ok(uuid::Builder::from_sha1_bytes(bytes).into_uuid())
+    uuid::Builder::from_sha1_bytes(bytes).into_uuid()
+}
+
+/// When the phone recorded the call (`X-Recording-Start` / `X-Recording-End`, Unix ms), so the
+/// calendar match uses the call, not the upload. Implausible values are ignored, never refused:
+/// a refused upload is a lost recording.
+fn recorded_interval(
+    headers: &axum::http::HeaderMap,
+    now: chrono::DateTime<Utc>,
+) -> Option<(chrono::DateTime<Utc>, chrono::DateTime<Utc>)> {
+    let at = |name: &str| {
+        let ms = headers
+            .get(name)?
+            .to_str()
+            .ok()?
+            .trim()
+            .parse::<i64>()
+            .ok()?;
+        chrono::DateTime::from_timestamp_millis(ms)
+    };
+    let interval = at("x-recording-start").zip(at("x-recording-end"));
+    let plausible = interval.filter(|(start, end)| {
+        start <= end
+            && *end <= now + chrono::TimeDelta::minutes(5)
+            && *end - *start <= chrono::TimeDelta::days(1)
+            && *start >= now - chrono::TimeDelta::days(3650)
+    });
+    if plausible.is_none() && headers.contains_key("x-recording-end") {
+        tracing::warn!("ignoring implausible recording times; using the upload time");
+    }
+    plausible
 }
 
 /// Removes an upload id from [`AppState::uploads_in_flight`] however the handler returns.
@@ -428,21 +459,20 @@ async fn upload_handler(
     headers: axum::http::HeaderMap,
     mut multipart: Multipart,
 ) -> ApiResult<Json<MeetingRecord>> {
-    let id = upload_id(&caller, &headers)?;
+    let scope = idempotency_scope(&caller, &headers)?;
+    // Keyed before the body is read, so a retry racing its still-running original gets 409.
+    let guard = scope.as_deref().map_or_else(Uuid::new_v4, derived_id);
     let fresh = state
         .uploads_in_flight
         .lock()
         .map_err(|_| VxError::Config("upload lock poisoned".into()))?
-        .insert(id);
+        .insert(guard);
     if !fresh {
         return Err(ApiError::Conflict(
             "this upload is still being received; retry shortly",
         ));
     }
-    let _in_flight = InFlight(&state, id);
-    if let Some(existing) = state.db.get_meeting(id)? {
-        return Ok(Json(existing)); // a retry of an upload we already stored and queued
-    }
+    let _in_flight = InFlight(&state, guard);
     let bad = |e: axum::extract::multipart::MultipartError| VxError::InvalidInput(e.to_string());
     while let Some(field) = multipart.next_field().await.map_err(bad)? {
         if field.name() != Some("file") {
@@ -461,18 +491,41 @@ async fn upload_handler(
         })?;
 
         tokio::fs::create_dir_all(&state.paths.recordings_dir).await?;
-        let path = state.paths.recordings_dir.join(format!("{id}.{ext}"));
-        let byte_size = match write_field(field, &path).await {
-            Ok(0) => Err(VxError::InvalidInput("uploaded file is empty".into()).into()),
+        // shortcut: a crash mid-upload leaves this hidden file behind; sweep `.upload-*` at
+        // startup if phones upload often enough for that to add up.
+        let staging = state
+            .paths
+            .recordings_dir
+            .join(format!(".upload-{}.partial", Uuid::new_v4()));
+        let written = match write_field(field, &staging).await {
+            Ok((0, _)) => Err(VxError::InvalidInput("uploaded file is empty".into()).into()),
             other => other,
         };
-        let byte_size = match byte_size {
-            Ok(n) => n,
+        let (byte_size, digest) = match written {
+            Ok(written) => written,
             Err(err) => {
-                let _ = tokio::fs::remove_file(&path).await;
+                let _ = tokio::fs::remove_file(&staging).await;
                 return Err(err);
             }
         };
+        let id = scope
+            .as_deref()
+            .map_or_else(Uuid::new_v4, |s| derived_id(&format!("{s}\n{digest}")));
+        if let Some(existing) = state.db.get_meeting(id)? {
+            // A retry of an upload already stored; re-queue it if a crash lost its job.
+            let _ = tokio::fs::remove_file(&staging).await;
+            if existing.status == MeetingStatus::Captured
+                && !state.db.has_open_job(id, vx_core::JobKind::Transcribe)?
+            {
+                recording::enqueue_transcribe(&state.db, id, vx_core::ChannelLayout::MonoExternal)?;
+            }
+            return Ok(Json(existing));
+        }
+        let path = state.paths.recordings_dir.join(format!("{id}.{ext}"));
+        if let Err(err) = tokio::fs::rename(&staging, &path).await {
+            let _ = tokio::fs::remove_file(&staging).await;
+            return Err(err.into());
+        }
 
         let source = match &caller {
             Caller::LocalOwner => "upload".to_string(),
@@ -490,11 +543,15 @@ async fn upload_handler(
             .default_profile;
 
         let now = Utc::now();
-        let mut meeting = recording::new_meeting(id, title, source, profile, now);
+        let recorded = recorded_interval(&headers, now);
+        let (started_at, ended_at) = recorded.unwrap_or((now, now));
+        let mut meeting = recording::new_meeting(id, title, source, profile, started_at);
         meeting.status = MeetingStatus::Captured;
         meeting.audio_path = Some(path);
         meeting.audio_format = Some(format);
-        meeting.ended_at = Some(now);
+        meeting.ended_at = Some(ended_at);
+        meeting.duration_ms = recorded.map(|(s, e)| (e - s).num_milliseconds().unsigned_abs());
+        meeting.updated_at = now;
         state.db.upsert_meeting(&meeting)?;
         recording::enqueue_transcribe(&state.db, id, vx_core::ChannelLayout::MonoExternal)?;
         tracing::info!(meeting_id = %id, byte_size, "ingested uploaded recording");
@@ -503,8 +560,11 @@ async fn upload_handler(
     Err(VxError::InvalidInput("multipart field `file` missing".into()).into())
 }
 
-async fn write_field(mut field: Field<'_>, path: &Path) -> ApiResult<u64> {
+/// Streams the field to `path` (synced) and returns its size and SHA-256 (lowercase hex).
+async fn write_field(mut field: Field<'_>, path: &Path) -> ApiResult<(u64, String)> {
+    use sha2::Digest;
     let mut file = tokio::fs::File::create(path).await?;
+    let mut hasher = sha2::Sha256::new();
     let mut written = 0u64;
     while let Some(chunk) = field
         .chunk()
@@ -512,14 +572,17 @@ async fn write_field(mut field: Field<'_>, path: &Path) -> ApiResult<u64> {
         .map_err(|e| VxError::InvalidInput(e.to_string()))?
     {
         file.write_all(&chunk).await?;
+        hasher.update(&chunk);
         written += chunk.len() as u64;
     }
     file.sync_all().await?;
-    Ok(written)
+    Ok((written, format!("{:x}", hasher.finalize())))
 }
 
 async fn levels_ws_handler(State(state): State<Arc<AppState>>, ws: WebSocketUpgrade) -> Response {
-    ws.on_upgrade(move |socket| stream_levels(state, socket))
+    // Browsers drop the socket unless one offered subprotocol is selected.
+    ws.protocols([crate::auth::WS_PROTOCOL])
+        .on_upgrade(move |socket| stream_levels(state, socket))
 }
 
 async fn stream_levels(state: Arc<AppState>, mut socket: WebSocket) {
@@ -614,7 +677,7 @@ async fn static_ui_handler(uri: Uri) -> Response {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::net::SocketAddr;
     use std::path::PathBuf;
 
@@ -625,7 +688,7 @@ mod tests {
 
     use super::*;
 
-    async fn spawn_app() -> (SocketAddr, Arc<AppState>, PathBuf) {
+    pub(crate) async fn spawn_app() -> (SocketAddr, Arc<AppState>, PathBuf) {
         let (state, root) = crate::test_support::test_state();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -634,7 +697,7 @@ mod tests {
         (addr, state, root)
     }
 
-    async fn send(
+    pub(crate) async fn send(
         addr: SocketAddr,
         method: &str,
         path: &str,
@@ -656,10 +719,10 @@ mod tests {
     }
 
     /// The desktop browser: loopback Host plus the owner token (`test_support::OWNER_TOKEN`).
-    const LOCAL: &str = "Host: 127.0.0.1:47821\r\nAuthorization: Bearer test-owner-token-0123456789abcdefghijklmnopqrstuvwxyz\r\n";
+    pub(crate) const LOCAL: &str = "Host: 127.0.0.1:47821\r\nAuthorization: Bearer test-owner-token-0123456789abcdefghijklmnopqrstuvwxyz\r\n";
     const REMOTE: &str = "Host: cgdarkstar-ws.example.ts.net\r\n";
 
-    fn multipart(file_name: &str, bytes: &[u8]) -> (String, Vec<u8>) {
+    pub(crate) fn multipart(file_name: &str, bytes: &[u8]) -> (String, Vec<u8>) {
         let mut body = format!(
             "--XBOUNDARY\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{file_name}\"\r\n\
              Content-Type: application/octet-stream\r\n\r\n"
@@ -724,16 +787,30 @@ mod tests {
         assert_eq!(send(addr, "GET", "/ws/levels", REMOTE, b"").await.0, 401);
         let ws = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
                   Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: http://127.0.0.1:47821\r\n";
+        // The reusable token never rides in the URL (access logs, proxies, devtools keep it).
+        let in_url = format!("/ws/levels?token={}", crate::test_support::OWNER_TOKEN);
+        assert_eq!(
+            send(addr, "GET", &in_url, &format!("{other_user}{ws}"), b"")
+                .await
+                .0,
+            401
+        );
+        // Browsers cannot set headers on a WebSocket; the UI offers the token as a subprotocol.
         let mut stream = TcpStream::connect(addr).await.unwrap();
-        // Browsers cannot set headers on a WebSocket, so the UI sends the owner token as `?token=`.
         let handshake = format!(
-            "GET /ws/levels?token={} HTTP/1.1\r\n{other_user}{ws}\r\n",
+            "GET /ws/levels HTTP/1.1\r\n{other_user}{ws}Sec-WebSocket-Protocol: vx-levels, vx-bearer.{}\r\n\r\n",
             crate::test_support::OWNER_TOKEN
         );
         stream.write_all(handshake.as_bytes()).await.unwrap();
-        let mut head = [0u8; 12];
-        stream.read_exact(&mut head).await.unwrap();
-        assert_eq!(&head, b"HTTP/1.1 101");
+        let mut head = vec![0u8; 512];
+        let n = stream.read(&mut head).await.unwrap();
+        let head = String::from_utf8_lossy(&head[..n]).to_ascii_lowercase();
+        assert!(head.starts_with("http/1.1 101"), "{head}");
+        assert!(
+            head.contains("sec-websocket-protocol: vx-levels\r\n"),
+            "{head}"
+        );
+        assert!(!head.contains(&crate::test_support::OWNER_TOKEN.to_ascii_lowercase()));
         assert_eq!(send(addr, "GET", "/api/nope", LOCAL, b"").await.0, 404);
 
         // Record start/stop drives the capturer (a fake here, so tests never open the mic)
@@ -911,9 +988,10 @@ mod tests {
         // A retry racing its still-running original is told to come back, not duplicated.
         let mut h = axum::http::HeaderMap::new();
         h.insert("idempotency-key", "file:x.m4a:9".parse().unwrap());
-        let Ok(racing) = upload_id(&Caller::LocalOwner, &h) else {
+        let Ok(Some(scope)) = idempotency_scope(&Caller::LocalOwner, &h) else {
             panic!("valid key")
         };
+        let racing = derived_id(&scope);
         state.uploads_in_flight.lock().unwrap().insert(racing);
         let owner_keyed = format!("{LOCAL}{ct}Idempotency-Key: file:x.m4a:9\r\n");
         assert_eq!(
@@ -922,6 +1000,33 @@ mod tests {
                 .0,
             409
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn an_idempotency_key_is_bound_to_the_uploaded_bytes() {
+        let (addr, state, root) = spawn_app().await;
+        let keyed = |body_ct: &str| format!("{LOCAL}{body_ct}Idempotency-Key: file:call.m4a:4\r\n");
+        let (ct, first_body) = multipart("call.m4a", b"AAAA");
+        let (status, first) = send(addr, "POST", "/api/upload", &keyed(&ct), &first_body).await;
+        assert_eq!(status, 200, "{first}");
+        // Another recording that happens to share the key (same name and length).
+        let (ct, second_body) = multipart("call.m4a", b"BBBB");
+        let (status, second) = send(addr, "POST", "/api/upload", &keyed(&ct), &second_body).await;
+        assert_eq!(status, 200, "{second}");
+        let meetings = state.db.list_meetings(10).unwrap();
+        assert_eq!(meetings.len(), 2, "the second recording was swallowed");
+        let mut stored: Vec<Vec<u8>> = meetings
+            .iter()
+            .map(|m| std::fs::read(m.audio_path.as_ref().unwrap()).unwrap())
+            .collect();
+        stored.sort();
+        assert_eq!(stored, [b"AAAA".to_vec(), b"BBBB".to_vec()]);
+        // A true retry (same key, same bytes) still lands on the first meeting.
+        let (ct, again_body) = multipart("call.m4a", b"AAAA");
+        let (status, _) = send(addr, "POST", "/api/upload", &keyed(&ct), &again_body).await;
+        assert_eq!(status, 200);
+        assert_eq!(state.db.list_meetings(10).unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(root);
     }
 
