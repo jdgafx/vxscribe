@@ -71,7 +71,7 @@ pub fn encode_interleaved_i16(
 
 /// Checks that a file this crate encoded is decodable to its end and complete (the stream's
 /// final frame/page is intact and its declared length matches): WAV by decoding every sample,
-/// FLAC by STREAMINFO plus the CRC-16 and frame number of the last frame, Ogg/Opus by reading
+/// FLAC by STREAMINFO plus the CRC-16 and number of every frame, Ogg/Opus by reading
 /// every page to the end-of-stream page. `channels` / `frames` (per channel) are checked when
 /// known. Returns the frame count.
 pub fn verify_encoded_file(
@@ -112,60 +112,74 @@ pub fn verify_encoded_file(
 
 fn verify_flac(mut file: File) -> Result<(u16, u64), String> {
     use std::io::Read;
-    let len = file.metadata().map_err(|e| e.to_string())?.len();
-    let mut head = [0u8; 42];
-    file.read_exact(&mut head)
-        .map_err(|_| "no FLAC STREAMINFO")?;
-    if &head[..4] != b"fLaC" {
+    // shortcut: holds the whole file in memory (tens of MB per hour); stream it if recordings run many hours.
+    let mut data = Vec::new();
+    file.read_to_end(&mut data).map_err(|e| e.to_string())?;
+    if data.len() < 42 || &data[..4] != b"fLaC" || data[4] & 0x7f != 0 {
         return Err("no FLAC STREAMINFO".into());
     }
-    let info = &head[8..42];
+    let info = &data[8..42];
     let max_block = u64::from(u16::from_be_bytes([info[2], info[3]]));
-    let max_frame = u64::from(u32::from_be_bytes([0, info[7], info[8], info[9]]));
     let channels = u16::from((info[12] >> 1) & 0x7) + 1;
     let total = (u64::from(info[13] & 0x0f) << 32)
         | u64::from(u32::from_be_bytes([info[14], info[15], info[16], info[17]]));
-    if total == 0 || max_block == 0 || len < 42 + 8 {
+    if total == 0 || max_block == 0 {
         return Err("no audio frames".into());
     }
-    // Only the tail that can hold the last frame is read (an unknown max size reads it all).
-    let start = if max_frame == 0 {
-        42
-    } else {
-        len.saturating_sub(max_frame + 16).max(42)
+    let mut start = 4;
+    loop {
+        let header = data
+            .get(start..start + 4)
+            .ok_or("FLAC metadata is cut off")?;
+        start += 4 + u32::from_be_bytes([0, header[1], header[2], header[3]]) as usize;
+        if header[0] & 0x80 != 0 {
+            break;
+        }
+    }
+    let sync = |at: usize, number: u64| {
+        data.get(at..at + 2) == Some(&[0xFF, 0xF8][..])
+            && data.get(at + 4..).and_then(flac_utf8_number) == Some(number)
     };
-    file.seek(SeekFrom::Start(start))
-        .map_err(|e| e.to_string())?;
-    let mut tail = Vec::new();
-    file.read_to_end(&mut tail).map_err(|e| e.to_string())?;
-    let end = tail.len() - 2;
-    let crc = u16::from_be_bytes([tail[end], tail[end + 1]]);
+    // Every frame, in order, must end where its CRC-16 (over the whole frame) matches and the
+    // next frame begins; the last must end the file. So one damaged byte anywhere fails.
     let last_number = (total - 1) / max_block;
-    // The file must end exactly with the last frame: sync code, matching CRC-16, right number.
-    let intact = (0..end.saturating_sub(5)).rev().any(|i| {
-        tail[i] == 0xFF
-            && tail[i + 1] == 0xF8
-            && flac_utf8_number(&tail[i + 4..end]) == Some(last_number)
-            && flac_crc16(&tail[i..end]) == crc
-    });
-    if !intact {
-        return Err("the last FLAC frame is missing or torn".into());
+    for number in 0..=last_number {
+        if !sync(start, number) {
+            return Err(format!("FLAC frame {number} is missing or damaged"));
+        }
+        let mut crc = 0u16;
+        let mut end = None;
+        for k in start..data.len().saturating_sub(1) {
+            let next = k + 2;
+            if k >= start + 6
+                && u16::from_be_bytes([data[k], data[k + 1]]) == crc
+                && if number == last_number {
+                    next == data.len()
+                } else {
+                    sync(next, number + 1)
+                }
+            {
+                end = Some(next);
+                break;
+            }
+            crc = flac_crc16_step(crc, data[k]);
+        }
+        start =
+            end.ok_or_else(|| format!("FLAC frame {number} of {last_number} is damaged or torn"))?;
     }
     Ok((channels, total))
 }
 
-fn flac_crc16(bytes: &[u8]) -> u16 {
-    bytes.iter().fold(0u16, |mut crc, byte| {
-        crc ^= u16::from(*byte) << 8;
-        for _ in 0..8 {
-            crc = if crc & 0x8000 != 0 {
-                (crc << 1) ^ 0x8005
-            } else {
-                crc << 1
-            };
-        }
-        crc
-    })
+fn flac_crc16_step(mut crc: u16, byte: u8) -> u16 {
+    crc ^= u16::from(byte) << 8;
+    for _ in 0..8 {
+        crc = if crc & 0x8000 != 0 {
+            (crc << 1) ^ 0x8005
+        } else {
+            crc << 1
+        };
+    }
+    crc
 }
 
 /// FLAC's UTF-8-style coded frame number.
@@ -868,6 +882,28 @@ mod tests {
                     let _ = fs::remove_file(path);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn flac_damaged_in_the_middle_is_rejected() {
+        for channels in [1u16, 2] {
+            let path = temp_path("flac");
+            let pcm = synthetic(usize::from(channels), 40 * 16_000);
+            encode_interleaved_i16(&path, AudioFormat::Flac, 16_000, channels, &pcm).unwrap();
+            let whole = fs::read(&path).unwrap();
+            // One flipped bit at a quarter, a half and in the second frame: header and last frame intact.
+            for at in [whole.len() / 4, whole.len() / 2, 42 + 4_000] {
+                let mut bad = whole.clone();
+                bad[at] ^= 0x10;
+                fs::write(&path, &bad).unwrap();
+                assert!(
+                    verify_encoded_file(&path, AudioFormat::Flac, None, None).is_err(),
+                    "x{channels} bit flipped at byte {at} of {}",
+                    whole.len()
+                );
+            }
+            let _ = fs::remove_file(path);
         }
     }
 

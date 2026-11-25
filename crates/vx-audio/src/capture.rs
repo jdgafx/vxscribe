@@ -1554,6 +1554,42 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn recovery_rebuilds_a_flac_damaged_in_the_middle_before_deleting_the_pcm() {
+        let dir = temp_dir("flac-mid");
+        let session = Uuid::new_v4();
+        let raw = staged_raw_path(&dir, session);
+        let frames: Vec<[i16; 2]> = (0..10 * 16_000)
+            .map(|i| {
+                let t = i as f32 / 16_000.0;
+                [
+                    ((t * 300.0 * std::f32::consts::TAU).sin() * 8_000.0) as i16,
+                    ((t * 440.0 * std::f32::consts::TAU).sin() * 6_000.0) as i16,
+                ]
+            })
+            .collect();
+        write_raw(&raw, &frames);
+        // The crash came after the final encode, which was then damaged mid-file.
+        let flac = dir.join(format!("{session}.flac"));
+        let pcm: Vec<i16> = frames.iter().flatten().copied().collect();
+        crate::encoder::encode_interleaved_i16(&flac, AudioFormat::Flac, SAMPLE_RATE, 2, &pcm)
+            .unwrap();
+        let mut damaged = fs::read(&flac).unwrap();
+        let mid = damaged.len() / 2;
+        damaged[mid] ^= 0x10;
+        fs::write(&flac, &damaged).unwrap();
+
+        let artifact = recover_partial_capture(&dir, session, AudioFormat::Flac, true)
+            .unwrap()
+            .expect("staged capture recovered");
+        assert!(
+            fs::read(&artifact.audio_path).unwrap() != damaged,
+            "the damaged FLAC was kept and the good PCM deleted"
+        );
+        assert!(!raw.exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
     /// `seconds` of stereo PCM: mic = noise (RMS ~140, like the live test's floor) plus 1 s on /
     /// 1 s off 300 Hz speech bursts of `speech_amp`, with an optional full-scale click;
     /// monitor = a steady 440 Hz tone.
