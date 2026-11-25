@@ -411,8 +411,10 @@ impl LlmProvider for LlmRouter {
         transcript: &Transcript,
         calendar_event: Option<&CalendarEvent>,
         model_override: Option<&str>,
+        host_name: Option<&str>,
     ) -> VxResult<MeetingNotes> {
-        MeetingNotesGenerator::generate(self, transcript, calendar_event, model_override).await
+        MeetingNotesGenerator::generate(self, transcript, calendar_event, model_override, host_name)
+            .await
     }
 }
 

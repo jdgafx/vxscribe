@@ -190,9 +190,12 @@ async function renderAccounts(list) {
         status.textContent = err.message;
       }
     } }, "Remove");
+    // Signed in before VXScribe asked only for its own Drive files (`drive.file`).
+    const older = a.full_drive_access ? el("p", { class: "muted" },
+      "Signed in with an older VXScribe that could see all of your Drive. It keeps working. Reconnect to limit VXScribe to the folders it creates (it then starts a new VXScribe folder).") : null;
     return el("li", { class: "account" },
       el("div", { class: "account-head" }, el("strong", {}, a.email), " ",
-        el("span", { class: "muted" }, KIND_TEXT[a.kind] || a.kind)),
+        el("span", { class: "muted" }, KIND_TEXT[a.kind] || a.kind)), older,
       el("div", { class: "account-controls" },
         toggle("calendar_enabled", "Read calendar"),
         google ? toggle("drive_enabled", "Upload meetings to Drive") : el("span", { class: "muted" }, "No Drive uploads"),
@@ -200,7 +203,29 @@ async function renderAccounts(list) {
   }));
 }
 
-const loadAccounts = () => renderAccounts($("accounts-list"));
+// Plain text plus the admin's approval link (built by the server for Microsoft's own host).
+function showAdminLink(status, text, link) {
+  status.replaceChildren(text, " ");
+  if (link?.startsWith("https://login.microsoftonline.com/")) {
+    status.append(el("a", { href: link, target: "_blank", rel: "noopener" }, "Admin approval link"));
+  }
+}
+
+// A sign-in that ended without connecting (Microsoft: an admin must approve) says why here.
+async function loadSignInProblem(status) {
+  try {
+    const { problem } = await api("/api/accounts/connect");
+    if (problem && status.dataset.problem !== problem.message) {
+      status.dataset.problem = problem.message;
+      showAdminLink(status, problem.message, problem.admin_link);
+    }
+  } catch {}
+}
+
+const loadAccounts = () => {
+  renderAccounts($("accounts-list"));
+  loadSignInProblem($("accounts-status"));
+};
 
 // Consent pages we are willing to open; anything else from the API is shown, not followed.
 const CONSENT_HOSTS = ["accounts.google.com", "login.microsoftonline.com"];
@@ -210,7 +235,8 @@ const CONSENT_HOSTS = ["accounts.google.com", "login.microsoftonline.com"];
 async function connectAccount(provider, status) {
   status.textContent = "Starting sign-in…";
   try {
-    const { auth_url } = await api("/api/accounts/connect", {
+    delete status.dataset.problem;
+    const { auth_url, admin_link } = await api("/api/accounts/connect", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ provider }),
@@ -220,6 +246,9 @@ async function connectAccount(provider, status) {
     if (tab) {
       tab.opener = null;
       status.textContent = "Finish signing in in the new tab, then come back here.";
+      if (admin_link) {
+        showAdminLink(status, "Finish signing in in the new tab, then come back here. If Microsoft says an admin of your organisation must approve VXScribe, nothing is connected: send an admin this link.", admin_link);
+      }
     } else {
       status.replaceChildren("Popup blocked: ");
       const link = document.createElement("a");
@@ -406,4 +435,25 @@ if (!android) {
   loadAccounts();
   setInterval(loadAccounts, 5000);
 }
+// Import a file: the same upload (and pipeline) the phone uses. FormData sets its own
+// multipart Content-Type, so none is set here.
+$("btn-import").addEventListener("click", () => $("import-file").click());
+$("import-file").addEventListener("change", async (event) => {
+  const input = event.currentTarget;
+  const file = input.files[0];
+  const status = $("import-status");
+  if (!file) return;
+  const body = new FormData();
+  body.append("file", file, file.name);
+  status.textContent = `Importing ${file.name}…`;
+  try {
+    const meeting = await api("/api/upload", { method: "POST", body });
+    status.textContent = `Imported: ${meeting.title}. It is being transcribed.`;
+    loadMeetings();
+  } catch (err) {
+    status.textContent = err.message;
+  }
+  input.value = "";
+});
+
 connectMeters();

@@ -97,6 +97,9 @@ pub struct AppConfig {
     pub work_domains: Vec<String>,
     /// Optional path to a built private Android APK served at `/download/vxscribe.apk`.
     pub android_apk_path: Option<PathBuf>,
+    /// What meeting notes call the person recording (Channel 0). Unset: "the host".
+    #[serde(default)]
+    pub host_name: Option<String>,
 }
 
 fn default_bleed_window_sec() -> f64 {
@@ -125,6 +128,7 @@ impl Default for AppConfig {
             default_profile: AccountProfile::Personal,
             work_domains: Vec::new(),
             android_apk_path: None,
+            host_name: None,
         }
     }
 }

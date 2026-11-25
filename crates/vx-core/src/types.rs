@@ -47,7 +47,7 @@ pub enum ChannelLayout {
     StereoMicLeftMonitorRight,
     /// Automatic fallback when acoustic speakerphone bleed / mono capture is detected.
     MonoSpeakerphone,
-    /// Single-channel uploaded file (e.g., Android Call Recorder / Voice Recorder / Drive `_Inbox`).
+    /// Single-channel uploaded file (e.g., Android Call Recorder / Voice Recorder / Import a file).
     MonoExternal,
 }
 
@@ -406,17 +406,6 @@ pub struct PublishedMeetingLinks {
     pub published_at: DateTime<Utc>,
 }
 
-/// File discovered in a connected Google Drive `_Inbox` folder awaiting ingestion.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DriveInboxFile {
-    pub account_id: Uuid,
-    pub file_id: String,
-    pub name: String,
-    pub mime_type: String,
-    pub size_bytes: Option<u64>,
-    pub modified_time: Option<DateTime<Utc>>,
-}
-
 /// Lifecycle state of a meeting record in SQLite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -487,7 +476,6 @@ pub enum JobKind {
     Transcribe,
     Summarize,
     PublishDrive,
-    IngestInbox,
     RefreshModels,
     SyncCalendars,
 }
@@ -498,7 +486,6 @@ impl JobKind {
             Self::Transcribe => "transcribe",
             Self::Summarize => "summarize",
             Self::PublishDrive => "publish_drive",
-            Self::IngestInbox => "ingest_inbox",
             Self::RefreshModels => "refresh_models",
             Self::SyncCalendars => "sync_calendars",
         }

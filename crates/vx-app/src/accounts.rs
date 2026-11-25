@@ -110,16 +110,37 @@ pub async fn begin_connect(state: Arc<AppState>, config: OAuthProviderConfig) ->
     let auth_url = flow
         .build_authorize_url(&config, &redirect_uri, &pkce)?
         .to_string();
+    set_sign_in_problem(&state, None);
     tokio::spawn(async move {
         let provider = config.kind.as_str();
         match finish_connect(&state, &flow, &config, listener, &redirect_uri, &pkce).await {
             Ok(acct) => {
                 tracing::info!(provider, account_id = %acct.id, kind = acct.kind.as_str(), "account connected")
             }
-            Err(err) => tracing::warn!(provider, error = %err, "account sign-in did not complete"),
+            Err(err) => {
+                tracing::warn!(provider, error = %err, "account sign-in did not complete");
+                if let VxError::Auth { detail, .. } = &err
+                    && detail.starts_with(vx_cloud::oauth::ADMIN_APPROVAL_NEEDED)
+                {
+                    let link = vx_cloud::oauth::microsoft_admin_consent_url(&config);
+                    set_sign_in_problem(
+                        &state,
+                        Some(serde_json::json!({
+                            "message": format!("{detail} Send this link to an admin of your organisation. After they approve, their browser may show a page that does not load; that is expected. Then press Connect Microsoft again."),
+                            "admin_link": link,
+                        })),
+                    );
+                }
+            }
         }
     });
     Ok(auth_url)
+}
+
+fn set_sign_in_problem(state: &AppState, problem: Option<serde_json::Value>) {
+    if let Ok(mut slot) = state.sign_in_problem.lock() {
+        *slot = problem;
+    }
 }
 
 async fn finish_connect(

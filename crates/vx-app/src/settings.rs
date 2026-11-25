@@ -229,6 +229,7 @@ fn view(state: &AppState) -> VxResult<Value> {
         json!(!state.paths.config_file.exists() && !state.paths.secrets_file.exists());
     out["default_profile"] = json!(config.default_profile);
     out["work_domains"] = json!(config.work_domains);
+    out["host_name"] = json!(config.host_name);
     out["providers"] = json!(providers);
     let builtin = &state.oauth_builtin;
     out["oauth_clients"] = OAUTH_CLIENTS
@@ -575,6 +576,8 @@ pub struct SettingsUpdate {
     llm: Option<Choice>,
     default_profile: Option<AccountProfile>,
     work_domains: Option<Vec<String>>,
+    /// Empty clears it.
+    host_name: Option<String>,
 }
 
 static CONFIG_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -625,6 +628,16 @@ pub async fn update_settings(
     }
     if let Some(profile) = req.default_profile {
         changes.push(Box::new(move |cfg| cfg.default_profile = profile));
+    }
+    if let Some(name) = req.host_name {
+        let name: String = name
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(80)
+            .collect();
+        let name = Some(name).filter(|n| !n.is_empty());
+        changes.push(Box::new(move |cfg| cfg.host_name = name.clone()));
     }
     if let Some(domains) = req.work_domains {
         let mut clean = Vec::new();

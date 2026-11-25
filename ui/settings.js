@@ -229,7 +229,23 @@ function renderDefaults() {
       }
     });
     return el("div", { class: "default-row" }, el("strong", {}, CAPS[cap]), select, field, save, status);
-  }));
+  }), hostNameRow());
+}
+
+// What notes call the person recording (Channel 0). Empty: "the host".
+function hostNameRow() {
+  const input = el("input", { class: "input", type: "text", maxlength: "80", value: settings.host_name || "",
+    placeholder: "Your first name", "aria-label": "Your name in meeting notes" });
+  const status = el("span", { class: "muted", role: "status" });
+  const save = el("button", { type: "button", class: "btn primary", onclick: async () => {
+    try {
+      settings = await jsonPost("/api/settings", { host_name: input.value });
+      status.textContent = settings.host_name ? `Saved. Notes call you ${settings.host_name}.` : "Saved. Notes call you the host.";
+    } catch (err) {
+      status.textContent = err.message;
+    }
+  } }, "Save");
+  return el("div", { class: "default-row" }, el("strong", {}, "Your name in notes"), input, save, status);
 }
 
 function renderProviders() {

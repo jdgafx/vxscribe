@@ -40,6 +40,8 @@ pub struct AppState {
     /// Last Settings "Test" result per provider and capability (memory only; never holds keys).
     /// Idempotent upload ids being written right now (a retry racing its original gets 409).
     pub uploads_in_flight: std::sync::Mutex<std::collections::HashSet<Uuid>>,
+    /// Why the last sign-in did not connect, for the account panel (`{message, admin_link}`).
+    pub sign_in_problem: std::sync::Mutex<Option<serde_json::Value>>,
     /// Sign-in apps built into this binary (tests swap in their own).
     pub oauth_builtin: crate::accounts::BuiltinClients,
     pub provider_tests: std::sync::Mutex<
@@ -73,6 +75,7 @@ impl AppState {
             record_lock: tokio::sync::Mutex::new(()),
             provider_tests: Default::default(),
             uploads_in_flight: Default::default(),
+            sign_in_problem: Default::default(),
             oauth_builtin: crate::accounts::BuiltinClients::COMPILED,
         }
     }
@@ -157,7 +160,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/pairing/qr", post(create_pairing_qr_handler))
         .route("/api/devices", get(list_devices_handler))
         .route("/api/accounts", get(list_accounts_handler))
-        .route("/api/accounts/connect", post(connect_account_handler))
+        .route(
+            "/api/accounts/connect",
+            post(connect_account_handler).get(sign_in_problem_handler),
+        )
         .route(
             "/api/accounts/{id}",
             post(update_account_handler).delete(remove_account_handler),
@@ -358,12 +364,42 @@ async fn list_devices_handler(
     Ok(Json(devices).into_response())
 }
 
+/// Account metadata only; tokens live in secrets.json. `full_drive_access` marks a Google sign-in
+/// made before VXScribe narrowed Drive to `drive.file`: it still works, with access to all of Drive.
 async fn list_accounts_handler(
     State(state): State<Arc<AppState>>,
     Extension(caller): Extension<Caller>,
-) -> ApiResult<Json<Vec<vx_core::ConnectedAccount>>> {
+) -> ApiResult<Json<Vec<serde_json::Value>>> {
     require_local_owner(&caller)?;
-    Ok(Json(state.db.list_accounts()?)) // account metadata only; tokens live in secrets.json
+    let secrets = SecretStore::load(&state.paths)?;
+    let mut out = Vec::new();
+    for account in state.db.list_accounts()? {
+        let full_drive = secrets
+            .get_oauth_token(&account.id.to_string())
+            .and_then(|t| t.scope.as_deref())
+            .is_some_and(|s| {
+                s.split_whitespace()
+                    .any(|s| s == "https://www.googleapis.com/auth/drive")
+            });
+        let mut row = serde_json::to_value(&account).map_err(VxError::from)?;
+        row["full_drive_access"] = json!(full_drive);
+        out.push(row);
+    }
+    Ok(Json(out))
+}
+
+/// The last sign-in that did not connect and why (`null` once one connects or a new one starts).
+async fn sign_in_problem_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_local_owner(&caller)?;
+    let problem = state
+        .sign_in_problem
+        .lock()
+        .map(|p| p.clone())
+        .unwrap_or_default();
+    Ok(Json(json!({ "problem": problem })))
 }
 
 #[derive(serde::Deserialize)]
@@ -378,12 +414,22 @@ async fn connect_account_handler(
     Json(req): Json<ConnectRequest>,
 ) -> ApiResult<Response> {
     require_local_owner(&caller)?;
+    let mut admin_link = None;
     let started = match crate::accounts::provider_config(&req.provider, &state) {
-        Ok(config) => crate::accounts::begin_connect(state, config).await,
+        Ok(config) => {
+            // Microsoft can stop a person on its own "needs admin approval" page and never come
+            // back, so the panel shows the admin link while it waits.
+            if config.kind == vx_core::CloudAccountKind::Microsoft365 {
+                admin_link = Some(vx_cloud::oauth::microsoft_admin_consent_url(&config));
+            }
+            crate::accounts::begin_connect(state, config).await
+        }
         Err(err) => Err(err),
     };
     match started {
-        Ok(auth_url) => Ok(Json(json!({ "auth_url": auth_url })).into_response()),
+        Ok(auth_url) => {
+            Ok(Json(json!({ "auth_url": auth_url, "admin_link": admin_link })).into_response())
+        }
         Err(err) => {
             tracing::warn!(provider = %req.provider, error = %err, "sign-in could not start");
             if let VxError::MissingCredential { detail, .. } = &err {

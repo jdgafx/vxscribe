@@ -73,6 +73,11 @@
 
       <section class="card" id="meetings-panel">
         <h2>Meeting Library</h2>
+        <div class="controls">
+          <button type="button" id="btn-import" class="btn">Import a file</button>
+          <input type="file" id="import-file" accept=".flac,.wav,.ogg,.opus,.m4a,.mp4" aria-label="Audio or video file to import" hidden />
+          <span id="import-status" class="muted" role="status"></span>
+        </div>
         <ul id="meetings-list" class="list"></ul>
       </section>
     </main>

@@ -15,6 +15,7 @@ const GOOGLE_AUTH: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN: &str = "https://oauth2.googleapis.com/token";
 const MS_AUTH: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize";
 const MS_TOKEN: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/token";
+const MS_ADMIN_CONSENT: &str = "https://login.microsoftonline.com/organizations/v2.0/adminconsent";
 const GOOGLE_USERINFO: &str = "https://openidconnect.googleapis.com/v1/userinfo";
 const MS_USERINFO: &str = "https://graph.microsoft.com/v1.0/me";
 
@@ -33,8 +34,8 @@ pub struct OAuthProviderConfig {
     pub scopes: Vec<String>,
     /// Provider-specific authorize params (Google: `access_type=offline`, `prompt=consent`).
     pub extra_auth_params: Vec<(String, String)>,
-    /// Host written into the loopback `redirect_uri` (`127.0.0.1` for Google, `localhost` for
-    /// Microsoft's registered loopback redirect). The listener always binds 127.0.0.1.
+    /// Host written into the loopback `redirect_uri`. Always `127.0.0.1`: some browsers cannot
+    /// resolve `localhost`, and the listener binds 127.0.0.1 anyway.
     pub loopback_host: String,
 }
 
@@ -52,8 +53,8 @@ impl std::fmt::Debug for OAuthProviderConfig {
 }
 
 impl OAuthProviderConfig {
-    /// Google Workspace / Personal: Calendar read + full Drive (needed to see user-made root
-    /// folders and files dropped into `_Inbox`, which `drive.file` cannot).
+    /// Google Workspace / Personal: sign-in, Calendar read, and `drive.file`: Drive access only to
+    /// the folders and files VXScribe itself creates (non-sensitive; full `drive` is restricted).
     pub fn google(
         kind: CloudAccountKind,
         client_id: impl Into<String>,
@@ -70,7 +71,7 @@ impl OAuthProviderConfig {
                 "openid",
                 "email",
                 "https://www.googleapis.com/auth/calendar.readonly",
-                "https://www.googleapis.com/auth/drive",
+                "https://www.googleapis.com/auth/drive.file",
             ]
             .map(String::from)
             .to_vec(),
@@ -101,7 +102,8 @@ impl OAuthProviderConfig {
             .map(String::from)
             .to_vec(),
             extra_auth_params: vec![("response_mode".into(), "query".into())],
-            loopback_host: "localhost".into(),
+            // Registered as `http://127.0.0.1/callback` (plus the older `http://localhost/callback`).
+            loopback_host: "127.0.0.1".into(),
         }
     }
 
@@ -149,6 +151,30 @@ impl OAuthProviderConfig {
             detail: detail.into(),
         }
     }
+}
+
+/// Start of the error detail when Microsoft refused because an admin must approve the app.
+pub const ADMIN_APPROVAL_NEEDED: &str =
+    "Microsoft says an admin of your organisation must approve VXScribe";
+
+/// Microsoft's v2 admin-consent page for this app: an admin of any organisation opens it once to
+/// approve VXScribe for everyone there. Scopes are explicit because the registration lists none.
+pub fn microsoft_admin_consent_url(config: &OAuthProviderConfig) -> String {
+    let scope = config
+        .scopes
+        .iter()
+        .map(|s| match s.as_str() {
+            "openid" | "email" | "profile" | "offline_access" => s.clone(),
+            graph => format!("https://graph.microsoft.com/{graph}"),
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut url = url::Url::parse(MS_ADMIN_CONSENT).expect("static url");
+    url.query_pairs_mut()
+        .append_pair("client_id", &config.client_id)
+        .append_pair("scope", &scope)
+        .append_pair("redirect_uri", "http://127.0.0.1/callback");
+    url.to_string()
 }
 
 fn env_required(name: &str, kind: CloudAccountKind) -> VxResult<String> {
@@ -219,6 +245,17 @@ pub fn validate_callback(query: &str, expected_state: &str) -> VxResult<String> 
         detail,
     };
     if let Some(err) = error {
+        let desc = error_description.as_deref().unwrap_or_default();
+        // AADSTS65001 / 90094 / 90095: the organisation lets only an admin consent. Microsoft then
+        // issues no code, so nothing can be connected until an admin approves the app.
+        if ["AADSTS65001", "AADSTS90094", "AADSTS90095"]
+            .iter()
+            .any(|c| desc.contains(c))
+        {
+            return Err(fail(format!(
+                "{ADMIN_APPROVAL_NEEDED} before you can connect. Nothing was connected."
+            )));
+        }
         return Err(fail(format!(
             "provider returned error `{err}`: {}",
             error_description.unwrap_or_default()
@@ -301,6 +338,14 @@ impl LoopbackListener {
                         "200 OK",
                         "Signed in to Universal VXScribe. You can close this tab.",
                     ),
+                    Err(VxError::Auth { detail, .. })
+                        if detail.starts_with(ADMIN_APPROVAL_NEEDED) =>
+                    {
+                        (
+                            "403 Forbidden",
+                            "Microsoft says an admin of your organisation must approve VXScribe before you can connect. Nothing was connected. Go back to Universal VXScribe for the link to send your admin.",
+                        )
+                    }
                     Err(_) => (
                         "400 Bad Request",
                         "Sign-in failed. Return to Universal VXScribe and try again.",
@@ -586,7 +631,7 @@ mod tests {
             get(&q, "redirect_uri"),
             Some("http://127.0.0.1:5555/callback")
         );
-        assert!(get(&q, "scope").unwrap().contains("auth/drive"));
+        assert!(get(&q, "scope").unwrap().contains("auth/drive.file"));
         assert!(!url.as_str().contains("gsecret"));
         assert!(!format!("{g:?}").contains("gsecret"));
 

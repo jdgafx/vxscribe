@@ -1,6 +1,6 @@
 //! Native cloud integrations with zero external CLI dependencies (`rclone` / `gws` never used):
 //! - OAuth 2.0 + PKCE loopback callback (Google Workspace/Personal + Microsoft 365/Outlook).
-//! - Google Drive REST API v3 publisher (per-meeting folder, `01..04` files, `INDEX.md`, `_Inbox` poller).
+//! - Google Drive REST API v3 publisher (per-meeting folder, `01..04` files, `INDEX.md`).
 //! - Calendar reading (Google Calendar v3, Microsoft Graph calendarView, Apple iCloud CalDAV, ICS feeds).
 //! - Deterministic per-meeting account routing (Work vs Personal + 1-click override).
 

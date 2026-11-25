@@ -11,6 +11,8 @@ use vx_core::{
 use crate::common;
 
 const MAX_FOLDER_NAME_CHARS: usize = 180;
+/// Speaker label for the person recording (Channel 0) when no name is set in Settings.
+const HOST_LABEL: &str = "Host";
 /// Transcript JSON per notes request (~30k tokens): inside every offered model's context with
 /// room for the reply. A longer meeting is noted part by part, then the parts are merged.
 const MAX_TRANSCRIPT_CHARS: usize = 120_000;
@@ -26,14 +28,16 @@ impl MeetingNotesGenerator {
         transcript: &Transcript,
         calendar_event: Option<&CalendarEvent>,
         model_override: Option<&str>,
+        host_name: Option<&str>,
     ) -> VxResult<MeetingNotes> {
+        let host_name = host_name.map(str::trim).filter(|n| !n.is_empty());
         let model = model_override.filter(|m| !m.trim().is_empty());
         let segments = bound_segments(&transcript.segments, MAX_TRANSCRIPT_CHARS);
         let parts = split_segments(&segments, MAX_TRANSCRIPT_CHARS);
         if parts.len() <= 1 {
-            let request = notes_request(transcript, calendar_event, model);
+            let request = notes_request(transcript, calendar_event, model, host_name);
             let response = llm.complete(request).await?;
-            return notes_from_response(response, transcript, calendar_event);
+            return notes_from_response(response, transcript, calendar_event, host_name);
         }
         if parts.len() > MAX_PARTS {
             return Err(VxError::InvalidInput(format!(
@@ -48,7 +52,7 @@ impl MeetingNotesGenerator {
                 full_text: String::new(),
                 ..transcript.clone()
             };
-            let mut request = notes_request(&part, calendar_event, model);
+            let mut request = notes_request(&part, calendar_event, model, host_name);
             request.messages[1].content = format!(
                 "This is part {} of {} of one long meeting, in order; write notes for this part only.\n{}",
                 i + 1,
@@ -67,9 +71,9 @@ impl MeetingNotesGenerator {
             })?;
             partials.push(value);
         }
-        let request = merge_request(transcript, calendar_event, model, &partials);
+        let request = merge_request(transcript, calendar_event, model, host_name, &partials);
         let response = llm.complete(request).await?;
-        notes_from_response(response, transcript, calendar_event)
+        notes_from_response(response, transcript, calendar_event, host_name)
     }
 
     /// Deterministic readable `02_Transcript.md` output. The overload accepting notes
@@ -190,6 +194,7 @@ fn merge_request(
     transcript: &Transcript,
     calendar_event: Option<&CalendarEvent>,
     model_override: Option<&str>,
+    host_name: Option<&str>,
     partials: &[Value],
 ) -> LlmRequest {
     let mut speakers: Vec<(&str, Option<u8>)> = Vec::new();
@@ -213,6 +218,7 @@ fn merge_request(
         },
         calendar_event,
         model_override,
+        host_name,
     );
     request.messages[1].content = format!(
         "These are notes for the consecutive parts of one long meeting, in order. Merge them into notes for the whole meeting: one title, one executive summary and one folder_name for the whole meeting; keep every distinct decision, action item, fact and open question once; speaker_map may only use speaker_id values listed under speakers. Preserve uncertainty instead of guessing.\n{context}"
@@ -224,8 +230,10 @@ pub(crate) fn notes_request(
     transcript: &Transcript,
     calendar_event: Option<&CalendarEvent>,
     model_override: Option<&str>,
+    host_name: Option<&str>,
 ) -> LlmRequest {
-    let system = r#"You create accurate, useful notes for Chris from a real meeting transcript. Ground every statement in the calendar context or transcript; never invent decisions, owners, dates, names, numbers, or follow-ups. Use readable names only when a voice can be confidently matched to a person named in the invite or transcript. Channel 0 is Chris. Unmatched speakers must retain a plain label such as Speaker 1. Produce a scannable, specific folder_name that explains the meeting topic at a glance (not a generic phrase), without the date prefix. Return exactly one JSON object with these required fields: title (string), executive_summary (string, a crisp TL;DR), folder_name (string, descriptive topic), key_decisions (array of strings), action_items (array of objects with owner, task, due where due is a string or null), key_facts_numbers (array of strings), open_questions_followups (array of strings), speaker_map (array of objects with raw_speaker_id, resolved_name, role_or_org string or null, confidence equal to high/medium/low). Return no prose outside JSON."#;
+    let system = r#"You create accurate, useful notes for {host} from a real meeting transcript. Ground every statement in the calendar context or transcript; never invent decisions, owners, dates, names, numbers, or follow-ups. Use readable names only when a voice can be confidently matched to a person named in the invite or transcript. Channel 0 is {host}. Unmatched speakers must retain a plain label such as Speaker 1. Produce a scannable, specific folder_name that explains the meeting topic at a glance (not a generic phrase), without the date prefix. Return exactly one JSON object with these required fields: title (string), executive_summary (string, a crisp TL;DR), folder_name (string, descriptive topic), key_decisions (array of strings), action_items (array of objects with owner, task, due where due is a string or null), key_facts_numbers (array of strings), open_questions_followups (array of strings), speaker_map (array of objects with raw_speaker_id, resolved_name, role_or_org string or null, confidence equal to high/medium/low). Return no prose outside JSON."#
+        .replace("{host}", host_name.unwrap_or("the host"));
     let context = json!({
         "calendar_event": calendar_json(calendar_event),
         "meeting_date_time": meeting_date_time(transcript, calendar_event),
@@ -243,7 +251,7 @@ pub(crate) fn notes_request(
         messages: vec![
             LlmMessage {
                 role: "system".to_owned(),
-                content: system.to_owned(),
+                content: system,
             },
             LlmMessage {
                 role: "user".to_owned(),
@@ -295,6 +303,7 @@ pub(crate) fn notes_from_response(
     response: LlmResponse,
     transcript: &Transcript,
     calendar_event: Option<&CalendarEvent>,
+    host_name: Option<&str>,
 ) -> VxResult<MeetingNotes> {
     let value = common::parse_json_content(&response.content)?;
     notes_from_value(
@@ -303,6 +312,7 @@ pub(crate) fn notes_from_response(
         response.model_id,
         transcript,
         calendar_event,
+        host_name,
     )
 }
 
@@ -312,6 +322,7 @@ fn notes_from_value(
     model_id: String,
     transcript: &Transcript,
     calendar_event: Option<&CalendarEvent>,
+    host_name: Option<&str>,
 ) -> VxResult<MeetingNotes> {
     let payload: NotesPayload = serde_json::from_value(value).map_err(|_| VxError::Provider {
         provider: provider.as_str().to_owned(),
@@ -349,7 +360,8 @@ fn notes_from_value(
             })
         })
         .collect::<Vec<_>>();
-    let speaker_map = validate_speaker_map(payload.speaker_map, transcript, calendar_event);
+    let speaker_map =
+        validate_speaker_map(payload.speaker_map, transcript, calendar_event, host_name);
     let markdown_body = render_summary(
         &title,
         &summary,
@@ -457,6 +469,7 @@ fn validate_speaker_map(
     generated: Vec<PayloadSpeaker>,
     transcript: &Transcript,
     calendar_event: Option<&CalendarEvent>,
+    host_name: Option<&str>,
 ) -> Vec<SpeakerMapping> {
     let participants = calendar_event
         .into_iter()
@@ -500,7 +513,7 @@ fn validate_speaker_map(
             if raw.eq_ignore_ascii_case("Channel 0") || raw.eq_ignore_ascii_case("Local") {
                 return SpeakerMapping {
                     raw_speaker_id: raw,
-                    resolved_name: "Chris".to_owned(),
+                    resolved_name: host_name.unwrap_or(HOST_LABEL).to_owned(),
                     role_or_org: Some("Local speaker".to_owned()),
                 };
             }
@@ -547,7 +560,7 @@ fn validate_speaker_map(
 fn readable_speaker_label(raw: &str) -> String {
     let lower = raw.to_ascii_lowercase();
     if lower == "channel 0" || lower == "local" {
-        "Chris".to_owned()
+        HOST_LABEL.to_owned()
     } else if lower == "channel 1" {
         "Remote speaker".to_owned()
     } else {
@@ -657,7 +670,7 @@ fn render_transcript(transcript: &Transcript, speakers: &HashMap<&str, &str>) ->
     for segment in &transcript.segments {
         let mapped = speakers.get(segment.speaker_id.as_str()).copied();
         let speaker = if segment.speaker_id.eq_ignore_ascii_case("Channel 0") {
-            "Chris"
+            mapped.unwrap_or(HOST_LABEL)
         } else {
             mapped
                 .or(segment.speaker_name.as_deref())
@@ -1068,6 +1081,7 @@ mod tests {
                 ProviderVendor::OpenAi,
                 "gpt".into(),
                 &transcript(),
+                None,
                 None
             )
             .is_err()

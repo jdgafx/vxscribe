@@ -6,8 +6,8 @@ use uuid::Uuid;
 use crate::error::VxResult;
 use crate::types::{
     AudioLevels, CalendarEvent, CaptureArtifact, CaptureConfig, ConnectedAccount, DetectedMeeting,
-    DriveInboxFile, LlmRequest, LlmResponse, MeetingNotes, ModelCatalogEntry, ProviderVendor,
-    PublishBundle, PublishedMeetingLinks, SttRequest, Transcript,
+    LlmRequest, LlmResponse, MeetingNotes, ModelCatalogEntry, ProviderVendor, PublishBundle,
+    PublishedMeetingLinks, SttRequest, Transcript,
 };
 
 /// Native in-process passive audio capture (L=Mic, R=Speaker Monitor) without virtual sinks.
@@ -58,6 +58,8 @@ pub trait LlmProvider: Send + Sync {
         transcript: &Transcript,
         calendar_event: Option<&CalendarEvent>,
         model_override: Option<&str>,
+        // The person recording, as named in Settings; `None` names nobody.
+        host_name: Option<&str>,
     ) -> VxResult<MeetingNotes>;
 }
 
@@ -84,7 +86,7 @@ pub trait CalendarProvider: Send + Sync {
     ) -> VxResult<Vec<CalendarEvent>>;
 }
 
-/// Native Google Drive REST API v3 publisher & `_Inbox` poller (zero `rclone` / `gws` dependency).
+/// Native Google Drive REST API v3 publisher (zero `rclone` / `gws` dependency).
 /// Owned and implemented by `vx-cloud`.
 #[async_trait]
 pub trait DrivePublisher: Send + Sync {
@@ -95,15 +97,4 @@ pub trait DrivePublisher: Send + Sync {
         account: &ConnectedAccount,
         bundle: &PublishBundle,
     ) -> VxResult<PublishedMeetingLinks>;
-
-    /// Poll the connected account's `_Inbox` folder for manually dropped audio/video files.
-    async fn poll_inbox(&self, account: &ConnectedAccount) -> VxResult<Vec<DriveInboxFile>>;
-
-    /// Download a file from `_Inbox` to a local staging path.
-    async fn download_inbox_file(
-        &self,
-        account: &ConnectedAccount,
-        file_id: &str,
-        dest_path: &std::path::Path,
-    ) -> VxResult<u64>;
 }

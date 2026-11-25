@@ -2,14 +2,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::json;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use vx_core::{
-    AudioFormat, ConnectedAccount, DriveInboxFile, DrivePublisher, PublishBundle,
-    PublishedMeetingLinks, VxError, VxResult,
+    AudioFormat, ConnectedAccount, DrivePublisher, PublishBundle, PublishedMeetingLinks, VxError,
+    VxResult,
 };
 
 use crate::{CredentialSource, ensure_ok, net_err, same_site_url};
@@ -17,17 +17,17 @@ use crate::{CredentialSource, ensure_ok, net_err, same_site_url};
 const SERVICE: &str = "google_drive";
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 const DEFAULT_ROOT_NAME: &str = "VXScribe";
-const INBOX_NAME: &str = "_Inbox";
 const INDEX_NAME: &str = "INDEX.md";
 const MEETING_ID_PROP: &str = "vxscribe_meeting_id";
 const INDEX_HEADER: &str = "# VXScribe Meetings\n\n";
 /// Resumable chunk size; must be a multiple of 256 KiB per the Drive API.
 const DEFAULT_CHUNK: usize = 8 * 1024 * 1024;
 
-/// Native Google Drive REST API v3 publisher & `_Inbox` poller.
+/// Native Google Drive REST API v3 publisher.
 ///
 /// Layout per account: `<root>/<meeting folder>/{01_Summary_and_Notes.md, 02_Transcript.md,
-/// 03_Transcript.json, 04_Recording.<ext>}` plus `<root>/INDEX.md` and `<root>/_Inbox/`.
+/// 03_Transcript.json, 04_Recording.<ext>}` plus `<root>/INDEX.md`. Under the `drive.file` scope
+/// Drive shows VXScribe only what it created, so a fresh account gets its own new root folder.
 /// Every step is find-or-create / find-or-update, so a retried publish job never duplicates.
 pub struct NativeGoogleDrivePublisher {
     client: reqwest::Client,
@@ -82,25 +82,19 @@ impl NativeGoogleDrivePublisher {
         resp.json().await.map_err(|e| net_err(SERVICE, e))
     }
 
-    async fn list(&self, token: &str, q: &str, page_token: Option<&str>) -> VxResult<FileList> {
-        let mut req = self
+    async fn list(&self, token: &str, q: &str) -> VxResult<FileList> {
+        let req = self
             .client
             .get(self.url("drive/v3/files"))
             .bearer_auth(token)
             .query(&[
                 ("q", q),
-                (
-                    "fields",
-                    "incompleteSearch,nextPageToken,files(id,name,mimeType,size,modifiedTime,appProperties)",
-                ),
+                ("fields", "incompleteSearch,files(id,appProperties)"),
                 ("supportsAllDrives", "true"),
                 ("includeItemsFromAllDrives", "true"),
                 ("corpora", "allDrives"),
                 ("pageSize", "100"),
             ]);
-        if let Some(p) = page_token {
-            req = req.query(&[("pageToken", p)]);
-        }
         let list: FileList = self.send_json(req).await?;
         // A partial result must not be read as "not found" (that would create duplicates).
         if list.incomplete_search {
@@ -124,7 +118,7 @@ impl NativeGoogleDrivePublisher {
             q_escape(name),
             parent
         );
-        Ok(self.list(token, &q, None).await?.files.into_iter().next())
+        Ok(self.list(token, &q).await?.files.into_iter().next())
     }
 
     async fn find_child_id(
@@ -378,7 +372,6 @@ struct FileId {
 struct FileList {
     #[serde(default)]
     incomplete_search: bool,
-    next_page_token: Option<String>,
     #[serde(default)]
     files: Vec<DriveFile>,
 }
@@ -387,10 +380,6 @@ struct FileList {
 #[serde(rename_all = "camelCase")]
 struct DriveFile {
     id: String,
-    name: Option<String>,
-    mime_type: Option<String>,
-    size: Option<String>,
-    modified_time: Option<DateTime<Utc>>,
     #[serde(default)]
     app_properties: std::collections::HashMap<String, String>,
 }
@@ -586,71 +575,6 @@ impl DrivePublisher for NativeGoogleDrivePublisher {
             index_file_id: Some(index_file_id),
             published_at: Utc::now(),
         })
-    }
-
-    async fn poll_inbox(&self, account: &ConnectedAccount) -> VxResult<Vec<DriveInboxFile>> {
-        let token = self.token(account).await?;
-        let root = self.root_folder(&token, account).await?;
-        let inbox = self.ensure_folder(&token, &root, INBOX_NAME).await?;
-        let q = format!(
-            "'{inbox}' in parents and trashed = false and (mimeType contains 'audio/' or mimeType contains 'video/')"
-        );
-        let mut out = Vec::new();
-        let mut page: Option<String> = None;
-        loop {
-            let list = self.list(&token, &q, page.as_deref()).await?;
-            out.extend(list.files.into_iter().map(|f| DriveInboxFile {
-                account_id: account.id,
-                file_id: f.id,
-                name: f.name.unwrap_or_default(),
-                mime_type: f.mime_type.unwrap_or_default(),
-                size_bytes: f.size.and_then(|s| s.parse().ok()),
-                modified_time: f.modified_time,
-            }));
-            match list.next_page_token {
-                Some(p) => page = Some(p),
-                None => return Ok(out),
-            }
-        }
-    }
-
-    async fn download_inbox_file(
-        &self,
-        account: &ConnectedAccount,
-        file_id: &str,
-        dest_path: &Path,
-    ) -> VxResult<u64> {
-        let token = self.token(account).await?;
-        let resp = self
-            .client
-            .get(self.url(&format!("drive/v3/files/{}", checked_id(file_id)?)))
-            .bearer_auth(&token)
-            .query(&[
-                ("alt", "media"),
-                ("supportsAllDrives", "true"),
-                ("acknowledgeAbuse", "false"),
-            ])
-            .send()
-            .await
-            .map_err(|e| net_err(SERVICE, e))?;
-        let mut resp = ensure_ok(resp, SERVICE).await?;
-        let mut file = tokio::fs::File::create(dest_path).await?;
-        let mut written = 0u64;
-        let result: VxResult<()> = async {
-            while let Some(chunk) = resp.chunk().await.map_err(|e| net_err(SERVICE, e))? {
-                file.write_all(&chunk).await?;
-                written += chunk.len() as u64;
-            }
-            file.flush().await?;
-            Ok(())
-        }
-        .await;
-        if let Err(e) = result {
-            drop(file);
-            let _ = tokio::fs::remove_file(dest_path).await;
-            return Err(e);
-        }
-        Ok(written)
     }
 }
 
@@ -898,47 +822,6 @@ mod tests {
             p.publish_meeting(&acct, &bundle).await,
             Err(VxError::Io(_))
         ));
-        assert!(matches!(
-            p.poll_inbox(&acct).await,
-            Err(VxError::MissingCredential { .. })
-        ));
-    }
-
-    #[tokio::test]
-    async fn inbox_poll_lists_media_and_download_streams_to_disk() {
-        let server = MockServer::start(|_| {
-            vec![
-                json(200, r#"{"files":[{"id":"ROOT"}]}"#),
-                json(200, r#"{"files":[{"id":"INBOX"}]}"#),
-                json(200, r#"{"nextPageToken":"p2","files":[{"id":"A1","name":"call.m4a","mimeType":"audio/mp4","size":"1234","modifiedTime":"2026-11-24T10:00:00.000Z"}]}"#),
-                json(200, r#"{"files":[{"id":"V2","name":"meet.mp4","mimeType":"video/mp4"}]}"#),
-                raw(200, &[], "AUDIOBYTES"),
-            ]
-        })
-        .await;
-        let acct = account(CloudAccountKind::GooglePersonal, AccountProfile::Personal);
-        let p = publisher(&server);
-        let files = p.poll_inbox(&acct).await.unwrap();
-        assert_eq!(files.len(), 2);
-        assert_eq!(files[0].size_bytes, Some(1234));
-        assert_eq!(files[1].file_id, "V2");
-        let reqs = server.requests();
-        assert!(
-            query_of(&reqs[2].target)
-                .iter()
-                .any(|(k, v)| k == "q" && v.contains("'INBOX' in parents") && v.contains("audio/"))
-        );
-        assert!(
-            query_of(&reqs[3].target)
-                .iter()
-                .any(|(k, v)| k == "pageToken" && v == "p2")
-        );
-
-        let dest = std::env::temp_dir().join(format!("vx-inbox-{}", uuid::Uuid::new_v4()));
-        assert_eq!(p.download_inbox_file(&acct, "A1", &dest).await.unwrap(), 10);
-        assert_eq!(std::fs::read(&dest).unwrap(), b"AUDIOBYTES");
-        assert!(p.download_inbox_file(&acct, "../x", &dest).await.is_err());
-        let _ = std::fs::remove_file(&dest);
     }
 
     #[test]

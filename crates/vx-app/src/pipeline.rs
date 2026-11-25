@@ -274,9 +274,15 @@ impl Pipeline {
         let calendar_event = serde_json::from_str::<SummarizePayload>(&job.payload_json)
             .unwrap_or_default()
             .calendar_event;
+        let host_name = self.state.config.read().unwrap().host_name.clone();
         let notes = self
             .llm()
-            .generate_meeting_notes(&transcript, calendar_event.as_ref(), None)
+            .generate_meeting_notes(
+                &transcript,
+                calendar_event.as_ref(),
+                None,
+                host_name.as_deref(),
+            )
             .await?;
         let accounts = self.state.db.list_accounts()?;
         let route = {
@@ -486,8 +492,16 @@ mod tests {
             transcript: &Transcript,
             calendar_event: Option<&CalendarEvent>,
             model_override: Option<&str>,
+            host_name: Option<&str>,
         ) -> VxResult<MeetingNotes> {
-            MeetingNotesGenerator::generate(self, transcript, calendar_event, model_override).await
+            MeetingNotesGenerator::generate(
+                self,
+                transcript,
+                calendar_event,
+                model_override,
+                host_name,
+            )
+            .await
         }
     }
 
@@ -684,9 +698,17 @@ mod tests {
             transcript: &Transcript,
             calendar_event: Option<&CalendarEvent>,
             model_override: Option<&str>,
+            host_name: Option<&str>,
         ) -> VxResult<MeetingNotes> {
             *self.0.lock().unwrap() = calendar_event.map(|e| e.title.clone());
-            MeetingNotesGenerator::generate(self, transcript, calendar_event, model_override).await
+            MeetingNotesGenerator::generate(
+                self,
+                transcript,
+                calendar_event,
+                model_override,
+                host_name,
+            )
+            .await
         }
     }
 
@@ -721,20 +743,6 @@ mod tests {
                 published_at: Utc::now(),
             })
         }
-        async fn poll_inbox(
-            &self,
-            _account: &ConnectedAccount,
-        ) -> VxResult<Vec<vx_core::DriveInboxFile>> {
-            Ok(vec![])
-        }
-        async fn download_inbox_file(
-            &self,
-            _account: &ConnectedAccount,
-            _file_id: &str,
-            _dest_path: &std::path::Path,
-        ) -> VxResult<u64> {
-            Ok(0)
-        }
     }
 
     /// Names the folder differently on every call, like a real LLM can.
@@ -761,8 +769,16 @@ mod tests {
             transcript: &Transcript,
             calendar_event: Option<&CalendarEvent>,
             model_override: Option<&str>,
+            host_name: Option<&str>,
         ) -> VxResult<MeetingNotes> {
-            MeetingNotesGenerator::generate(self, transcript, calendar_event, model_override).await
+            MeetingNotesGenerator::generate(
+                self,
+                transcript,
+                calendar_event,
+                model_override,
+                host_name,
+            )
+            .await
         }
     }
 

@@ -693,7 +693,6 @@ fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<PipelineJob> {
         "transcribe" => JobKind::Transcribe,
         "summarize" => JobKind::Summarize,
         "publish_drive" => JobKind::PublishDrive,
-        "ingest_inbox" => JobKind::IngestInbox,
         "refresh_models" => JobKind::RefreshModels,
         _ => JobKind::SyncCalendars,
     };
