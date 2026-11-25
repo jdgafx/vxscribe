@@ -1,5 +1,6 @@
-//! Background job runner: Transcribe (STT) -> Summarize (LLM notes + smart name) -> local
-//! meeting folder in the Drive publisher's layout. Jobs live in SQLite, so a crash resumes.
+//! Background job runner: Transcribe (STT, calendar match) -> Summarize (LLM notes + smart
+//! name, local meeting folder, account routing) -> PublishDrive (same layout in
+//! Drive). Jobs live in SQLite, so a crash resumes.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,8 +9,9 @@ use chrono::Utc;
 use serde::Deserialize;
 use uuid::Uuid;
 use vx_core::{
-    ChannelLayout, JobKind, JobStatus, LlmProvider, MeetingRecord, MeetingStatus, PipelineJob,
-    PublishBundle, SttProvider, SttRequest, Transcript, VxError, VxResult,
+    CalendarEvent, CalendarProvider, ChannelLayout, DrivePublisher, JobKind, JobStatus,
+    LlmProvider, MeetingRecord, MeetingStatus, PipelineJob, PublishBundle, SttProvider, SttRequest,
+    Transcript, VxError, VxResult,
 };
 use vx_providers::MeetingNotesGenerator;
 
@@ -22,12 +24,23 @@ struct TranscribePayload {
     layout: Option<ChannelLayout>,
 }
 
+#[derive(serde::Serialize, Deserialize, Default)]
+struct SummarizePayload {
+    calendar_event: Option<CalendarEvent>,
+}
+
+/// Longer events (all-day, out-of-office, travel) are blocks, not the meeting being recorded.
+const MAX_MEETING_EVENT: chrono::TimeDelta = chrono::TimeDelta::hours(8);
+
 pub struct Pipeline {
     pub state: Arc<AppState>,
     /// Fixed providers (tests). `None` builds one from the current config for every job, so a
     /// new default chosen in Settings applies to the next recording without a restart.
     pub stt: Option<Arc<dyn SttProvider>>,
     pub llm: Option<Arc<dyn LlmProvider>>,
+    /// Fixed calendar / Drive (tests). `None` uses the connected accounts' OAuth tokens.
+    pub calendar: Option<Arc<dyn CalendarProvider>>,
+    pub drive: Option<Arc<dyn DrivePublisher>>,
 }
 
 impl Pipeline {
@@ -49,6 +62,73 @@ impl Pipeline {
                 c.default_llm_model.clone(),
             ))
         })
+    }
+
+    /// OAuth tokens of the connected accounts, refreshed with the client saved in `secrets.json`.
+    fn credentials(&self) -> Arc<dyn vx_cloud::CredentialSource> {
+        let paths = &self.state.paths;
+        let mut providers = Vec::new();
+        if let Ok(google) = crate::accounts::provider_config("google", paths) {
+            let mut workspace = google.clone();
+            workspace.kind = vx_core::CloudAccountKind::GoogleWorkspace;
+            providers.extend([google, workspace]);
+        }
+        providers.extend(crate::accounts::provider_config("microsoft", paths).ok());
+        Arc::new(vx_cloud::SecretStoreCredentials::new(
+            paths.clone(),
+            providers,
+        ))
+    }
+
+    fn calendar(&self) -> Arc<dyn CalendarProvider> {
+        self.calendar.clone().unwrap_or_else(|| {
+            Arc::new(vx_cloud::NativeCalendarAggregator::with_credentials(
+                self.credentials(),
+            ))
+        })
+    }
+
+    fn drive(&self) -> Arc<dyn DrivePublisher> {
+        self.drive.clone().unwrap_or_else(|| {
+            Arc::new(vx_cloud::NativeGoogleDrivePublisher::with_credentials(
+                self.credentials(),
+            ))
+        })
+    }
+
+    /// The connected-calendar event this recording overlaps most. A calendar outage never
+    /// blocks the transcript; the meeting is then named from the transcript alone.
+    async fn calendar_event(&self, meeting: &MeetingRecord) -> Option<CalendarEvent> {
+        // shortcut: uploads carry the upload time, not the call time, so they are not matched;
+        // upgrade when the phone sends the call's start/end.
+        let start = meeting.started_at;
+        let end = meeting.ended_at?.max(start + chrono::TimeDelta::minutes(1));
+        let slack = chrono::TimeDelta::minutes(30);
+        let accounts = self.state.db.list_accounts().ok()?;
+        let calendar = self.calendar();
+        let mut best: Option<(i64, CalendarEvent)> = None;
+        for account in accounts.iter().filter(|a| a.calendar_enabled) {
+            let events = match calendar
+                .list_events(account, start - slack, end + slack)
+                .await
+            {
+                Ok(events) => events,
+                Err(err) => {
+                    tracing::warn!(account_id = %account.id, error = %err, "calendar lookup failed; naming from the transcript only");
+                    continue;
+                }
+            };
+            for event in events {
+                if event.end_time - event.start_time > MAX_MEETING_EVENT {
+                    continue;
+                }
+                let overlap = (event.end_time.min(end) - event.start_time.max(start)).num_seconds();
+                if overlap > 0 && best.as_ref().is_none_or(|(b, _)| overlap > *b) {
+                    best = Some((overlap, event));
+                }
+            }
+        }
+        best.map(|(_, event)| event)
     }
 
     /// Local finished meetings, mirroring the Drive root (`<root>/<meeting>/...`, `INDEX.md`).
@@ -79,6 +159,7 @@ impl Pipeline {
         let result = match job.kind {
             JobKind::Transcribe => self.transcribe(&job).await,
             JobKind::Summarize => self.summarize(&job).await,
+            JobKind::PublishDrive => self.publish(&job).await,
             _ => Err(VxError::NotImplemented {
                 subsystem: "vx-app pipeline",
                 feature: "job kind",
@@ -146,6 +227,11 @@ impl Pipeline {
             .layout
             .unwrap_or(ChannelLayout::MonoExternal);
         self.save(&mut meeting, MeetingStatus::Transcribing)?;
+        let calendar_event = self.calendar_event(&meeting).await;
+        if let Some(event) = &calendar_event {
+            tracing::info!(meeting_id = %meeting.id, event_id = %event.external_id, "matched calendar event");
+        }
+        meeting.calendar_event_id = calendar_event.as_ref().map(|e| e.external_id.clone());
         let mut transcript = self
             .stt()
             .transcribe(SttRequest {
@@ -156,7 +242,10 @@ impl Pipeline {
                 language: None,
                 enable_diarization: true,
                 enable_multichannel: layout == ChannelLayout::StereoMicLeftMonitorRight,
-                keyterms: Vec::new(),
+                keyterms: calendar_event
+                    .as_ref()
+                    .map(vx_providers::stt::keyterms_for_calendar)
+                    .unwrap_or_default(),
             })
             .await?;
         let (window, jaccard) = {
@@ -169,7 +258,8 @@ impl Pipeline {
         }
         meeting.transcript_json = Some(serde_json::to_string_pretty(&transcript)?);
         self.save(&mut meeting, MeetingStatus::Summarizing)?;
-        enqueue(&self.state.db, meeting.id, JobKind::Summarize, "{}".into())
+        let payload = serde_json::to_string(&SummarizePayload { calendar_event })?;
+        enqueue(&self.state.db, meeting.id, JobKind::Summarize, payload)
     }
 
     async fn summarize(&self, job: &PipelineJob) -> VxResult<()> {
@@ -184,10 +274,24 @@ impl Pipeline {
                 "transcript is empty; nothing to summarize".into(),
             ));
         }
+        let calendar_event = serde_json::from_str::<SummarizePayload>(&job.payload_json)
+            .unwrap_or_default()
+            .calendar_event;
         let notes = self
             .llm()
-            .generate_meeting_notes(&transcript, None, None)
+            .generate_meeting_notes(&transcript, calendar_event.as_ref(), None)
             .await?;
+        let accounts = self.state.db.list_accounts()?;
+        let route = {
+            let c = self.state.config.read().unwrap();
+            vx_cloud::AccountRouter::new(c.work_domains.clone(), c.default_profile)
+        }
+        .resolve(
+            &accounts,
+            calendar_event.as_ref(),
+            meeting.target_account_id,
+        );
+        tracing::info!(meeting_id = %meeting.id, profile = route.profile.as_str(), reason = %route.reason, "routed meeting");
         let bundle = PublishBundle {
             meeting_id: meeting.id,
             account_id: Uuid::nil(), // local only; Drive routing picks the account later
@@ -218,6 +322,61 @@ impl Pipeline {
         meeting.summary_md = Some(notes.markdown_body);
         meeting.error_message = None;
         meeting.ended_at.get_or_insert_with(Utc::now);
+        meeting.profile = route.profile;
+        meeting.target_account_id = route.target_account_id;
+        if meeting.target_account_id.is_none() {
+            return self.save(&mut meeting, MeetingStatus::Completed);
+        }
+        self.save(&mut meeting, MeetingStatus::Publishing)?;
+        enqueue(
+            &self.state.db,
+            meeting.id,
+            JobKind::PublishDrive,
+            "{}".into(),
+        )
+    }
+
+    /// Upload the finished local folder to the routed account's Drive. The publisher finds or
+    /// creates every folder and file, so a retry after a crash or a dropped connection never
+    /// duplicates anything.
+    async fn publish(&self, job: &PipelineJob) -> VxResult<()> {
+        let mut meeting = self.meeting(job)?;
+        let account_id = meeting
+            .target_account_id
+            .ok_or_else(|| VxError::InvalidInput("meeting has no target Drive account".into()))?;
+        let account = self
+            .state
+            .db
+            .list_accounts()?
+            .into_iter()
+            .find(|a| a.id == account_id)
+            .ok_or_else(|| VxError::InvalidInput("target Drive account is not connected".into()))?;
+        let folder_name = meeting
+            .folder_name
+            .clone()
+            .ok_or_else(|| VxError::InvalidInput("meeting has no local folder".into()))?;
+        let dir = self.meetings_root().join(&folder_name);
+        let read = |name: &str| std::fs::read_to_string(dir.join(name));
+        let bundle = PublishBundle {
+            meeting_id: meeting.id,
+            account_id,
+            folder_name,
+            summary_md: read("01_Summary_and_Notes.md")?,
+            transcript_md: read("02_Transcript.md")?,
+            transcript_json: read("03_Transcript.json")?,
+            recording_path: meeting
+                .audio_path
+                .clone()
+                .ok_or_else(|| VxError::InvalidInput("meeting has no audio file".into()))?,
+            recording_format: meeting
+                .audio_format
+                .ok_or_else(|| VxError::InvalidInput("meeting has no audio format".into()))?,
+        };
+        let links = self.drive().publish_meeting(&account, &bundle).await?;
+        tracing::info!(meeting_id = %meeting.id, folder = %links.folder_url, "published to Drive");
+        meeting.drive_folder_id = Some(links.folder_id);
+        meeting.drive_folder_url = Some(links.folder_url);
+        meeting.error_message = None;
         self.save(&mut meeting, MeetingStatus::Completed)
     }
 }
@@ -247,7 +406,8 @@ pub fn enqueue(
 mod tests {
     use async_trait::async_trait;
     use vx_core::{
-        CalendarEvent, LlmRequest, LlmResponse, MeetingNotes, ProviderVendor, TranscriptSegment,
+        CalendarEvent, ConnectedAccount, LlmRequest, LlmResponse, MeetingNotes, ProviderVendor,
+        PublishedMeetingLinks, TranscriptSegment,
     };
 
     use super::*;
@@ -335,6 +495,8 @@ mod tests {
             state: state.clone(),
             stt: Some(Arc::new(FakeStt)),
             llm: Some(Arc::new(FakeLlm)),
+            calendar: None,
+            drive: None,
         };
         assert!(pipeline.run_next().await.unwrap()); // transcribe
         assert!(pipeline.run_next().await.unwrap()); // summarize
@@ -391,6 +553,8 @@ mod tests {
             state: state.clone(),
             stt: Some(Arc::new(DownStt)),
             llm: Some(Arc::new(FakeLlm)),
+            calendar: None,
+            drive: None,
         };
         assert!(pipeline.run_next().await.unwrap());
         let m = state.db.get_meeting(meeting.id).unwrap().unwrap();
@@ -425,6 +589,8 @@ mod tests {
             state: state.clone(),
             stt: Some(Arc::new(FakeStt)),
             llm: Some(Arc::new(FakeLlm)),
+            calendar: None,
+            drive: None,
         };
         assert!(pipeline.run_next().await.unwrap());
         let failed = state.db.get_meeting(id).unwrap().unwrap();
@@ -440,6 +606,8 @@ mod tests {
             state: state.clone(),
             stt: None,
             llm: None,
+            calendar: None,
+            drive: None,
         };
         assert_eq!(pipeline.stt().vendor(), ProviderVendor::Deepgram);
         {
@@ -459,6 +627,178 @@ mod tests {
             (llm.vendor(), llm.default_model()),
             (ProviderVendor::LocalCli, "claude")
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+    struct FakeCalendar;
+
+    #[async_trait]
+    impl CalendarProvider for FakeCalendar {
+        async fn list_events(
+            &self,
+            account: &ConnectedAccount,
+            _start: chrono::DateTime<Utc>,
+            _end: chrono::DateTime<Utc>,
+        ) -> VxResult<Vec<CalendarEvent>> {
+            let now = Utc::now();
+            let ev = |id: &str, title: &str, from, to| CalendarEvent {
+                external_id: id.into(),
+                account_id: account.id,
+                profile: account.profile,
+                title: title.into(),
+                start_time: now + chrono::Duration::minutes(from),
+                end_time: now + chrono::Duration::minutes(to),
+                organizer_email: Some(account.email.clone()),
+                organizer_name: None,
+                attendees: vec![],
+                meeting_url: None,
+                description: None,
+            };
+            Ok(vec![
+                ev("allday", "Out of office", -600, 600), // all-day block: not a meeting
+                ev("ev1", "Acme Roofing pilot", -5, 25),
+            ])
+        }
+    }
+
+    /// Records what the notes step was told about the calendar.
+    struct CalendarAwareLlm(std::sync::Mutex<Option<String>>);
+
+    #[async_trait]
+    impl LlmProvider for CalendarAwareLlm {
+        fn vendor(&self) -> ProviderVendor {
+            ProviderVendor::OpenRouter
+        }
+        fn default_model(&self) -> &str {
+            "fake"
+        }
+        async fn complete(&self, request: LlmRequest) -> VxResult<LlmResponse> {
+            FakeLlm.complete(request).await
+        }
+        async fn generate_meeting_notes(
+            &self,
+            transcript: &Transcript,
+            calendar_event: Option<&CalendarEvent>,
+            model_override: Option<&str>,
+        ) -> VxResult<MeetingNotes> {
+            *self.0.lock().unwrap() = calendar_event.map(|e| e.title.clone());
+            MeetingNotesGenerator::generate(self, transcript, calendar_event, model_override).await
+        }
+    }
+
+    /// First publish dies like a dropped connection; later ones succeed.
+    #[derive(Default)]
+    struct FlakyDrive(std::sync::Mutex<Vec<PublishBundle>>);
+
+    #[async_trait]
+    impl DrivePublisher for FlakyDrive {
+        async fn publish_meeting(
+            &self,
+            account: &ConnectedAccount,
+            bundle: &PublishBundle,
+        ) -> VxResult<PublishedMeetingLinks> {
+            let mut calls = self.0.lock().unwrap();
+            calls.push(bundle.clone());
+            if calls.len() == 1 {
+                return Err(VxError::Cloud {
+                    service: "google_drive".into(),
+                    detail: "connection reset".into(),
+                });
+            }
+            Ok(PublishedMeetingLinks {
+                account_id: account.id,
+                folder_id: "F1".into(),
+                folder_url: "https://drive.google.com/drive/folders/F1".into(),
+                summary_file_id: "a".into(),
+                transcript_md_file_id: "b".into(),
+                transcript_json_file_id: "c".into(),
+                recording_file_id: "d".into(),
+                index_file_id: Some("e".into()),
+                published_at: Utc::now(),
+            })
+        }
+        async fn poll_inbox(
+            &self,
+            _account: &ConnectedAccount,
+        ) -> VxResult<Vec<vx_core::DriveInboxFile>> {
+            Ok(vec![])
+        }
+        async fn download_inbox_file(
+            &self,
+            _account: &ConnectedAccount,
+            _file_id: &str,
+            _dest_path: &std::path::Path,
+        ) -> VxResult<u64> {
+            Ok(0)
+        }
+    }
+
+    #[tokio::test]
+    async fn meeting_is_named_from_its_calendar_event_and_published_to_the_routed_drive() {
+        let (state, root) = test_support::test_state();
+        let personal = ConnectedAccount {
+            id: Uuid::new_v4(),
+            label: "me@gmail.com".into(),
+            email: "me@gmail.com".into(),
+            kind: vx_core::CloudAccountKind::GooglePersonal,
+            profile: vx_core::AccountProfile::Personal,
+            drive_root_folder_id: None,
+            drive_root_folder_name: None,
+            calendar_enabled: true,
+            drive_enabled: true,
+            mail_invite_lookup_enabled: false,
+            connected_at: Utc::now(),
+        };
+        state.db.upsert_account(&personal).unwrap();
+        recording::start_recording(&state).await.unwrap();
+        let meeting = recording::stop_recording(&state).await.unwrap();
+        let llm = Arc::new(CalendarAwareLlm(Default::default()));
+        let drive = Arc::new(FlakyDrive::default());
+        let pipeline = Pipeline {
+            state: state.clone(),
+            stt: Some(Arc::new(FakeStt)),
+            llm: Some(llm.clone()),
+            calendar: Some(Arc::new(FakeCalendar)),
+            drive: Some(drive.clone()),
+        };
+        assert!(pipeline.run_next().await.unwrap()); // transcribe
+        assert!(pipeline.run_next().await.unwrap()); // summarize
+        assert_eq!(llm.0.lock().unwrap().as_deref(), Some("Acme Roofing pilot"));
+        let m = state.db.get_meeting(meeting.id).unwrap().unwrap();
+        assert_eq!(m.calendar_event_id.as_deref(), Some("ev1"));
+        assert_eq!(m.target_account_id, Some(personal.id));
+        assert_eq!(m.status, MeetingStatus::Publishing);
+
+        assert!(pipeline.run_next().await.unwrap()); // publish: connection reset
+        let m = state.db.get_meeting(meeting.id).unwrap().unwrap();
+        assert_ne!(m.status, MeetingStatus::Failed);
+        let later = Utc::now() + chrono::Duration::hours(1);
+        let retry = state
+            .db
+            .claim_next_job_at(later)
+            .unwrap()
+            .expect("publish requeued");
+        assert_eq!((retry.kind, retry.attempts), (JobKind::PublishDrive, 2));
+        pipeline.publish(&retry).await.unwrap();
+        state.db.complete_job(retry.id, None, false).unwrap();
+
+        let done = state.db.get_meeting(meeting.id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            MeetingStatus::Completed,
+            "{:?}",
+            done.error_message
+        );
+        assert_eq!(
+            done.drive_folder_url.as_deref(),
+            Some("https://drive.google.com/drive/folders/F1")
+        );
+        let calls = drive.0.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        let b = &calls[1];
+        assert_eq!((b.account_id, b.meeting_id), (personal.id, meeting.id));
+        assert_eq!(Some(b.folder_name.clone()), done.folder_name);
+        assert!(b.summary_md.contains("Launch is Tuesday"));
+        assert!(b.transcript_json.contains("receptionist"));
         let _ = std::fs::remove_dir_all(root);
     }
 }

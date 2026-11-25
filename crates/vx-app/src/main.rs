@@ -115,6 +115,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 state: state.clone(),
                 stt: None,
                 llm: None,
+                calendar: None,
+                drive: None,
             }
             .spawn();
 
