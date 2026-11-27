@@ -78,3 +78,35 @@ Connect Google / Connect Microsoft work with no setup because the sign-in apps a
   Google treats a Desktop-app client as public: the built-in secret is readable from the binary and is not relied on to keep anything confidential (PKCE and the loopback `state` protect the sign-in).
 - **Where sign-ins are kept:** OAuth tokens and saved sign-in apps are plain JSON in `secrets.json` (file `0600`, folder `0700`), readable by any process of the same OS user, as with other local tools that cache tokens; no OS keyring is used. Remove (Recorder › Accounts) deletes the token and the account on this computer only; the grant stays at Google (myaccount.google.com/connections) or Microsoft (that account's app permissions) until withdrawn there.
 - **Microsoft:** a public client (no secret), so its Application (client) ID is the constant `MICROSOFT_CLIENT_ID` in `accounts.rs`. Registration: any organizational directory + personal accounts, platform "Mobile and desktop applications", redirect URIs `http://127.0.0.1/callback` (what the app sends; added through the manifest) and `http://localhost/callback` (older builds), public client flows on, delegated `openid email offline_access User.Read Calendars.Read`).
+
+---
+
+## Chrome Extension: Live Transcription (`extension/`)
+Botless live transcript for dictation and any browser meeting. The extension records; the daemon holds the Deepgram key, keeps the audio on disk and streams it to Deepgram.
+
+- **Capture (MV3 offscreen document, `extension/offscreen.js`):** the microphone (`echoCancellation`, `noiseSuppression`, `autoGainControl`) is channel 0 ("Me"), and the meeting tab (`chrome.tabCapture`) is channel 1 (remote speakers, played back to you). Both run at 16 kHz in one 2-channel stream. Dictation is the microphone alone, one channel, with speakers told apart by diarization.
+- **Noise and speech:** the browser's own processing runs first, then the speech gate (`extension/lib/vad.js`). It compares energy against an adaptive noise floor and checks spectral flatness and the share of energy in the 80-4000 Hz voice band. It needs two 20 ms subframes in a row to open, keeps 200 ms of pre-roll and a 400 ms hangover, and silences non-speech without dropping samples, so timestamps and channel alignment are unchanged. Deepgram adds `vad_events`, `endpointing=300` and `utterance_end_ms=1000`.
+- **Never lose audio:**
+  - The extension sends numbered 100 ms frames of 16-bit PCM over `/ws/live` (frame = u32 LE seq + PCM).
+  - Every frame goes to IndexedDB first and is deleted only after the daemon's `ack` (`extension/lib/uplink.js`).
+  - The daemon appends frames to `<data>/live/<id>/audio.pcm` and fsyncs before acking (`crates/vx-app/src/live.rs`).
+  - Reconnects use backoff with jitter. `ready.next_seq` says how many frames the daemon already holds, and the extension replays the rest.
+  - A daemon restart reopens open sessions from disk (`live::recover`).
+- **Deepgram (`crates/vx-providers/src/live.rs`):**
+  - Streaming parameters: `wss://api.deepgram.com/v1/listen?model=nova-3&encoding=linear16&sample_rate=16000&channels=N&multichannel=…&diarize=true&smart_format=true&punctuate=true&interim_results=true&vad_events=true&endpointing=300&utterance_end_ms=1000`.
+  - The worker streams from the disk file. After a drop it reconnects and replays from the earliest point no channel has finalized, and `Stitcher` offsets the new connection's timestamps and drops words already final.
+  - Finals are appended to `finals.jsonl`. `CloseStream` flushes at Stop, and `KeepAlive` is sent while idle.
+- **Output:**
+  - `GET /api/live/sessions/{id}/transcript?format=txt|md` returns `[mm:ss] Speaker: text` paragraphs with a header ("Me" / "Remote n" in a meeting, "Speaker n" in dictation).
+  - A finished session becomes an ordinary meeting: a FLAC in `recordings/`, the transcript after mic-bleed dedupe, and a queued Summarize job, so notes and Drive work as for any recording.
+  - If live transcription could not finish (no key, key refused), the meeting is queued for batch transcription instead.
+- **Auth and pairing:**
+  - The manifest `key` pins the extension ID to `ceoaaengebmlofhfbgihcbcpbpjoemak` (`auth::EXTENSION_ID`). Only that `chrome-extension://` origin passes `is_local_owner`, and it still needs the owner token (subprotocol `vx-bearer.<token>`).
+  - The token comes from the native-messaging host `com.vxscribe.daemon` (`vxscribe extension-host`, registered by `vxscribe install-extension-host` for Chrome, Chromium and Brave). The host answers only that origin.
+  - The extension stores the daemon URL and owner token in `chrome.storage.local`. The Deepgram key never leaves the daemon.
+- **Build and test:**
+  - `cd extension && npm test` runs the unit tests (VAD, PCM framing, uplink reconnect/replay, live view).
+  - `npm run build` writes `extension/dist/`, which you load unpacked.
+  - `E2E_DEEPGRAM=1 npm run e2e` runs headless Chromium dictation with a fake two-voice mic and a SIGKILL plus restart of the daemon mid-stream.
+  - `E2E_DEEPGRAM=1 node test/e2e/meeting-stream.mjs` runs meeting mode over the same protocol with a stereo WAV.
+  - Both start this checkout's daemon on its own port and in its own XDG folders.

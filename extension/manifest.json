@@ -1,0 +1,51 @@
+{
+  "manifest_version": 3,
+  "name": "VX Scribe",
+  "version": "0.1.0",
+  "description": "Botless transcription for dictation and any browser meeting: your microphone and the meeting tab, streamed through the local VX Scribe daemon to Deepgram Nova-3.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0aLPKFb8LKzfOuzTsDkKvNall5mNufmE2wIa5T/KKkigwg/W6Lf6J4fE49U2TPWl0Hs+d8uE7fiozgWGq9WtxvKLrD+k3JEpzfHXi7XQE9Wf4VdA1hz8/Jk/zbH736aB1ysvBvjNN05h9N/abkvI13XQ/Xj4fetD1Ho3mNU6mGVi9hg/howEOB3q5GUBargdEP235pZoh5Il+SoHvTAWIRguI/8s5FmhkZ6qZcUOlMi1R7NL3rXQJUCFfqvQ/MegyBTXrT2/f7W261x3yM7HPpTy2pYStjgfcYqQxB3ZNxXIO/mL3A1Ml0YNgAcvuhRfU5sh6/i3VcrDO3rk533i8wIDAQAB",
+  "minimum_chrome_version": "116",
+  "permissions": [
+    "tabCapture",
+    "offscreen",
+    "storage",
+    "unlimitedStorage",
+    "nativeMessaging",
+    "sidePanel",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "service_worker": "sw.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "VX Scribe",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png"
+    }
+  },
+  "side_panel": {
+    "default_path": "panel.html"
+  },
+  "options_page": "options.html",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+Shift+S"
+      },
+      "description": "Open VX Scribe"
+    }
+  }
+}

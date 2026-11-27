@@ -1,0 +1,102 @@
+import { send, api, downloadTranscript, el } from './lib/ui.js';
+import { LiveTranscript, stamp } from './lib/transcript.js';
+
+const liveBox = document.getElementById('live');
+const historyBox = document.getElementById('history');
+const statusBox = document.getElementById('status');
+const errorBox = document.getElementById('problem');
+const view = new LiveTranscript();
+let sessionId = null;
+let follow = true;
+
+function renderLive() {
+  const paras = view.paragraphs();
+  if (!paras.length) {
+    liveBox.replaceChildren(el('p', { class: 'muted' }, sessionId ? 'Listening… the transcript appears here as people speak.' : 'Nothing is recording. Start from the VX Scribe button.'));
+    return;
+  }
+  liveBox.replaceChildren(
+    ...paras.map((p) =>
+      el('p', { class: p.interim ? 'interim' : '' }, el('span', { class: 'when' }, stamp(p.start)), el('span', { class: 'who' }, `${p.label}:`), p.text),
+    ),
+  );
+  if (follow) liveBox.lastElementChild?.scrollIntoView({ block: 'end' });
+}
+
+async function loadState() {
+  const s = await send('state');
+  const live = s.live;
+  if (live?.session) {
+    if (sessionId !== live.session.id) {
+      sessionId = live.session.id;
+      view.reset();
+    }
+    // The recorder's copy is complete (finals since the start plus current interim words).
+    view.finals = (live.paragraphs || []).filter((p) => !p.interim).map((p) => ({ ...p }));
+    statusBox.textContent = `${live.session.mode === 'meeting' ? 'Meeting' : 'Dictation'}: ${live.session.title} · ${live.status}${live.stats?.connected ? '' : ' · daemon unreachable, buffering locally'}`;
+  } else {
+    sessionId = null;
+    statusBox.textContent = s.paired ? '' : 'Not paired with the daemon yet (see Options).';
+  }
+  renderLive();
+}
+
+async function loadHistory() {
+  try {
+    const { sessions } = await (await api('/api/live/sessions')).json();
+    historyBox.replaceChildren(
+      el(
+        'table',
+        {},
+        sessions.slice(0, 30).map((m) =>
+          el(
+            'tr',
+            {},
+            el('td', {}, el('div', {}, m.title), el('div', { class: 'small muted' }, `${new Date(m.started_at).toLocaleString()} · ${m.mode} · ${m.status}`)),
+            el(
+              'td',
+              { style: 'white-space:nowrap' },
+              el('button', { onclick: () => run(() => downloadTranscript(m.id, 'txt')) }, '.txt'),
+              ' ',
+              el('button', { onclick: () => run(() => downloadTranscript(m.id, 'md')) }, '.md'),
+            ),
+          ),
+        ),
+      ),
+    );
+    if (!sessions.length) historyBox.replaceChildren(el('p', { class: 'muted' }, 'No recordings yet.'));
+  } catch (err) {
+    historyBox.replaceChildren(el('p', { class: 'error' }, `History unavailable: ${err.message}`));
+  }
+}
+
+async function run(fn) {
+  errorBox.textContent = '';
+  try {
+    await fn();
+  } catch (err) {
+    errorBox.textContent = err.message;
+  }
+}
+
+chrome.runtime.onMessage.addListener((msg) => {
+  if (msg.type !== 'live-event') return;
+  const e = msg.event;
+  if (e.type === 'transcript' && e.session_id === sessionId) {
+    view.apply(e);
+    renderLive();
+  }
+  if (e.type === 'finalized') {
+    loadHistory();
+    loadState();
+  }
+});
+liveBox.addEventListener('scroll', () => {
+  follow = liveBox.scrollTop + liveBox.clientHeight >= liveBox.scrollHeight - 30;
+});
+document.getElementById('export-txt').addEventListener('click', () => run(async () => downloadTranscript(sessionId || (await send('state')).lastSession?.id, 'txt')));
+document.getElementById('export-md').addEventListener('click', () => run(async () => downloadTranscript(sessionId || (await send('state')).lastSession?.id, 'md')));
+
+run(loadState);
+run(loadHistory);
+setInterval(() => run(loadState), 3000);

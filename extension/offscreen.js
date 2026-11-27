@@ -1,0 +1,256 @@
+// The recorder. Runs in the offscreen document so it keeps going when the popup closes.
+//
+// Microphone (with the browser's echo cancellation, noise suppression and auto gain) -> channel 0;
+// the meeting tab (tabCapture) -> channel 1 and back to the speakers so you still hear it.
+// Both are resampled to 16 kHz by the AudioContext, gated by the speech detector, cut into
+// 100 ms frames, saved to IndexedDB and streamed to the daemon (lib/uplink.js).
+
+import { VadGate } from './lib/vad.js';
+import { FrameAssembler, SAMPLE_RATE, SAMPLES_PER_FRAME } from './lib/pcm.js';
+import { Uplink } from './lib/uplink.js';
+import { IdbFrameStore } from './lib/frame-store.js';
+import { LiveTranscript } from './lib/transcript.js';
+
+const store = new IdbFrameStore();
+let rec = null; // the current session: { session, uplink, transcript, capture, status, ... }
+
+function report(message) {
+  chrome.runtime.sendMessage({ type: 'log', source: 'offscreen', message: String(message) }).catch(() => {});
+}
+window.addEventListener('error', (e) => report(e.message));
+window.addEventListener('unhandledrejection', (e) => report(e.reason?.stack || e.reason));
+
+function emit(event) {
+  if (rec) {
+    if (event.type === 'transcript') rec.transcript.apply(event);
+    if (event.type === 'ready') rec.transcript.reset(event.finals || []);
+    if (event.type === 'status') rec.deepgram = event;
+    if (event.type === 'uplink') rec.uplinkState = event.state;
+  }
+  chrome.runtime.sendMessage({ type: 'live-event', event: { ...event, session_id: event.session_id || rec?.session.id } }).catch(() => {});
+}
+
+function micConstraints() {
+  return {
+    audio: {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+      channelCount: 1,
+    },
+    video: false,
+  };
+}
+
+async function tabStream(streamId) {
+  return navigator.mediaDevices.getUserMedia({
+    audio: { mandatory: { chromeMediaSource: 'tab', chromeMediaSourceId: streamId } },
+    video: false,
+  });
+}
+
+/** A mono node feeding one input of the merger. */
+function monoInput(ctx, stream) {
+  const source = ctx.createMediaStreamSource(stream);
+  const mono = ctx.createGain();
+  mono.channelCount = 1;
+  mono.channelCountMode = 'explicit';
+  mono.channelInterpretation = 'speakers';
+  source.connect(mono);
+  return { source, mono };
+}
+
+async function startCapture(streamId) {
+  const { session, settings } = rec;
+  const channels = session.mode === 'meeting' ? 2 : 1;
+  const mic = await navigator.mediaDevices.getUserMedia(micConstraints());
+  let tab = null;
+  try {
+    if (channels === 2) tab = await tabStream(streamId);
+  } catch (err) {
+    mic.getTracks().forEach((t) => t.stop());
+    throw new Error(`Could not capture the tab's audio: ${err.message}`);
+  }
+  const ctx = new AudioContext({ sampleRate: SAMPLE_RATE, latencyHint: 'playback' });
+  await ctx.audioWorklet.addModule('capture-worklet.js');
+  const merger = ctx.createChannelMerger(channels);
+  const node = new AudioWorkletNode(ctx, 'vx-capture', {
+    numberOfInputs: 1,
+    numberOfOutputs: 1,
+    outputChannelCount: [1],
+    channelCount: channels,
+    channelCountMode: 'explicit',
+    channelInterpretation: 'discrete',
+    processorOptions: { channels, block: SAMPLES_PER_FRAME },
+  });
+  const sink = ctx.createGain();
+  sink.gain.value = 0;
+  merger.connect(node);
+  node.connect(sink).connect(ctx.destination); // keeps the graph pulled; outputs silence
+
+  const micIn = monoInput(ctx, mic);
+  micIn.mono.connect(merger, 0, 0);
+  const capture = { ctx, merger, node, mic, micIn, tab: null, tabIn: null, playCtx: null };
+  rec.capture = capture;
+  if (tab) attachTabStream(tab);
+
+  const gates = [new VadGate({ enabled: settings.gateMic })];
+  if (channels === 2) gates.push(new VadGate({ enabled: settings.gateTab, snrDb: 6 }));
+  const levels = { at: 0 };
+  const assembler = new FrameAssembler(channels, (bytes) => {
+    rec.uplink.push(bytes).catch((err) => report(`frame not queued: ${err.message}`));
+  });
+  rec.assembler = assembler;
+  node.port.onmessage = ({ data }) => {
+    const gated = data.channels.map((block, i) => gates[i].process(block));
+    assembler.push(gated);
+    const now = performance.now();
+    if (now - levels.at > 250) {
+      levels.at = now;
+      const rms = data.channels.map((b) => Math.sqrt(b.reduce((a, v) => a + v * v, 0) / b.length));
+      emit({ type: 'levels', rms, speaking: gates.map((g) => g.speaking), stats: rec.uplink.stats });
+    }
+  };
+  mic.getAudioTracks()[0].addEventListener('ended', () => {
+    emit({ type: 'capture', event: 'mic-ended', message: 'The microphone stopped (unplugged or switched). Trying the default microphone again.' });
+    reacquireMic().catch((err) => report(err));
+  });
+  rec.status = 'recording';
+}
+
+async function reacquireMic() {
+  for (let i = 0; i < 10 && rec?.capture; i++) {
+    await new Promise((r) => setTimeout(r, 1000));
+    try {
+      const mic = await navigator.mediaDevices.getUserMedia(micConstraints());
+      const c = rec.capture;
+      c.micIn.source.disconnect();
+      c.mic.getTracks().forEach((t) => t.stop());
+      c.mic = mic;
+      c.micIn = monoInput(c.ctx, mic);
+      c.micIn.mono.connect(c.merger, 0, 0);
+      emit({ type: 'capture', event: 'mic-restored' });
+      return;
+    } catch {}
+  }
+}
+
+function attachTabStream(tab) {
+  const c = rec.capture;
+  if (c.tabIn) c.tabIn.source.disconnect();
+  if (c.tab) c.tab.getTracks().forEach((t) => t.stop());
+  if (c.playCtx) c.playCtx.close().catch(() => {});
+  c.tab = tab;
+  c.tabIn = monoInput(c.ctx, tab);
+  c.tabIn.mono.connect(c.merger, 0, 1);
+  // Capturing a tab mutes it for you; play it back at full quality through a normal context.
+  c.playCtx = new AudioContext();
+  c.playCtx.createMediaStreamSource(tab).connect(c.playCtx.destination);
+  rec.tabEnded = false;
+  tab.getAudioTracks()[0].addEventListener('ended', () => {
+    // Tab closed or navigated away: channel 1 goes silent, the microphone keeps recording.
+    rec.tabEnded = true;
+    emit({ type: 'capture', event: 'tab-ended', message: 'The meeting tab stopped. The microphone is still recording; attach a tab again or stop.' });
+  });
+}
+
+async function stopCapture() {
+  const c = rec?.capture;
+  if (!c) return;
+  rec.capture = null;
+  c.node.port.onmessage = null;
+  [c.mic, c.tab].filter(Boolean).forEach((s) => s.getTracks().forEach((t) => t.stop()));
+  await c.ctx.close().catch(() => {});
+  if (c.playCtx) await c.playCtx.close().catch(() => {});
+  // Keep the last partial frame: pad it to 100 ms with silence.
+  const a = rec.assembler;
+  if (a && a.fill > 0) a.push(Array.from({ length: a.channels }, () => new Float32Array(SAMPLES_PER_FRAME - a.fill)));
+  rec.assembler = null;
+}
+
+async function openSession(session, daemon, settings) {
+  if (rec && rec.session.id !== session.id) throw new Error('another recording is open in the recorder');
+  if (rec) {
+    rec.settings = settings;
+    return;
+  }
+  rec = { session, daemon, settings, transcript: new LiveTranscript(), status: 'connecting', deepgram: null, uplinkState: null };
+  rec.uplink = new Uplink({ session, store, daemon, onEvent: emit });
+  await rec.uplink.init();
+  rec.uplink.start();
+}
+
+function finishInBackground() {
+  rec.status = 'saving';
+  const session = rec.session;
+  rec.uplink
+    .stop()
+    .then((msg) => {
+      emit({ ...msg, type: 'finalized', session_id: session.id });
+      rec = null;
+    })
+    .catch((err) => {
+      report(`saving failed: ${err.message}`);
+      emit({ type: 'error', message: `Saving failed: ${err.message}` });
+    });
+}
+
+const handlers = {
+  async start({ session, daemon, streamId, settings }) {
+    await openSession(session, daemon, settings);
+    try {
+      await startCapture(streamId);
+    } catch (err) {
+      rec.uplink.close();
+      rec = null;
+      throw err;
+    }
+    return { session: session.id };
+  },
+  async resume({ session, daemon, capture, finish, streamId, settings }) {
+    await openSession(session, daemon, settings);
+    if (capture && !rec.capture) await startCapture(streamId);
+    if (finish) {
+      await stopCapture();
+      finishInBackground();
+    }
+    return { status: rec.status };
+  },
+  async stop() {
+    if (!rec) throw new Error('nothing is recording');
+    await stopCapture();
+    finishInBackground();
+    return { status: 'saving' };
+  },
+  async 'attach-tab'({ streamId }) {
+    if (!rec?.capture || rec.session.mode !== 'meeting') throw new Error('no meeting recording to attach a tab to');
+    attachTabStream(await tabStream(streamId));
+    return {};
+  },
+  async snapshot() {
+    if (!rec) return { session: null };
+    return {
+      session: rec.session,
+      status: rec.status,
+      tabEnded: Boolean(rec.tabEnded),
+      deepgram: rec.deepgram,
+      uplinkState: rec.uplinkState,
+      stats: rec.uplink.stats,
+      paragraphs: rec.transcript.paragraphs(),
+      speakers: rec.transcript.speakers(),
+    };
+  },
+};
+
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg.target !== 'offscreen') return false;
+  const handler = handlers[msg.type];
+  if (!handler) return false;
+  handler(msg)
+    .then((r) => sendResponse({ ok: true, ...(r || {}) }))
+    .catch((err) => {
+      report(err.message || err);
+      sendResponse({ ok: false, error: err.message || String(err) });
+    });
+  return true;
+});

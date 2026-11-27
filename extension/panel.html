@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>VX Scribe live transcript</title>
+<link rel="stylesheet" href="styles.css">
+<style>
+  #live { max-height: 62vh; overflow-y: auto; }
+</style>
+<body>
+<div class="page">
+  <h1><img src="icons/icon32.png" alt=""> Live transcript</h1>
+  <div id="status" class="small muted"></div>
+  <div class="card transcript" id="live"></div>
+  <div class="row">
+    <button id="export-txt">Export .txt</button>
+    <button id="export-md">Export .md</button>
+  </div>
+  <p id="problem" class="error small"></p>
+  <h2>Recent recordings</h2>
+  <div class="card" id="history"></div>
+</div>
+<script type="module" src="panel.js"></script>
+</body>
+</html>
