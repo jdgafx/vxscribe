@@ -4,8 +4,9 @@
 // AND its spectrum looks voiced (energy concentrated in 80-4000 Hz and not flat like hiss or
 // fan noise), for at least two subframes in a row (rejects clicks). The output is delayed by the
 // pre-roll so the first syllable is kept, and the gate stays open through a hangover so word
-// endings and short pauses are kept. Samples are attenuated, never dropped: the timeline (and so
-// every timestamp and the alignment of the two channels) is unchanged apart from the fixed delay.
+// endings and short pauses are kept. Samples are attenuated (-20 dB), never dropped or zeroed:
+// the timeline (every timestamp, the alignment of the two channels) is unchanged apart from the
+// fixed delay, which a disabled gate keeps too.
 
 const LOG10 = Math.log(10);
 const db = (p) => (10 * Math.log(p + 1e-12)) / LOG10;
@@ -84,7 +85,9 @@ export class VadGate {
     minRun = 2,
     hangoverMs = 400,
     prerollMs = 200,
-    closedGain = 0,
+    // -20 dB between words: noise is pushed well down, but a word the detector misjudges is
+    // still in the saved recording and can still be transcribed.
+    closedGain = 0.1,
     enabled = true,
   } = {}) {
     this.sampleRate = sampleRate;
@@ -102,7 +105,7 @@ export class VadGate {
     this.lastSpeech = -Infinity;
     this.run = 0;
     this.noise = null;
-    this.gain = closedGain;
+    this.gain = enabled ? closedGain : 1;
     this.speaking = false;
   }
 
@@ -128,19 +131,19 @@ export class VadGate {
 
   /** Gate a block of whole subframes (the capture sends 100 ms = 5 x 20 ms); same length out. */
   process(block) {
-    if (!this.enabled) return block;
     if (block.length % this.sub !== 0) throw new Error(`block must be a multiple of ${this.sub} samples`);
     const whole = block.length / this.sub;
     const out = new Float32Array(block.length);
     for (let s = 0; s < whole; s++) {
       const frame = block.subarray(s * this.sub, (s + 1) * this.sub);
-      this.classify(frame);
+      if (this.enabled) this.classify(frame);
       this.delay.push(Float32Array.from(frame));
       const emitted = this.delay.shift();
       // `emitted` is `lookahead` subframes behind the newest: open if speech starts within the
       // look-ahead (pre-roll) or ended less than the hangover ago.
       const k = this.index - 1 - this.lookahead;
-      const open = this.lastSpeech >= k - this.hangover;
+      // Disabled: always open, but still delayed, so both channels stay aligned.
+      const open = !this.enabled || this.lastSpeech >= k - this.hangover;
       this.speaking = open;
       const target = open ? 1 : this.opts.closedGain;
       const step = open ? 1 : 1 / 3; // attack within 20 ms, release over ~60 ms

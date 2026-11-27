@@ -62,7 +62,7 @@ test('the gate silences background noise and keeps speech, including its first s
   const signal = Float32Array.from(bg);
   const speech = voice(SR, 0.25);
   for (let i = 0; i < SR; i++) signal[2 * SR + i] += speech[i];
-  const gate = new VadGate();
+  const gate = new VadGate({ closedGain: 0 });
   const out = runGate(gate, signal);
   const delay = gate.latencySamples;
   assert.equal(delay, 3200, '200 ms pre-roll');
@@ -76,17 +76,31 @@ test('the gate silences background noise and keeps speech, including its first s
   assert.equal(out.length, signal.length - (signal.length % 1600), 'never drops samples');
 });
 
+test('by default the gate lowers noise by 20 dB instead of erasing it', () => {
+  const rand = rng(11);
+  const signal = noise(SR * 2, 0.01, rand);
+  const gate = new VadGate();
+  const out = runGate(gate, signal);
+  const ratio = rms(out.subarray(SR, SR * 1.7)) / rms(signal.subarray(SR - 3200, SR * 1.7 - 3200));
+  assert.ok(ratio > 0.08 && ratio < 0.12, `noise kept at ${ratio}`);
+});
+
 test('a single click does not open the gate', () => {
   const rand = rng(3);
   const signal = noise(SR * 2, 0.005, rand);
   signal[SR] = 0.9; // one-sample click
-  const out = runGate(new VadGate(), signal);
+  const out = runGate(new VadGate({ closedGain: 0 }), signal);
   assert.ok(rms(out.subarray(SR * 0.5)) < 1e-3);
 });
 
-test('a disabled gate passes audio through untouched', () => {
-  const x = voice(1600, 0.2);
-  assert.equal(new VadGate({ enabled: false }).process(x), x);
+test('a disabled gate passes audio at full level with the same delay, so channels stay aligned', () => {
+  const x = voice(1600 * 3, 0.2);
+  const on = new VadGate();
+  const off = new VadGate({ enabled: false });
+  assert.equal(off.latencySamples, on.latencySamples);
+  const out = runGate(off, x);
+  for (const i of [3200, 3201, 4000, 4799]) assert.equal(out[i], x[i - 3200]);
+  assert.ok(out.subarray(0, 3200).every((v) => v === 0), 'the delay line starts silent');
 });
 
 test('frames are 100 ms of interleaved little-endian 16-bit PCM with a u32 sequence header', () => {

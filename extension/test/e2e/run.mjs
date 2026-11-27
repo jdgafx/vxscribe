@@ -22,7 +22,7 @@ import { mkdirSync, writeFileSync, readFileSync, existsSync, mkdtempSync } from 
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
-import { TestDaemon, waitFor, sleep, portOpen } from './test-daemon.mjs';
+import { TestDaemon, waitFor, sleep, channelRms } from './test-daemon.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const extRoot = resolve(here, '../..');
@@ -33,6 +33,10 @@ const { chromium } = require('playwright');
 const EXT_ID = 'ceoaaengebmlofhfbgihcbcpbpjoemak';
 const PORT = Number(process.env.E2E_PORT || 47831);
 const DEEPGRAM = process.env.E2E_DEEPGRAM === '1';
+// E2E_NO_KEY=1: the same recording flow with a daemon that has no Deepgram key (no external
+// call): the audio must still be kept and the meeting queued for batch transcription.
+const NO_KEY = !DEEPGRAM && process.env.E2E_NO_KEY === '1';
+const LIVE = DEEPGRAM || NO_KEY;
 const work = process.env.E2E_WORKDIR ? resolve(process.env.E2E_WORKDIR) : mkdtempSync(join(tmpdir(), 'vxscribe-ext-e2e-'));
 const bin = process.env.VXSCRIBE_BIN || join(repo, 'target/debug/vxscribe');
 const results = { checks: [], blocked: [], work };
@@ -43,8 +47,10 @@ function check(name, ok, detail = '') {
   console.log(`${ok ? 'PASS' : 'FAIL'} ${name}${detail ? ` - ${detail}` : ''}`);
   return ok;
 }
-const daemon = new TestDaemon({ bin, work, port: PORT });
-const { env, cfgDir } = daemon;
+const daemon = new TestDaemon({ bin, work, port: PORT, noKey: NO_KEY });
+const { env } = daemon;
+// Chromium (and the native host it starts) sees the test config folder, with the real HOME.
+const chromeEnv = { ...process.env, ...daemon.dirs };
 const startDaemon = () => daemon.start();
 const killDaemon = (signal = 'SIGKILL') => daemon.stop(signal);
 
@@ -68,14 +74,13 @@ async function main() {
   const context = await chromium.launchPersistentContext(profile, {
     channel: 'chromium',
     headless: true,
-    env,
+    env: chromeEnv,
     args: [
       `--disable-extensions-except=${dist}`,
       `--load-extension=${dist}`,
       '--use-fake-device-for-media-stream',
       '--use-fake-ui-for-media-stream',
       `--use-file-for-fake-audio-capture=${wav}%noloop`,
-      '--autoplay-policy=no-user-gesture-required',
     ],
   });
   const pageErrors = [];
@@ -120,7 +125,7 @@ async function main() {
 
     // The recorder itself: start dictation, confirm the offscreen document and its graph run.
     await popup.bringToFront();
-    if (!DEEPGRAM) {
+    if (!LIVE) {
       // Load check only: start, see the offscreen recorder come up, stop, no audio sent to Deepgram.
       results.blocked.push('E2E_DEEPGRAM not set: no live transcription was attempted');
     }
@@ -129,7 +134,7 @@ async function main() {
         if (m.type === 'live-event') (self.__events ||= []).push(m.event);
       });
     });
-    if (!DEEPGRAM) {
+    if (!LIVE) {
       const contexts = await sw.evaluate(async () => {
         await chrome.offscreen.createDocument({ url: 'offscreen.html', reasons: ['USER_MEDIA'], justification: 'e2e load check' });
         const c = await chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] });
@@ -171,6 +176,19 @@ async function main() {
       });
       const { lastSession } = await sw.evaluate(() => chrome.storage.local.get('lastSession'));
       events.push(...(await sw.evaluate(() => self.__events || [])));
+      if (NO_KEY) {
+        check('without a Deepgram key the session is still saved, marked not transcribed live', lastSession.transcribed === false, JSON.stringify(lastSession));
+        const m = await (await api(`/api/meetings/${lastSession.id}`)).json();
+        const flacSec = Number(execFileSync('soxi', ['-D', m.audio_path]).toString().trim());
+        check('...as a captured meeting queued for batch transcription, with all the audio', m.status === 'captured' && flacSec >= wavSec - 1, `${m.status} ${flacSec.toFixed(1)} s`);
+        const [level] = channelRms(m.audio_path, 1);
+        check('the saved recording holds the speech (not silence)', level > 0.02, `rms ${level.toFixed(4)}`);
+        const meta = await (await api(`/api/live/sessions/${lastSession.id}`)).json();
+        check('the session says why live transcription did not run', /Deepgram API key/.test(meta.meta.transcription_problem || ''), meta.meta.transcription_problem);
+        check('no Deepgram connection was made', daemon.deepgramConnections() === 0);
+        const reconnects = events.filter((e) => e.type === 'uplink' && e.state === 'reconnecting').length;
+        check('uplink reconnected with backoff (events seen)', reconnects >= 1, `${reconnects} reconnect attempts`);
+      } else {
       check('the daemon saved the session as a meeting with the live transcript', lastSession.transcribed === true, JSON.stringify(lastSession));
 
       const md = await (await api(`/api/live/sessions/${lastSession.id}/transcript?format=md`)).text();
@@ -200,10 +218,13 @@ async function main() {
       );
       const flacSec = Number(execFileSync('soxi', ['-D', m.audio_path]).toString().trim());
       check('the recording kept all the audio through the crash', flacSec >= wavSec - 1, `flac ${flacSec.toFixed(1)} s vs wav ${wavSec.toFixed(1)} s`);
+      const [level] = channelRms(m.audio_path, 1);
+      check('the saved recording holds the speech (not silence)', level > 0.02, `rms ${level.toFixed(4)}`);
       const deepgramConnects = daemon.deepgramConnections();
       console.log(`INFO Deepgram connections made: ${deepgramConnects}`);
       const reconnects = events.filter((e) => e.type === 'uplink' && e.state === 'reconnecting').length;
       check('uplink reconnected with backoff (events seen)', reconnects >= 1, `${reconnects} reconnect attempts`);
+      }
     }
 
     const { errors = [] } = await sw.evaluate(() => chrome.storage.session.get('errors'));

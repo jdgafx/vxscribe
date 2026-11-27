@@ -3,7 +3,7 @@
 // Deepgram key is found the way the real daemon finds it (DEEPGRAM_API_KEY in the environment or
 // shell profile); notes use a provider with no key, so finished sessions wait instead of calling out.
 
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync, readFileSync, openSync } from 'node:fs';
 import { join } from 'node:path';
 import net from 'node:net';
@@ -34,7 +34,8 @@ export function portOpen(port) {
 }
 
 export class TestDaemon {
-  constructor({ bin, work, port }) {
+  /** `noKey`: the daemon finds no Deepgram key (env var removed, HOME without shell profiles). */
+  constructor({ bin, work, port, noKey = false }) {
     this.bin = bin;
     this.work = work;
     this.port = port;
@@ -47,6 +48,11 @@ export class TestDaemon {
     };
     for (const d of Object.values(this.dirs)) mkdirSync(join(d, 'universal-vxscribe'), { recursive: true });
     this.env = { ...process.env, ...this.dirs, RUST_LOG: 'info,vx_app=debug' };
+    if (noKey) {
+      delete this.env.DEEPGRAM_API_KEY;
+      this.env.HOME = join(work, 'home-without-profiles');
+      mkdirSync(this.env.HOME, { recursive: true });
+    }
     this.cfgDir = join(this.dirs.XDG_CONFIG_HOME, 'universal-vxscribe');
     writeFileSync(
       join(this.cfgDir, 'config.json'),
@@ -107,4 +113,13 @@ export class TestDaemon {
   deepgramConnections() {
     return this.logs.reduce((n, f) => n + readFileSync(f, 'utf8').split('Deepgram live stream connected').length - 1, 0);
   }
+}
+
+/** RMS of each channel of an audio file, decoded with ffmpeg (sox misreads seeks in these FLACs). */
+export function channelRms(path, channels) {
+  const pcm = execFileSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', path, '-f', 's16le', '-ac', String(channels), '-'], { maxBuffer: 256 << 20 });
+  const sums = new Array(channels).fill(0);
+  const n = pcm.length / 2 / channels;
+  for (let i = 0; i < n; i++) for (let c = 0; c < channels; c++) sums[c] += (pcm.readInt16LE((i * channels + c) * 2) / 32768) ** 2;
+  return sums.map((s) => Math.sqrt(s / n));
 }

@@ -85,7 +85,7 @@ Connect Google / Connect Microsoft work with no setup because the sign-in apps a
 Botless live transcript for dictation and any browser meeting. The extension records; the daemon holds the Deepgram key, keeps the audio on disk and streams it to Deepgram.
 
 - **Capture (MV3 offscreen document, `extension/offscreen.js`):** the microphone (`echoCancellation`, `noiseSuppression`, `autoGainControl`) is channel 0 ("Me"), and the meeting tab (`chrome.tabCapture`) is channel 1 (remote speakers, played back to you). Both run at 16 kHz in one 2-channel stream. Dictation is the microphone alone, one channel, with speakers told apart by diarization.
-- **Noise and speech:** the browser's own processing runs first, then the speech gate (`extension/lib/vad.js`). It compares energy against an adaptive noise floor and checks spectral flatness and the share of energy in the 80-4000 Hz voice band. It needs two 20 ms subframes in a row to open, keeps 200 ms of pre-roll and a 400 ms hangover, and silences non-speech without dropping samples, so timestamps and channel alignment are unchanged. Deepgram adds `vad_events`, `endpointing=300` and `utterance_end_ms=1000`.
+- **Noise and speech:** the browser's own processing runs first, then the speech gate (`extension/lib/vad.js`). It compares energy against an adaptive noise floor and checks spectral flatness and the share of energy in the 80-4000 Hz voice band. It needs two 20 ms subframes in a row to open, keeps 200 ms of pre-roll and a 400 ms hangover, and lowers non-speech by 20 dB. It never drops or zeroes samples, so a misjudged word is still in the recording, and timestamps and channel alignment are unchanged; a gate turned off in Options keeps the same 200 ms delay. Deepgram adds `vad_events`, `endpointing=300` and `utterance_end_ms=1000`.
 - **Never lose audio:**
   - The extension sends numbered 100 ms frames of 16-bit PCM over `/ws/live` (frame = u32 LE seq + PCM).
   - Every frame goes to IndexedDB first and is deleted only after the daemon's `ack` (`extension/lib/uplink.js`).
@@ -109,4 +109,5 @@ Botless live transcript for dictation and any browser meeting. The extension rec
   - `npm run build` writes `extension/dist/`, which you load unpacked.
   - `E2E_DEEPGRAM=1 npm run e2e` runs headless Chromium dictation with a fake two-voice mic and a SIGKILL plus restart of the daemon mid-stream.
   - `E2E_DEEPGRAM=1 node test/e2e/meeting-stream.mjs` runs meeting mode over the same protocol with a stereo WAV.
+  - With `E2E_NO_KEY=1` instead, both run with a daemon that finds no Deepgram key: no external call, and the audio is kept and queued for batch transcription.
   - Both start this checkout's daemon on its own port and in its own XDG folders.

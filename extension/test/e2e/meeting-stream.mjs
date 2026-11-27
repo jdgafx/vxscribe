@@ -4,7 +4,8 @@
 // right = the meeting tab. Midway it drops its socket and reconnects, as a reloaded extension
 // would, and resumes from what the daemon says it holds.
 //
-//   E2E_DEEPGRAM=1 node test/e2e/meeting-stream.mjs
+//   E2E_DEEPGRAM=1 node test/e2e/meeting-stream.mjs   # live transcript (one Deepgram connection)
+//   E2E_NO_KEY=1 node test/e2e/meeting-stream.mjs     # no key: audio kept, batch transcription queued
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
@@ -12,13 +13,14 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
-import { TestDaemon, waitFor, sleep } from './test-daemon.mjs';
+import { TestDaemon, waitFor, sleep, channelRms } from './test-daemon.mjs';
 import { Uplink } from '../../lib/uplink.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '../../..');
 const work = process.env.E2E_WORKDIR ? resolve(process.env.E2E_WORKDIR) : mkdtempSync(join(tmpdir(), 'vxscribe-meeting-e2e-'));
-const daemon = new TestDaemon({ bin: process.env.VXSCRIBE_BIN || join(repo, 'target/debug/vxscribe'), work, port: Number(process.env.E2E_PORT || 47832) });
+const NO_KEY = process.env.E2E_DEEPGRAM !== '1' && process.env.E2E_NO_KEY === '1';
+const daemon = new TestDaemon({ bin: process.env.VXSCRIBE_BIN || join(repo, 'target/debug/vxscribe'), work, port: Number(process.env.E2E_PORT || 47832), noKey: NO_KEY });
 const checks = [];
 const check = (name, ok, detail = '') => {
   checks.push({ name, ok: Boolean(ok), detail });
@@ -36,7 +38,7 @@ class MapStore {
 }
 
 async function main() {
-  if (process.env.E2E_DEEPGRAM !== '1') throw new Error('set E2E_DEEPGRAM=1: this run streams to Deepgram');
+  if (process.env.E2E_DEEPGRAM !== '1' && !NO_KEY) throw new Error('set E2E_DEEPGRAM=1 (streams to Deepgram) or E2E_NO_KEY=1');
   const wav = join(work, 'meeting-stereo.wav');
   if (!existsSync(wav)) execFileSync(join(here, 'make-audio.sh'), [wav, '--stereo'], { stdio: 'inherit' });
   const raw = execFileSync('sox', [wav, '-t', 'raw', '-e', 'signed', '-b', '16', '-L', '-c', '2', '-r', '16000', '-'], { maxBuffer: 64 << 20 });
@@ -69,6 +71,15 @@ async function main() {
     await sleep(25); // 4x real time
   }
   const saved = await Promise.race([up.stop(), sleep(120000).then(() => { throw new Error('not saved within 2 minutes'); })]);
+  const meeting = await (await daemon.api(`/api/meetings/${session.id}`)).json();
+  const ch = execFileSync('soxi', ['-c', meeting.audio_path]).toString().trim();
+  const [me, them] = channelRms(meeting.audio_path, 2);
+  check('the meeting recording is a 2-channel FLAC with my voice left and the tab right', ch === '2' && me > 0.02 && them > 0.02, `${meeting.audio_path} channels=${ch} rms L=${me.toFixed(3)} R=${them.toFixed(3)}`);
+  if (NO_KEY) {
+    check('without a key the meeting is kept and queued for batch transcription', saved.transcribed === false && meeting.status === 'captured', `${JSON.stringify(saved)} ${meeting.status}`);
+    check('no Deepgram connection was made', daemon.deepgramConnections() === 0);
+    return;
+  }
   check('the meeting was saved with its live transcript', saved.transcribed === true, JSON.stringify(saved));
 
   const txt = await (await daemon.api(`/api/live/sessions/${session.id}/transcript?format=txt`)).text();
@@ -81,9 +92,6 @@ async function main() {
   check('the microphone channel reads as Me', /quarterly planning/.test(said('Me')) && /friday/.test(said('Me')) && /tuesday/.test(said('Me')), said('Me').slice(0, 120));
   check('the tab channel reads as a remote speaker', /denver/.test(said('Remote 1')) && /finance department/.test(said('Remote 1')), said('Remote 1').slice(0, 120));
   check('no sentence is attributed to both channels', !/denver|finance/.test(said('Me')) && !/quarterly|tuesday/.test(said('Remote 1')));
-  const flac = (await (await daemon.api(`/api/meetings/${session.id}`)).json()).audio_path;
-  const ch = execFileSync('soxi', ['-c', flac]).toString().trim();
-  check('the meeting recording is a 2-channel FLAC', ch === '2', `${flac} channels=${ch}`);
   console.log(`INFO Deepgram connections made: ${daemon.deepgramConnections()}`);
 }
 
