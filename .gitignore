@@ -22,3 +22,7 @@ android/app/build/
 android/build/
 # Bundled 3 s speech clip for the Settings "Test" button (not a recording).
 !crates/vx-app/assets/provider-test.flac
+
+# Chrome extension build output
+extension/dist/
+extension/node_modules/

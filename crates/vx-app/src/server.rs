@@ -46,6 +46,8 @@ pub struct AppState {
     pub sign_in_pending: std::sync::Mutex<Option<(String, tokio::task::AbortHandle)>>,
     /// Sign-in apps built into this binary (tests swap in their own).
     pub oauth_builtin: crate::accounts::BuiltinClients,
+    /// Live sessions streamed from the Chrome extension (`/ws/live`).
+    pub live: crate::live::LiveHub,
     pub provider_tests: std::sync::Mutex<
         std::collections::HashMap<
             (vx_core::ProviderVendor, vx_core::ModelCapability),
@@ -69,6 +71,7 @@ impl AppState {
         });
         Self {
             owner_token,
+            live: crate::live::LiveHub::new(&paths.data_dir),
             paths,
             config: RwLock::new(config),
             secrets: RwLock::new(secrets),
@@ -196,6 +199,23 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(upload_handler).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
         )
         .route("/ws/levels", get(levels_ws_handler))
+        .route("/ws/live", get(crate::live::live_ws_handler))
+        .route(
+            "/api/live/sessions",
+            get(crate::live::list_sessions_handler),
+        )
+        .route(
+            "/api/live/sessions/{id}",
+            get(crate::live::get_session_handler),
+        )
+        .route(
+            "/api/live/sessions/{id}/transcript",
+            get(crate::live::transcript_handler),
+        )
+        .route(
+            "/api/live/sessions/{id}/finish",
+            post(crate::live::finish_session_handler),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_caller,

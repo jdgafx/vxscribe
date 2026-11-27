@@ -28,9 +28,15 @@ pub enum Caller {
     Device(PairedDevice),
 }
 
+/// The VX Scribe Chrome extension's ID, fixed by the public `key` in `extension/manifest.json`
+/// (the same ID wherever the folder is loaded from). Its pages and offscreen document send
+/// `Origin: chrome-extension://<this>`; no other extension's origin is trusted.
+pub const EXTENSION_ID: &str = "ceoaaengebmlofhfbgihcbcpbpjoemak";
+
 /// Loopback peer AND loopback `Host` (blocks DNS rebinding) AND no proxy header
 /// (`tailscale serve` forwards remote traffic from 127.0.0.1) AND no foreign `Origin`
-/// (blocks cross-site POSTs and cross-site WebSockets from pages open in the desktop browser).
+/// (blocks cross-site POSTs and cross-site WebSockets from pages open in the desktop browser;
+/// the VX Scribe extension's own origin is allowed, and it still needs the owner token).
 pub fn is_local_owner(peer: SocketAddr, headers: &HeaderMap) -> bool {
     let header_str = |name| headers.get(name).and_then(|v| v.to_str().ok());
     peer.ip().is_loopback()
@@ -38,10 +44,18 @@ pub fn is_local_owner(peer: SocketAddr, headers: &HeaderMap) -> bool {
         && !headers.contains_key(header::FORWARDED)
         && header_str(header::HOST).is_some_and(is_loopback_authority)
         && headers.get(header::ORIGIN).is_none_or(|_| {
-            header_str(header::ORIGIN)
-                .and_then(|o| o.strip_prefix("http://"))
-                .is_some_and(is_loopback_authority)
+            header_str(header::ORIGIN).is_some_and(|o| {
+                o.strip_prefix("http://").is_some_and(is_loopback_authority)
+                    || is_extension_origin(o)
+            })
         })
+}
+
+fn is_extension_origin(origin: &str) -> bool {
+    origin
+        .strip_prefix("chrome-extension://")
+        .map(|rest| rest.trim_end_matches('/'))
+        == Some(EXTENSION_ID)
 }
 
 fn is_loopback_authority(authority: &str) -> bool {
@@ -238,6 +252,39 @@ mod tests {
         assert!(!is_local_owner(
             lo,
             &headers(&[("host", "127.0.0.1:47821"), ("origin", "null")])
+        ));
+
+        // The VX Scribe extension (pinned ID) is trusted; any other extension is not.
+        assert!(is_local_owner(
+            lo,
+            &headers(&[
+                ("host", "127.0.0.1:47821"),
+                (
+                    "origin",
+                    "chrome-extension://ceoaaengebmlofhfbgihcbcpbpjoemak"
+                )
+            ])
+        ));
+        for foreign in [
+            "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "chrome-extension://ceoaaengebmlofhfbgihcbcpbpjoemak.evil.example",
+            "moz-extension://ceoaaengebmlofhfbgihcbcpbpjoemak",
+            "https://ceoaaengebmlofhfbgihcbcpbpjoemak",
+        ] {
+            let mut h = headers(&[("host", "127.0.0.1:47821")]);
+            h.insert("origin", HeaderValue::from_str(foreign).unwrap());
+            assert!(!is_local_owner(lo, &h), "{foreign}");
+        }
+        // Remote peers are refused whatever the origin.
+        assert!(!is_local_owner(
+            remote,
+            &headers(&[
+                ("host", "127.0.0.1:47821"),
+                (
+                    "origin",
+                    "chrome-extension://ceoaaengebmlofhfbgihcbcpbpjoemak"
+                )
+            ])
         ));
     }
 }

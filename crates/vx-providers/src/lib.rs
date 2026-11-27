@@ -7,6 +7,7 @@
 
 pub mod catalog;
 mod common;
+pub mod live;
 pub mod llm;
 pub mod notes;
 pub mod stt;

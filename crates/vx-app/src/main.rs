@@ -39,6 +39,20 @@ enum Command {
     Doctor,
     /// Generate and install `~/.config/systemd/user/vxscribe.service`.
     InstallSystemd,
+    /// Chrome native-messaging host for the VX Scribe extension (Chrome starts it; not for people).
+    /// Answers one request with the daemon's URL and the owner token, only to the pinned extension.
+    ExtensionHost {
+        /// What Chrome passes: the calling extension's origin, and on some platforms a window id.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Register the native-messaging host with Chrome, Chromium and Brave so the extension pairs
+    /// with this daemon by itself.
+    InstallExtensionHost {
+        /// Write the host manifest into this `NativeMessagingHosts` folder instead (e.g. a test profile).
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
+    },
     /// Open the dashboard in the browser, signed in as the desktop owner.
     Open {
         /// Print the path of the launch page (it holds the owner token; 0600) instead of opening it.
@@ -53,13 +67,15 @@ unsafe extern "C" {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+    // Logs go to stderr: the extension host's stdout carries only native-messaging frames.
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
+        .with_writer(std::io::stderr)
         .init();
 
-    let cli = Cli::parse();
     // Recordings, transcripts, notes and the database are private whatever the session umask:
     // everything this process creates is 0600 / 0700.
     // SAFETY: umask(2) only swaps this process's file-mode creation mask; it cannot fail.
@@ -92,6 +108,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "recovered_interrupted_jobs": recovered,
                 }))?
             );
+        }
+        Command::ExtensionHost { args } => {
+            vx_app::extension_host::serve_one(&paths, &args)?;
+        }
+        Command::InstallExtensionHost { dir } => {
+            for path in vx_app::extension_host::install(&paths, dir)? {
+                println!("Installed extension host manifest at {}", path.display());
+            }
         }
         Command::InstallSystemd => {
             let unit_path = systemd::install_user_unit()?;
@@ -145,6 +169,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ));
             // A key added outside the app (environment, shell profile) shows up at start.
             vx_app::settings::wake_waiting(&state);
+            let live = vx_app::live::recover(&state).await;
+            if live > 0 {
+                tracing::info!(
+                    live,
+                    "picked up unfinished live sessions from the extension"
+                );
+            }
             let recovered = recording::recover_interrupted_recordings(&state).await;
             if recovered > 0 {
                 tracing::info!(recovered, "finalized and queued interrupted recordings");
