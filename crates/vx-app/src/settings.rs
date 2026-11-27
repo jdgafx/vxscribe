@@ -773,7 +773,9 @@ mod readiness_tests {
         std::sync::Arc::get_mut(&mut state).unwrap().oauth_builtin =
             crate::accounts::BuiltinClients::default();
         let config = state.config.read().unwrap().clone();
-        let r = readiness(&state, &config, &SecretStore::default()).unwrap();
+        // Saved keys only: DEEPGRAM_API_KEY / OPENROUTER_API_KEY in this machine's environment or
+        // ~/.profile / ~/.bashrc must not make a clean install look configured.
+        let r = readiness(&state, &config, &SecretStore::default().saved_keys_only()).unwrap();
         assert_eq!(r["ready"], false, "{r}");
         let missing = r["missing"].to_string();
         for needed in ["Deepgram", "OpenRouter", "Google sign-in app", "Drive"] {
@@ -785,7 +787,7 @@ mod readiness_tests {
             "{now}"
         );
 
-        let mut keys = SecretStore::default();
+        let mut keys = SecretStore::default().saved_keys_only();
         keys.set_api_key("DEEPGRAM_API_KEY", "dg_made_up_test_key_0001");
         keys.set_api_key("OPENROUTER_API_KEY", "or_made_up_test_key_0001");
         let r = readiness(&state, &config, &keys).unwrap();

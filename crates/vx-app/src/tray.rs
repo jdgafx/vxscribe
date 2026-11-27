@@ -323,11 +323,19 @@ pub fn tray_status(
 }
 
 /// "Google Chrome meeting 2026-11-25 16:47 UTC" reads "Google Chrome meeting".
+/// A meeting title without the `YYYY-MM-DD HH:MM UTC` stamp a default title ends with.
 fn short_title(title: &str) -> String {
-    match title.rsplit_once(" 20") {
-        Some((head, tail)) if tail.ends_with(" UTC") => head.trim().to_owned(),
-        _ => title.trim().to_owned(),
+    let title = title.trim();
+    if let Some(rest) = title.strip_suffix(" UTC")
+        && let Some(split) = rest.len().checked_sub(16)
+        && rest.is_char_boundary(split)
+    {
+        let (head, stamp) = rest.split_at(split);
+        if chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M").is_ok() {
+            return head.trim().to_owned();
+        }
     }
+    title.to_owned()
 }
 
 fn clip(text: &str) -> String {
@@ -384,6 +392,21 @@ mod tests {
     /// What the 1 s sync loop in `spawn_kde_tray` sets.
     async fn sync(tray: &mut VxTray) {
         tray.recording = tray.state.capturer.active_session().await.is_some();
+    }
+
+    #[test]
+    fn short_title_drops_the_default_stamp_at_any_hour() {
+        // Splitting at the last " 20" cut "… 20:15 UTC" at the hour instead of the date.
+        for hour in ["00", "09", "20", "23"] {
+            assert_eq!(
+                short_title(&format!("Recording 2026-11-27 {hour}:15 UTC")),
+                "Recording"
+            );
+        }
+        assert_eq!(short_title("Zoom call 2026-01-02 20:00 UTC"), "Zoom call");
+        assert_eq!(short_title("Budget 2026 review"), "Budget 2026 review");
+        assert_eq!(short_title("Ends in UTC"), "Ends in UTC");
+        assert_eq!(short_title("Café 2026-11-27 20:20 UTC"), "Café");
     }
 
     #[tokio::test]

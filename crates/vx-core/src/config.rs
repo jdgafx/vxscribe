@@ -167,6 +167,10 @@ pub struct SecretStore {
     api_keys: BTreeMap<String, String>,
     #[serde(default)]
     oauth_tokens: BTreeMap<String, OAuthTokenRecord>,
+    /// Only keys saved in this store count, not the environment or shell profiles (tests that
+    /// must not depend on the keys of the machine they run on). Never saved.
+    #[serde(skip)]
+    saved_keys_only: bool,
 }
 
 impl std::fmt::Debug for SecretStore {
@@ -224,6 +228,12 @@ impl SecretStore {
         Ok(())
     }
 
+    /// A store whose key lookups ignore the process environment and shell profile files.
+    pub fn saved_keys_only(mut self) -> Self {
+        self.saved_keys_only = true;
+        self
+    }
+
     pub fn set_api_key(&mut self, name: impl Into<String>, value: impl Into<String>) {
         self.api_keys.insert(name.into(), value.into());
     }
@@ -264,6 +274,9 @@ impl SecretStore {
         let env_name = provider_key_name(vendor)?;
         if let Some(v) = self.get_api_key(env_name) {
             return Some((v.to_string(), SecretKeySource::VxSecretStore));
+        }
+        if self.saved_keys_only {
+            return None;
         }
         discover_api_key(env_name)
     }
