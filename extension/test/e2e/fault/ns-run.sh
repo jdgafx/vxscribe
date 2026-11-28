@@ -52,6 +52,7 @@ unshare -rmn env SCENARIO="$S" WORK="$W" PORT=47852 VXSCRIBE_BIN="$BIN" FAULT_CM
     cp /etc/hosts '$W/hosts'; echo '127.0.0.1 api.deepgram.com' >> '$W/hosts'; mount --bind '$W/hosts' /etc/hosts
     $MOUNT
     socat TCP-LISTEN:443,bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:'$SOCK' &
+    trap 'kill \$! 2>/dev/null' EXIT
     sleep 0.3
     node '$D/faults.mjs'
   "
