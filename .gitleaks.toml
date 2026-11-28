@@ -10,4 +10,5 @@ regexes = [
   '''^aai_test_key_[0-9]+$''',                          # fake AssemblyAI key in server.rs tests
   '''^dGhlIHNhbXBsZSBub25jZQ==$''',                     # RFC 6455 sample Sec-WebSocket-Key
   '''^MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA''',  # extension manifest "key": an RSA *public* key
+  '''^0123456789abcdef0123456789abcdef0bad0bad$''',     # bogus Deepgram key the UI e2e expects to be refused
 ]
