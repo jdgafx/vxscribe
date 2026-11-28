@@ -73,7 +73,7 @@ const script = readFileSync(join(audioDir, 'script.tsv'), 'utf8')
   });
 const AUDIO_SEC = Number(execFileSync('soxi', ['-D', join(audioDir, 'mic.wav')]).toString().trim());
 // Words that only one line has, to find each line in a transcript.
-const KEY = ['quarterly planning', 'forty two thousand|42,000|\\$42', 'second week of march', 'friday afternoon', 'finance department', 'flights', 'next tuesday', 'talk to you'];
+const KEY = ['quarterly', 'forty two thousand|42,000|\\$42', 'second week of march', 'friday afternoon', 'finance department', 'flights', 'hotel prices', 'three quotes', 'next tuesday', 'talk to you'];
 const lineOf = (i) => new RegExp(KEY[i], 'i');
 
 const page = `<!doctype html><title>Quarterly planning - Meet</title><h1>Meeting</h1><audio id="a" src="tab.wav" preload="auto"></audio>`;
@@ -90,7 +90,8 @@ const MEET_URL = `http://127.0.0.1:${web.address().port}/meet`;
 
 // ---- browser helpers ----
 function profileDir(name) {
-  const dir = join(work, `profile-${name}`);
+  // A new profile every time: one left by an earlier run would still point at that run's daemon.
+  const dir = mkdtempSync(join(work, `profile-${name}-`));
   mkdirSync(join(dir, 'NativeMessagingHosts'), { recursive: true });
   execFileSync(bin, ['install-extension-host', '--dir', join(dir, 'NativeMessagingHosts')], { env: daemon.env, stdio: 'ignore' });
   return dir;
@@ -313,11 +314,11 @@ async function verifyMeeting(id, { lines, minSec, maxSec, name }) {
   if (dana.length > 1) check('Dana keeps one label through the meeting', new Set(dana).size === 1, dana.join(', '));
   if (lee.length > 1) check('Lee keeps one label through the meeting', new Set(lee).size === 1, lee.join(', '));
   if (dana.length && lee.length) {
-    // Deepgram's diarizer often hears two synthetic voices as one person (it does separate them
-    // when mixed with a third), so this is reported, and fails only with E2E_STRICT_DIARIZATION=1.
+    // Deepgram's diarizer is a model: with these voices (amy and ryan) it tells them apart; with
+    // two similar synthetic voices it can merge them. E2E_LOOSE_DIARIZATION=1 only reports it.
     const apart = !dana.some((l) => lee.includes(l));
     const detail = `Dana=${[...new Set(dana)]} Lee=${[...new Set(lee)]}`;
-    if (process.env.E2E_STRICT_DIARIZATION === '1') check('Dana and Lee are told apart', apart, detail);
+    if (process.env.E2E_LOOSE_DIARIZATION !== '1') check('Dana and Lee are told apart', apart, detail);
     else console.log(`INFO [${scenario}] Dana and Lee told apart by diarization: ${apart ? 'yes' : 'no'} - ${detail}`);
   }
   return { meeting: m, txt, md };
@@ -349,7 +350,7 @@ const run = {
       check('Stop is accepted', reply?.ok, JSON.stringify(reply));
       await finalized(rec.id, 90000);
       await expectExtensionSaved(b, rec.id, 'extension saved after Stop');
-      const out = await verifyMeeting(rec.id, { lines: [0, 1, 2, 3, 4, 5, 6, 7], minSec: AUDIO_SEC - 2, maxSec: AUDIO_SEC + 8, name: 'normal' });
+      const out = await verifyMeeting(rec.id, { lines: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], minSec: AUDIO_SEC - 2, maxSec: AUDIO_SEC + 8, name: 'normal' });
       const viaLive = await (await daemon.api(`/api/live/sessions/${rec.id}/transcript?format=txt`)).text();
       check("the extension's download serves the same final transcript", viaLive === out.txt);
     } finally {
@@ -445,7 +446,7 @@ const run = {
       check('Stop is accepted after the daemon came back', reply?.ok, JSON.stringify(reply));
       await finalized(rec.id, 120000);
       await expectExtensionSaved(b, rec.id, 'extension saved after daemon restart');
-      await verifyMeeting(rec.id, { lines: [0, 1, 2, 3, 4, 5, 6, 7], minSec: AUDIO_SEC - 2, maxSec: AUDIO_SEC + 10, name: 'daemon' });
+      await verifyMeeting(rec.id, { lines: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], minSec: AUDIO_SEC - 2, maxSec: AUDIO_SEC + 10, name: 'daemon' });
     } finally {
       await b.ctx.close().catch(() => {});
     }

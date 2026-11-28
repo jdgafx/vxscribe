@@ -207,7 +207,7 @@ async function main() {
       check('nothing transcribed twice across the reconnect', counts['quarterly planning'] === 1 && counts['denver'] === 1 && counts['finance department'] === 1, JSON.stringify(counts));
       const stamps = lines.map((l) => l.slice(1, 6).split(':').reduce((m, s) => m * 60 + Number(s), 0));
       check('timestamps are in order and span the recording', stamps.every((s, i) => i === 0 || s >= stamps[i - 1]) && stamps.at(-1) > wavSec - 12, stamps.join(','));
-      check('markdown export has the title, speakers and bold stamps', md.startsWith('# Dictation') && md.includes('- **Speakers:**') && /\*\*\[\d\d:\d\d\] [^*]+:\*\*/.test(md));
+      check('markdown export has the title, participants and bold stamps', md.startsWith('# Dictation') && md.includes('- **Participants:**') && /\*\*\[\d\d:\d\d\] [^*]+:\*\*/.test(md));
 
       const meeting = await (await api(`/api/meetings/${lastSession.id}`)).json();
       const m = meeting.meeting || meeting;

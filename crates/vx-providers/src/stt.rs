@@ -487,6 +487,29 @@ fn parse_deepgram_response(
                 })
                 .flatten()
                 .map(|n| n as u8);
+            // An utterance ends at a pause, not always at a change of speaker: when one person
+            // answers another within a fraction of a second, both are in one utterance and its
+            // `speaker` is only the first one. Split it wherever its words change speaker.
+            let runs = utterance
+                .get("words")
+                .and_then(Value::as_array)
+                .map(|words| speaker_runs(words))
+                .unwrap_or_default();
+            if runs.len() > 1 {
+                for run in runs {
+                    segments.push(TranscriptSegment {
+                        index: segments.len(),
+                        start_sec: run.start,
+                        end_sec: run.end,
+                        channel,
+                        speaker_id: deepgram_speaker_id(channel, run.speaker),
+                        speaker_name: None,
+                        text: run.text,
+                        confidence: run.confidence,
+                    });
+                }
+                continue;
+            }
             let speaker = number_at(utterance, "speaker");
             segments.push(TranscriptSegment {
                 index: segments.len(),
@@ -563,6 +586,57 @@ fn parse_deepgram_response(
         full_text,
         created_at: Utc::now(),
     })
+}
+
+/// Consecutive words by one speaker.
+struct SpeakerRun {
+    speaker: Option<f64>,
+    start: f64,
+    end: f64,
+    text: String,
+    confidence: Option<f32>,
+}
+
+fn speaker_runs(words: &[Value]) -> Vec<SpeakerRun> {
+    let mut runs: Vec<SpeakerRun> = Vec::new();
+    let mut confidences: Vec<Vec<f32>> = Vec::new();
+    for word in words {
+        let text = string_at(word, "punctuated_word")
+            .or_else(|| string_at(word, "word"))
+            .unwrap_or_default();
+        if text.is_empty() {
+            continue;
+        }
+        let speaker = number_at(word, "speaker");
+        let start = number_at(word, "start").unwrap_or(0.0);
+        let end = number_at(word, "end").unwrap_or(start);
+        match runs.last_mut() {
+            Some(last) if last.speaker == speaker => {
+                last.text.push(' ');
+                last.text.push_str(text);
+                last.end = end;
+            }
+            _ => {
+                runs.push(SpeakerRun {
+                    speaker,
+                    start,
+                    end,
+                    text: text.to_owned(),
+                    confidence: None,
+                });
+                confidences.push(Vec::new());
+            }
+        }
+        if let (Some(c), Some(list)) = (number_at(word, "confidence"), confidences.last_mut()) {
+            list.push(c as f32);
+        }
+    }
+    for (run, list) in runs.iter_mut().zip(confidences) {
+        if !list.is_empty() {
+            run.confidence = Some(list.iter().sum::<f32>() / list.len() as f32);
+        }
+    }
+    runs
 }
 
 /// With multichannel + diarize Deepgram numbers speakers per channel from 0, so in stereo the
@@ -1026,6 +1100,24 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn an_utterance_holding_two_speakers_is_split_where_the_speaker_changes() {
+        // What Deepgram returned for a quick answer (0.2 s gap): one utterance, speaker 0, whose
+        // words belong to speakers 0 then 1.
+        let w = |t: &str, s: f64, e: f64, sp: u32| json!({"word": t.to_lowercase(), "punctuated_word": t, "start": s, "end": e, "speaker": sp, "confidence": 0.9});
+        let payload = json!({"metadata": {"duration": 6.0}, "results": {"channels": [{}], "utterances": [
+            {"start": 0.0, "end": 4.0, "speaker": 0, "channel": 0, "confidence": 0.9, "transcript": "Can you send it? Yes, tonight.",
+             "words": [w("Can", 0.0, 0.3, 0), w("you", 0.3, 0.5, 0), w("send", 0.5, 0.8, 0), w("it?", 0.8, 1.1, 0),
+                       w("Yes,", 1.3, 1.6, 1), w("tonight.", 1.6, 2.2, 1)]},
+            {"start": 4.5, "end": 5.5, "speaker": 0, "channel": 0, "confidence": 0.9, "transcript": "Great.",
+             "words": [w("Great.", 4.5, 5.5, 0)]}
+        ]}});
+        let t = parse_deepgram_response(payload, ProviderVendor::Deepgram, "nova-3", ChannelLayout::MonoExternal).unwrap();
+        let got: Vec<_> = t.segments.iter().map(|s| (s.speaker_id.as_str(), s.text.as_str(), s.start_sec)).collect();
+        assert_eq!(got, [("Speaker 0", "Can you send it?", 0.0), ("Speaker 1", "Yes, tonight.", 1.3), ("Speaker 0", "Great.", 4.5)]);
+        assert_eq!(t.segments.iter().map(|s| s.index).collect::<Vec<_>>(), [0, 1, 2]);
     }
 
     #[test]

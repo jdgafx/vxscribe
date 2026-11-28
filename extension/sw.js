@@ -202,6 +202,9 @@ const handlers = {
   'attach-tab': async ({ streamId, tab }) => {
     const reply = await toOffscreen({ type: 'attach-tab', streamId, tabId: tab?.id });
     if (!reply.ok) throw new Error(reply.error);
+    // The recording now follows this tab: closing it (not the old one) is what ends the meeting.
+    const active = await getLocal('activeSession');
+    if (active && tab?.id != null) await chrome.storage.local.set({ activeSession: { ...active, tabId: tab.id } });
     return reply;
   },
   log: ({ message, source }) => logError(message, source),
