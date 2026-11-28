@@ -119,7 +119,9 @@ function render() {
           ? 'Not recording: interrupted (browser or extension restarted)'
           : state === 'stopping' || live?.status === 'saving'
             ? 'Stopped · saving…'
-            : 'Starting…';
+            : !live
+              ? 'Not recording: the recorder closed. Stop & save keeps what was captured.'
+              : 'Starting…';
       card.append(el('div', { class: 'status', id: 'status' }, el('span', { class: 'dot warn' }), statusText));
     }
     card.append(el('div', { class: 'small muted', id: 'title' }, `${active.mode === 'meeting' ? 'Meeting' : 'Dictation'}: ${active.title}`));

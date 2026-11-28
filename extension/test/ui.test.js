@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { lightFor, elapsed, REC_COLOR, REC_ICON, IDLE_ICON } from '../lib/light.js';
 import { exportTranscript, exportSummary, filenameFrom, hasWords } from '../lib/export.js';
-import { deepgramKey, keyProblem, verifyHttpProblem, micVerdict } from '../lib/setup.js';
+import { deepgramKey, keyProblem, verifyHttpProblem, readVerify, micVerdict } from '../lib/setup.js';
 
 const session = (state, mode = 'meeting') => ({ id: 's1', mode, state, title: 'Standup', startedAt: '2026-11-28T10:00:00Z' });
 
@@ -121,4 +121,15 @@ test('mic test verdicts', () => {
   assert.equal(micVerdict(NaN).ok, false);
   assert.match(micVerdict(0.005).text, /quiet/);
   assert.equal(micVerdict(0.08).text, 'The microphone works.');
+});
+
+test('every answer to the key check reads as plain words, including an older daemon', () => {
+  // What a daemon from before /api/providers/verify answers (checked against the f5a81c0 build).
+  assert.deepEqual(readVerify(404, { error: 'unknown endpoint' }), { ok: false, saved: false, kind: 'error', text: verifyHttpProblem(404) });
+  assert.match(readVerify(200, null).text, /older than this extension/); // HTML or empty body
+  assert.match(readVerify(200, { hello: 1 }).text, /older than this extension/);
+  assert.deepEqual(readVerify(200, { ok: false, message: 'Deepgram refused this key (HTTP 401).' }), { ok: false, saved: false, kind: 'error', text: 'Deepgram refused this key (HTTP 401).' });
+  assert.deepEqual(readVerify(200, { ok: true, saved: true, message: 'Deepgram accepted the key (1 project).' }), { ok: true, saved: true, kind: 'ok', text: 'Deepgram accepted the key (1 project). Saved in VX Scribe.' });
+  assert.equal(readVerify(200, { ok: true, saved: false, message: 'Deepgram accepted the key (2 projects).' }).text, 'Deepgram accepted the key (2 projects).');
+  assert.match(readVerify(500, { error: 'boom' }).text, /answered 500: boom/);
 });

@@ -4,7 +4,7 @@
 // in the extension and never written to a log.
 
 import { send, daemon, el } from './lib/ui.js';
-import { deepgramKey, keyProblem, verifyHttpProblem, micVerdict } from './lib/setup.js';
+import { deepgramKey, keyProblem, verifyHttpProblem, readVerify, micVerdict } from './lib/setup.js';
 import { stopStreams, closeContexts } from './lib/media.js';
 
 const $ = (id) => document.getElementById(id);
@@ -78,18 +78,10 @@ async function loadKey() {
 async function verify(apiKey) {
   say('key-result', 'Asking Deepgram…');
   const { status, body } = await post('/api/providers/verify', apiKey ? { vendor: 'deepgram', api_key: apiKey } : { vendor: 'deepgram' });
-  if (status !== 200) {
-    say('key-result', verifyHttpProblem(status, body?.error), 'error');
-    return false;
-  }
-  if (!body.ok) {
-    say('key-result', body.message, 'error');
-    done('step-key', false);
-    return false;
-  }
-  say('key-result', `${body.message}${body.saved ? ' Saved in VX Scribe.' : ''}`, 'ok');
-  done('step-key', true);
-  return true;
+  const answer = readVerify(status, body);
+  say('key-result', answer.text, answer.kind);
+  done('step-key', answer.ok);
+  return answer.ok;
 }
 
 $('key-test').addEventListener('click', async () => {

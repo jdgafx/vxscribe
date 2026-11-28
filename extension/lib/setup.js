@@ -40,6 +40,18 @@ export function verifyHttpProblem(status, detail) {
   return `The VX Scribe app answered ${status}${detail ? `: ${detail}` : ''}.`;
 }
 
+/** The daemon's answer to POST /api/providers/verify → { ok, saved, text, kind }.
+ *  Anything but a 200 with { ok: boolean, message } is a problem in plain words; a daemon from
+ *  before this route answers 404 ("unknown endpoint"). */
+export function readVerify(status, body) {
+  if (status !== 200) return { ok: false, saved: false, kind: 'error', text: verifyHttpProblem(status, body?.error) };
+  if (!body || typeof body.ok !== 'boolean' || typeof body.message !== 'string') {
+    return { ok: false, saved: false, kind: 'error', text: verifyHttpProblem(404) };
+  }
+  if (!body.ok) return { ok: false, saved: false, kind: 'error', text: body.message };
+  return { ok: true, saved: Boolean(body.saved), kind: 'ok', text: `${body.message}${body.saved ? ' Saved in VX Scribe.' : ''}` };
+}
+
 /** Microphone test verdict from the loudest level seen (RMS, 0..1). */
 export function micVerdict(peakRms) {
   if (!(peakRms > 0.0005)) return { ok: false, text: 'No sound reached the microphone. Check that the right input is selected in your system sound settings, and that it is not muted.' };
