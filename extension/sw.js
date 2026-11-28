@@ -79,6 +79,14 @@ async function ensureOffscreen() {
   });
 }
 
+/** Close the offscreen document when no recording is open in it (nothing to save or upload),
+ *  so no recorder page lingers after a failed start. */
+async function closeOffscreenIfIdle() {
+  if (!(await hasOffscreen())) return;
+  const snap = await chrome.runtime.sendMessage({ target: 'offscreen', type: 'snapshot' }).catch(() => null);
+  if (snap?.ok && !snap.session) await chrome.offscreen.closeDocument().catch(() => {});
+}
+
 /** Send to the offscreen document, waiting for it to finish loading. */
 async function toOffscreen(msg) {
   for (let i = 0; i < 40; i++) {
@@ -111,9 +119,15 @@ async function start({ mode, streamId, tab }) {
     startedAt: new Date().toISOString(),
   };
   await chrome.storage.local.set({ activeSession: { ...session, state: 'recording' } });
-  const reply = await toOffscreen({ type: 'start', session, daemon, streamId, settings: await settings() });
+  let reply;
+  try {
+    reply = await toOffscreen({ type: 'start', session, daemon, streamId, settings: await settings() });
+  } catch (err) {
+    reply = { ok: false, error: err.message || String(err) };
+  }
   if (!reply.ok) {
     await chrome.storage.local.remove('activeSession');
+    await closeOffscreenIfIdle();
     throw new Error(reply.error);
   }
   return { session };

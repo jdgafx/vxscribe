@@ -10,6 +10,7 @@ import { FrameAssembler, SAMPLE_RATE, SAMPLES_PER_FRAME } from './lib/pcm.js';
 import { Uplink } from './lib/uplink.js';
 import { IdbFrameStore } from './lib/frame-store.js';
 import { LiveTranscript } from './lib/transcript.js';
+import { stopStreams, releaseCapture } from './lib/media.js';
 
 const store = new IdbFrameStore();
 let rec = null; // the current session: { session, uplink, transcript, capture, status, ... }
@@ -19,6 +20,13 @@ function report(message) {
 }
 window.addEventListener('error', (e) => report(e.message));
 window.addEventListener('unhandledrejection', (e) => report(e.reason?.stack || e.reason));
+// The document is going away (closed, extension reloaded or crashed): let go of the microphone
+// now. Frames already taken are in IndexedDB and are sent after a restart.
+window.addEventListener('pagehide', () => {
+  const c = rec?.capture;
+  if (rec) rec.capture = null;
+  releaseCapture(c);
+});
 
 function emit(event) {
   if (rec) {
@@ -60,18 +68,37 @@ function monoInput(ctx, stream) {
   return { source, mono };
 }
 
+/** Open the microphone (and the tab) only now, on Record. Anything that fails after that
+ *  releases them again before the error goes on, so a failed start never leaves the mic open. */
 async function startCapture(streamId) {
-  const { session, settings } = rec;
-  const channels = session.mode === 'meeting' ? 2 : 1;
   const mic = await navigator.mediaDevices.getUserMedia(micConstraints());
   let tab = null;
+  let ctx = null;
   try {
-    if (channels === 2) tab = await tabStream(streamId);
+    if (rec.session.mode === 'meeting') {
+      try {
+        tab = await tabStream(streamId);
+      } catch (err) {
+        throw new Error(`Could not capture the tab's audio: ${err.message}`);
+      }
+    }
+    if (!rec) throw new Error('the recording was closed while the microphone opened');
+    ctx = new AudioContext({ sampleRate: SAMPLE_RATE, latencyHint: 'playback' });
+    await buildGraph(ctx, mic, tab);
   } catch (err) {
-    mic.getTracks().forEach((t) => t.stop());
-    throw new Error(`Could not capture the tab's audio: ${err.message}`);
+    const c = rec?.capture;
+    if (rec) rec.capture = null;
+    await releaseCapture(c || { mic, tab, ctx });
+    stopStreams(mic, tab);
+    throw err;
   }
-  const ctx = new AudioContext({ sampleRate: SAMPLE_RATE, latencyHint: 'playback' });
+  // Stop came in while the microphone was opening: close it again right away.
+  if (rec?.status === 'saving') await stopCapture();
+}
+
+async function buildGraph(ctx, mic, tab) {
+  const { session, settings } = rec;
+  const channels = session.mode === 'meeting' ? 2 : 1;
   await ctx.audioWorklet.addModule('capture-worklet.js');
   const merger = ctx.createChannelMerger(channels);
   const node = new AudioWorkletNode(ctx, 'vx-capture', {
@@ -115,30 +142,44 @@ async function startCapture(streamId) {
     emit({ type: 'capture', event: 'mic-ended', message: 'The microphone stopped (unplugged or switched). Trying the default microphone again.' });
     reacquireMic().catch((err) => report(err));
   });
-  rec.status = 'recording';
+  if (rec.status !== 'saving') rec.status = 'recording';
 }
 
 async function reacquireMic() {
   for (let i = 0; i < 10 && rec?.capture; i++) {
     await new Promise((r) => setTimeout(r, 1000));
+    if (!rec?.capture) return;
+    let mic = null;
     try {
-      const mic = await navigator.mediaDevices.getUserMedia(micConstraints());
-      const c = rec.capture;
+      mic = await navigator.mediaDevices.getUserMedia(micConstraints());
+    } catch {
+      continue;
+    }
+    // Stopped while the new microphone opened: it is not wanted, close it again.
+    const c = rec?.capture;
+    if (!c) {
+      stopStreams(mic);
+      return;
+    }
+    try {
       c.micIn.source.disconnect();
-      c.mic.getTracks().forEach((t) => t.stop());
+      stopStreams(c.mic);
       c.mic = mic;
       c.micIn = monoInput(c.ctx, mic);
       c.micIn.mono.connect(c.merger, 0, 0);
       emit({ type: 'capture', event: 'mic-restored' });
       return;
-    } catch {}
+    } catch (err) {
+      stopStreams(mic);
+      report(`could not switch to the new microphone: ${err.message}`);
+    }
   }
 }
 
 function attachTabStream(tab) {
   const c = rec.capture;
   if (c.tabIn) c.tabIn.source.disconnect();
-  if (c.tab) c.tab.getTracks().forEach((t) => t.stop());
+  stopStreams(c.tab);
   if (c.playCtx) c.playCtx.close().catch(() => {});
   c.tab = tab;
   c.tabIn = monoInput(c.ctx, tab);
@@ -158,10 +199,7 @@ async function stopCapture() {
   const c = rec?.capture;
   if (!c) return;
   rec.capture = null;
-  c.node.port.onmessage = null;
-  [c.mic, c.tab].filter(Boolean).forEach((s) => s.getTracks().forEach((t) => t.stop()));
-  await c.ctx.close().catch(() => {});
-  if (c.playCtx) await c.playCtx.close().catch(() => {});
+  await releaseCapture(c);
   // Keep the last partial frame: pad it to 100 ms with silence.
   const a = rec.assembler;
   if (a && a.fill > 0) a.push(Array.from({ length: a.channels }, () => new Float32Array(SAMPLES_PER_FRAME - a.fill)));
@@ -224,7 +262,12 @@ const handlers = {
   },
   async 'attach-tab'({ streamId }) {
     if (!rec?.capture || rec.session.mode !== 'meeting') throw new Error('no meeting recording to attach a tab to');
-    attachTabStream(await tabStream(streamId));
+    const tab = await tabStream(streamId);
+    if (!rec?.capture) {
+      stopStreams(tab);
+      throw new Error('the recording stopped before the tab was attached');
+    }
+    attachTabStream(tab);
     return {};
   },
   async snapshot() {
