@@ -101,7 +101,7 @@ test('the Deepgram key state comes from the daemon settings, never the key itsel
   assert.deepEqual(deepgramKey(view({ configured: false, source: null })), { configured: false, source: null, where: null });
   assert.equal(deepgramKey(view({ configured: true, source: 'saved', masked: '••••abcd' })).where, 'saved in VX Scribe');
   assert.equal(deepgramKey(view({ configured: true, source: 'environment' })).where, 'from the DEEPGRAM_API_KEY environment variable');
-  assert.equal(deepgramKey(view({ configured: true, source: 'detected', path: '/home/chris2/.profile' })).where, 'found in ~/.profile');
+  assert.equal(deepgramKey(view({ configured: true, source: 'detected', path: '/home/someone/.profile' })).where, 'found in ~/.profile');
   assert.equal(deepgramKey({}).configured, false);
   for (const v of ['saved', 'environment', 'detected']) assert.ok(!JSON.stringify(deepgramKey(view({ configured: true, source: v, masked: '••••abcd' }))).includes('abcd'));
 });

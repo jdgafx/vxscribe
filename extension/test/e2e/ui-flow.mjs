@@ -31,13 +31,13 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, existsSync, writeFil
 import { createServer } from 'node:http';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { tmpdir } from 'node:os';
+import { tmpdir, homedir } from 'node:os';
 import { TestDaemon, waitFor, sleep, channelRms } from './test-daemon.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const extRoot = resolve(here, '../..');
 const repo = resolve(extRoot, '..');
-const require = createRequire(process.env.PLAYWRIGHT_FROM || '/home/chris2/dev/user-checks/package.json');
+const require = createRequire(process.env.PLAYWRIGHT_FROM || join(homedir(), 'dev/user-checks/package.json'));
 const EXT_ID = 'ceoaaengebmlofhfbgihcbcpbpjoemak';
 const PORT = Number(process.env.E2E_PORT || 47835);
 const PAGE_PORT = PORT + 1;
