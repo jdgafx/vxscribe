@@ -45,6 +45,15 @@ async function startDictation() {
   await send('start', { mode: 'dictation', tab: { title: 'Dictation', url: tab?.url ?? null } });
 }
 
+// Think out loud: the mic alone for as long as it takes; saved with a full transcript and an
+// organized write-up (ideas by topic, decisions, to-dos, coding tasks).
+async function startThink() {
+  if (await needMic()) return;
+  await send('start', { mode: 'think', tab: { title: 'Think out loud', url: null } });
+}
+
+const MODE_NAMES = { meeting: 'Meeting', dictation: 'Dictation', think: 'Think out loud' };
+
 async function attachTab() {
   const tab = await activeTab();
   const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id });
@@ -100,6 +109,7 @@ function render() {
         { class: 'card stack' },
         el('button', { class: 'primary wide', id: 'start-meeting', onclick: () => act(startMeeting) }, 'Record this meeting tab + my mic'),
         el('button', { class: 'wide', id: 'start-dictation', onclick: () => act(startDictation) }, 'Dictate (mic only)'),
+        el('button', { class: 'wide', id: 'start-think', title: 'Mic only, as long as you like. Saved with the full transcript and an organized write-up: ideas, decisions, to-dos, coding tasks.', onclick: () => act(startThink) }, 'Think out loud (mic only)'),
         el('p', { class: 'muted small' }, 'No bot joins. Your mic is “Me”; the tab’s audio is the other speakers.'),
       ),
     );
@@ -124,7 +134,7 @@ function render() {
               : 'Starting…';
       card.append(el('div', { class: 'status', id: 'status' }, el('span', { class: 'dot warn' }), statusText));
     }
-    card.append(el('div', { class: 'small muted', id: 'title' }, `${active.mode === 'meeting' ? 'Meeting' : 'Dictation'}: ${active.title}`));
+    card.append(el('div', { class: 'small muted', id: 'title' }, `${MODE_NAMES[active.mode] || 'Dictation'}: ${active.title}`));
     if (lightOn && active.mode === 'meeting') {
       const captured = (s.capturedTabs || []).includes(active.tabId);
       card.append(

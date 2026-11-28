@@ -782,6 +782,7 @@ fn row_to_meeting(row: &rusqlite::Row<'_>) -> rusqlite::Result<MeetingRecord> {
         "wav" => AudioFormat::Wav,
         "ogg" | "opus" => AudioFormat::OggOpus,
         "m4a" => AudioFormat::M4a,
+        "webm" => AudioFormat::WebM,
         _ => AudioFormat::Flac,
     });
 

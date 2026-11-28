@@ -147,6 +147,7 @@ fn upload_format(ext: &str) -> Option<AudioFormat> {
         "wav" => Some(AudioFormat::Wav),
         "ogg" | "opus" => Some(AudioFormat::OggOpus),
         "m4a" | "mp4" => Some(AudioFormat::M4a),
+        "webm" => Some(AudioFormat::WebM),
         _ => None,
     }
 }
@@ -315,7 +316,8 @@ async fn drive_copy_handler(
     Extension(caller): Extension<Caller>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> ApiResult<Json<crate::meetings::DriveCopy>> {
-    require_local_owner(&caller)?;
+    // The desktop and a paired phone alike (the same app on both).
+    let _ = &caller;
     let meeting = find_meeting(&state, &id)?;
     let drive = drive_for(&state);
     Ok(Json(
@@ -335,7 +337,8 @@ async fn delete_meeting_handler(
     axum::extract::Path(id): axum::extract::Path<String>,
     axum::extract::Query(options): axum::extract::Query<DeleteOptions>,
 ) -> ApiResult<Json<crate::meetings::Deleted>> {
-    require_local_owner(&caller)?;
+    // The desktop and a paired phone alike (the same app on both).
+    let _ = &caller;
     let id = find_meeting(&state, &id)?.id;
     let drive = drive_for(&state);
     let trash_drive = options.drive.as_deref() == Some("trash");
@@ -345,12 +348,26 @@ async fn delete_meeting_handler(
 }
 
 /// Re-queue a failed meeting at the first step it is missing (transcript, notes, Drive).
+/// Press Retry as the desktop owner (pipeline tests).
+#[cfg(test)]
+pub async fn retry_for_test(state: &Arc<AppState>, id: Uuid) -> Result<MeetingRecord, String> {
+    retry_meeting_handler(
+        State(state.clone()),
+        Extension(Caller::LocalOwner),
+        axum::extract::Path(id.to_string()),
+    )
+    .await
+    .map(|Json(m)| m)
+    .map_err(|e| format!("{:?}", e.into_response().status()))
+}
+
 async fn retry_meeting_handler(
     State(state): State<Arc<AppState>>,
     Extension(caller): Extension<Caller>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> ApiResult<Json<MeetingRecord>> {
-    require_local_owner(&caller)?;
+    // The desktop and a paired phone alike (the same app on both).
+    let _ = &caller;
     let mut meeting = find_meeting(&state, &id)?;
     // Checked before anything is saved, so a half-done delete keeps its status and message.
     if state.db.meeting_being_deleted(meeting.id)? {
@@ -360,13 +377,24 @@ async fn retry_meeting_handler(
         .into());
     }
     use vx_core::JobKind;
+    // A think-out-loud session filed without a write-up (no notes model then): write it up now.
+    let needs_write_up = meeting.status == MeetingStatus::Completed
+        && vx_providers::transcript_doc::is_think_out_loud(&meeting.source)
+        && meeting.transcript_json.is_some()
+        && meeting
+            .summary_md
+            .as_deref()
+            .is_some_and(|md| md.contains(vx_providers::think::NO_WRITE_UP_HEADING));
     let local_only = meeting.status == MeetingStatus::Completed
         && meeting.drive_folder_url.is_none()
-        && meeting.folder_name.is_some();
-    if meeting.status != MeetingStatus::Failed && !local_only {
+        && meeting.folder_name.is_some()
+        && !needs_write_up;
+    if meeting.status != MeetingStatus::Failed && !local_only && !needs_write_up {
         return Err(ApiError::Conflict("only a failed meeting can be retried"));
     }
-    let (kind, payload, status) = if local_only {
+    let (kind, payload, status) = if needs_write_up {
+        (JobKind::Summarize, "{}".into(), MeetingStatus::Summarizing)
+    } else if local_only {
         // Saved here only: route again now that an account may be connected, then upload.
         let accounts = state.db.list_accounts()?;
         let route = {
@@ -416,9 +444,39 @@ async fn retry_meeting_handler(
     Ok(Json(meeting))
 }
 
-async fn record_start_handler(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
-    let session_id = recording::start_recording(&state).await?;
-    Ok(Json(json!({ "session_id": session_id })).into_response())
+#[derive(serde::Deserialize, Default)]
+struct RecordStart {
+    /// `"think"`: Think out loud (microphone only, written up as ideas and tasks).
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+async fn record_start_handler(
+    State(state): State<Arc<AppState>>,
+    body: axum::body::Bytes,
+) -> ApiResult<Response> {
+    // No body (the tray, older UIs) starts an ordinary recording.
+    let kind = if body.iter().all(u8::is_ascii_whitespace) {
+        None
+    } else {
+        serde_json::from_slice::<RecordStart>(&body)
+            .map_err(|e| VxError::InvalidInput(format!("bad record request: {e}")))?
+            .kind
+    };
+    let session_id = match kind.as_deref() {
+        None | Some("" | "meeting") => recording::start_recording(&state).await?,
+        Some("think") => recording::start_think_out_loud(&state).await?,
+        Some(other) => {
+            return Err(VxError::InvalidInput(format!(
+                "unknown recording kind {other:?}: use \"think\" or leave it out"
+            ))
+            .into());
+        }
+    };
+    Ok(
+        Json(json!({ "session_id": session_id, "kind": kind.unwrap_or_else(|| "meeting".into()) }))
+            .into_response(),
+    )
 }
 
 async fn record_stop_handler(State(state): State<Arc<AppState>>) -> ApiResult<Json<MeetingRecord>> {
@@ -452,11 +510,14 @@ async fn create_pairing_qr_handler(
             .map_err(|_| VxError::Config("config lock poisoned".into()))?;
         pairing::pairing_base_url(&config)?
     };
+    // Over HTTPS the phone uses the web app (installed from Chrome); otherwise the APK.
+    let (name, platform) = if base_url.starts_with("https://") {
+        ("Phone (web app)", "phone")
+    } else {
+        ("Android Companion", "android")
+    };
     Ok(Json(pairing::issue_device_pairing(
-        &state.db,
-        "Android Companion",
-        "android",
-        &base_url,
+        &state.db, name, platform, &base_url,
     )?))
 }
 
@@ -729,7 +790,7 @@ async fn upload_handler(
             .unwrap_or_default();
         let format = upload_format(&ext).ok_or_else(|| {
             VxError::InvalidInput(format!(
-                "unsupported audio file {file_name:?}: upload FLAC, WAV, Ogg/Opus, M4A or MP4"
+                "unsupported audio file {file_name:?}: upload FLAC, WAV, Ogg/Opus, WebM, M4A or MP4"
             ))
         })?;
 
@@ -772,6 +833,19 @@ async fn upload_handler(
         let source = match &caller {
             Caller::LocalOwner => "upload".to_string(),
             Caller::Device(d) => format!("{}:{}", d.platform, d.device_name),
+        };
+        // `X-VX-Kind: think` (the phone app's Think out loud): written up, not noted.
+        let think = headers
+            .get("x-vx-kind")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|k| k.trim().eq_ignore_ascii_case("think"));
+        let source = if think {
+            format!(
+                "{}{source}",
+                vx_providers::transcript_doc::SOURCE_THINK_PREFIX
+            )
+        } else {
+            source
         };
         let stem = Path::new(&file_name)
             .file_stem()
@@ -1172,20 +1246,13 @@ pub(crate) mod tests {
             400
         );
         // Formats Transcribe cannot send are refused up front, not stored and failed later.
-        for name in [
-            "call.mp3",
-            "call.amr",
-            "call.3gp",
-            "call.webm",
-            "call.aac",
-            "noext",
-        ] {
+        for name in ["call.mp3", "call.amr", "call.3gp", "call.aac", "noext"] {
             let (ct, body) = multipart(name, b"ID3audio");
             let (status, text) =
                 send(addr, "POST", "/api/upload", &format!("{auth}{ct}"), &body).await;
             assert_eq!(status, 400, "{name}");
             assert!(
-                text.contains("upload FLAC, WAV, Ogg/Opus, M4A or MP4"),
+                text.contains("upload FLAC, WAV, Ogg/Opus, WebM, M4A or MP4"),
                 "{text}"
             );
         }

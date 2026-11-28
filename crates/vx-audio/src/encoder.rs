@@ -40,9 +40,10 @@ pub fn create_audio_encoder(
         AudioFormat::Wav => Ok(Box::new(WavEncoder::new(path, sample_rate, channels)?)),
         AudioFormat::Flac => Ok(Box::new(FlacEncoder::new(path, sample_rate, channels)?)),
         AudioFormat::OggOpus => Ok(Box::new(OpusEncoder::new(path, sample_rate, channels)?)),
-        AudioFormat::M4a => Err(VxError::Encode(
-            "m4a is an upload format; capture encodes to flac, wav or ogg_opus".into(),
-        )),
+        AudioFormat::M4a | AudioFormat::WebM => Err(VxError::Encode(format!(
+            "{} is an upload format; capture encodes to flac, wav or ogg_opus",
+            format.extension()
+        ))),
     }
 }
 
@@ -110,7 +111,12 @@ pub fn verify_encoded_channels(
         }
         AudioFormat::Flac => verify_flac(File::open(path)?).map_err(bad)?,
         AudioFormat::OggOpus => verify_ogg_opus(File::open(path)?).map_err(bad)?,
-        AudioFormat::M4a => return Err(bad("m4a is not a capture format".into())),
+        AudioFormat::M4a | AudioFormat::WebM => {
+            return Err(bad(format!(
+                "{} is not a capture format",
+                format.extension()
+            )));
+        }
     };
     if channels.is_some_and(|c| c != found_channels) || frames.is_some_and(|f| f != found_frames) {
         return Err(bad(format!(

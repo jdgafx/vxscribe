@@ -59,6 +59,29 @@ pub async fn start_recording(state: &AppState) -> VxResult<Uuid> {
 
 /// Start capture; `title` names the meeting (auto-detection passes the app it saw).
 pub async fn start_recording_titled(state: &AppState, title: Option<String>) -> VxResult<Uuid> {
+    start_capture(state, title, false).await
+}
+
+/// Start a "Think out loud" session: the microphone only (no speaker audio), written up as
+/// ideas, decisions, to-dos and coding tasks when it stops.
+pub async fn start_think_out_loud(state: &AppState) -> VxResult<Uuid> {
+    start_capture(state, None, true).await
+}
+
+/// Whether the desktop recording running now is a think-out-loud session.
+pub async fn active_is_think(state: &AppState) -> bool {
+    let Some(id) = state.capturer.active_session().await else {
+        return false;
+    };
+    state
+        .db
+        .get_meeting(id)
+        .ok()
+        .flatten()
+        .is_some_and(|m| vx_providers::transcript_doc::is_think_out_loud(&m.source))
+}
+
+async fn start_capture(state: &AppState, title: Option<String>, think: bool) -> VxResult<Uuid> {
     let _guard = state.record_lock.lock().await;
     if let Some(active) = state.capturer.active_session().await {
         return Err(VxError::InvalidInput(format!(
@@ -77,14 +100,23 @@ pub async fn start_recording_titled(state: &AppState, title: Option<String>) -> 
             mic_source_override: None,
             monitor_source_override: None,
             auto_detect_speakerphone: config.auto_detect_speakerphone,
+            mic_only: think,
         })
         .await?;
 
     let now = Utc::now();
+    let (default_title, source) = if think {
+        (
+            vx_providers::transcript_doc::THINK_OUT_LOUD,
+            vx_providers::transcript_doc::SOURCE_DESKTOP_THINK,
+        )
+    } else {
+        ("Recording", "desktop")
+    };
     let mut meeting = new_meeting(
         session_id,
-        title.unwrap_or_else(|| format!("Recording {}", now.format("%Y-%m-%d %H:%M UTC"))),
-        "desktop".into(),
+        title.unwrap_or_else(|| format!("{default_title} {}", now.format("%Y-%m-%d %H:%M UTC"))),
+        source.into(),
         config.default_profile,
         now,
     );
@@ -165,11 +197,15 @@ fn finish_capture(
 /// Encode whatever PCM the capturer staged for `session_id` (crash or failed stop).
 async fn recover_session(state: &AppState, session_id: Uuid) -> VxResult<Option<CaptureArtifact>> {
     let config = config_snapshot(state)?;
-    let format = state
-        .db
-        .get_meeting(session_id)?
+    let row = state.db.get_meeting(session_id)?;
+    let format = row
+        .as_ref()
         .and_then(|m| m.audio_format)
         .unwrap_or(config.default_audio_format);
+    // A think-out-loud session stays microphone-only after a crash too.
+    let mic_only = row
+        .as_ref()
+        .is_some_and(|m| vx_providers::transcript_doc::is_think_out_loud(&m.source));
     let dir = state.paths.recordings_dir.clone();
     tokio::task::spawn_blocking(move || {
         vx_audio::capture::recover_partial_capture(
@@ -177,6 +213,7 @@ async fn recover_session(state: &AppState, session_id: Uuid) -> VxResult<Option<
             session_id,
             format,
             config.auto_detect_speakerphone,
+            mic_only,
         )
     })
     .await

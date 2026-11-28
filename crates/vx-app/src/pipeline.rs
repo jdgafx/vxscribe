@@ -292,7 +292,13 @@ impl Pipeline {
             serde_json::from_str::<TranscribePayload>(&job.payload_json).unwrap_or_default();
         let layout = payload.layout.unwrap_or(ChannelLayout::MonoExternal);
         self.save(&mut meeting, MeetingStatus::Transcribing)?;
-        let calendar_event = self.calendar_event(&meeting).await;
+        // Thinking out loud is not a meeting: a calendar block at that hour must not rename it
+        // or add invitees.
+        let calendar_event = if is_think_out_loud(&meeting.source) {
+            None
+        } else {
+            self.calendar_event(&meeting).await
+        };
         if let Some(event) = &calendar_event {
             tracing::info!(meeting_id = %meeting.id, event_id = %event.external_id, "matched calendar event");
         }
@@ -351,6 +357,11 @@ impl Pipeline {
         if transcript.full_text.trim().is_empty() {
             return Err(VxError::Refused(vx_providers::stt::NO_SPEECH.into()));
         }
+        if is_think_out_loud(&meeting.source) {
+            return self
+                .summarize_think(meeting, transcript, transcript_json)
+                .await;
+        }
         let calendar_event = serde_json::from_str::<SummarizePayload>(&job.payload_json)
             .unwrap_or_default()
             .calendar_event;
@@ -402,6 +413,107 @@ impl Pipeline {
                 .audio_format
                 .ok_or_else(|| VxError::InvalidInput("meeting has no audio format".into()))?,
         };
+        meeting.title = notes.title;
+        meeting.summary_md = Some(notes.markdown_body);
+        self.file_and_route(meeting, bundle, route, &accounts).await
+    }
+
+    /// A think-out-loud session: an organized write-up (title, summary, ideas by topic,
+    /// decisions, to-dos, open questions, coding tasks) instead of meeting notes. With no notes
+    /// model available, the transcript is filed alone with a note saying so.
+    async fn summarize_think(
+        &self,
+        mut meeting: MeetingRecord,
+        transcript: Transcript,
+        transcript_json: String,
+    ) -> VxResult<()> {
+        use vx_providers::think;
+        let host_name = self.state.config.read().unwrap().host_name.clone();
+        let label = vx_providers::transcript_doc::source_label(&meeting.source);
+        let duration_sec = meeting
+            .duration_ms
+            .map(|ms| ms as f64 / 1000.0)
+            .unwrap_or(transcript.duration_sec);
+        let ctx = think::ThinkContext {
+            host_name: host_name.as_deref(),
+            started_at: meeting
+                .started_at
+                .with_timezone(&chrono::Local)
+                .fixed_offset(),
+            duration_sec,
+            source: label,
+        };
+        let prompt = think_prompt(&self.state.paths);
+        let (title, topic, summary_md) = match think::generate(
+            &*self.llm(),
+            &transcript,
+            &prompt,
+            &ctx,
+        )
+        .await
+        {
+            Ok(w) => {
+                tracing::info!(meeting_id = %meeting.id, provider = w.provider.as_str(), model = %w.model_id, "think-out-loud write-up generated");
+                (w.title, w.folder_topic, w.markdown)
+            }
+            Err(err) => match no_notes_model(&err) {
+                Some(why) => {
+                    tracing::warn!(meeting_id = %meeting.id, %why, "no notes model; filing the think-out-loud transcript without a write-up");
+                    let title = format!(
+                        "{} {}",
+                        vx_providers::transcript_doc::THINK_OUT_LOUD,
+                        ctx.started_at.format("%Y-%m-%d %H:%M")
+                    );
+                    let md = think::transcript_only(&title, &ctx, &why);
+                    (title.clone(), title, md)
+                }
+                None => return Err(err),
+            },
+        };
+        let accounts = self.state.db.list_accounts()?;
+        let route = {
+            let c = self.state.config.read().unwrap();
+            vx_cloud::AccountRouter::new(c.work_domains.clone(), c.default_profile)
+        }
+        .resolve(&accounts, None, meeting.target_account_id);
+        let bundle = PublishBundle {
+            meeting_id: meeting.id,
+            account_id: Uuid::nil(),
+            folder_name: meeting.folder_name.clone().unwrap_or_else(|| {
+                vx_providers::notes::safe_folder_name(&meeting.started_at, &topic)
+            }),
+            summary_md: summary_md.clone(),
+            transcript_md: transcript_markdown(
+                &meeting,
+                &transcript,
+                &title,
+                host_name.as_deref(),
+                &[],
+                None,
+            ),
+            transcript_json,
+            recording_path: meeting
+                .audio_path
+                .clone()
+                .ok_or_else(|| VxError::InvalidInput("meeting has no audio file".into()))?,
+            recording_format: meeting
+                .audio_format
+                .ok_or_else(|| VxError::InvalidInput("meeting has no audio format".into()))?,
+        };
+        meeting.title = title;
+        meeting.summary_md = Some(summary_md);
+        self.file_and_route(meeting, bundle, route, &accounts).await
+    }
+
+    /// Write the local meeting folder, then queue the Drive upload to the routed account (or
+    /// complete here when no account takes it).
+    async fn file_and_route(
+        &self,
+        mut meeting: MeetingRecord,
+        bundle: PublishBundle,
+        route: vx_cloud::RouteDecision,
+        accounts: &[vx_core::ConnectedAccount],
+    ) -> VxResult<()> {
         let root = self.meetings_root();
         let dir = tokio::task::spawn_blocking(move || {
             vx_cloud::write_local_meeting_folder(&root, &bundle)
@@ -409,15 +521,13 @@ impl Pipeline {
         .await
         .map_err(|e| VxError::Io(std::io::Error::other(e)))??;
         tracing::info!(meeting_id = %meeting.id, folder = %dir.display(), "meeting folder written");
-        meeting.title = notes.title;
         meeting.folder_name = dir.file_name().map(|n| n.to_string_lossy().into_owned());
-        meeting.summary_md = Some(notes.markdown_body);
         meeting.ended_at.get_or_insert_with(Utc::now);
         meeting.profile = route.profile;
         meeting.target_account_id = route.target_account_id;
         if meeting.target_account_id.is_none() {
             // Completed, but the message says it stayed here and how to upload it.
-            meeting.error_message = Some(local_only_reason(&accounts).into());
+            meeting.error_message = Some(local_only_reason(accounts).into());
             return self.save(&mut meeting, MeetingStatus::Completed);
         }
         meeting.error_message = None;
@@ -472,6 +582,34 @@ impl Pipeline {
         meeting.drive_folder_url = Some(links.folder_url);
         meeting.error_message = None;
         self.save(&mut meeting, MeetingStatus::Completed)
+    }
+}
+
+fn is_think_out_loud(source: &str) -> bool {
+    vx_providers::transcript_doc::is_think_out_loud(source)
+}
+
+/// The think-out-loud write-up prompt: `<config>/prompts/think-out-loud.md` when it exists (tune
+/// it there without a rebuild), else the built-in `crates/vx-providers/prompts/think-out-loud.md`.
+pub fn think_prompt(paths: &vx_core::XdgPaths) -> String {
+    let custom = paths.config_dir.join("prompts").join("think-out-loud.md");
+    match std::fs::read_to_string(&custom) {
+        Ok(text) if !text.trim().is_empty() => text,
+        _ => vx_providers::think::BUILTIN_PROMPT.to_owned(),
+    }
+}
+
+/// Why no notes model can be used at all (no key saved, no local CLI installed, a vendor with
+/// no chat models), as opposed to one that failed this time and may work on a retry.
+fn no_notes_model(err: &VxError) -> Option<String> {
+    match err {
+        VxError::MissingCredential { provider, detail } => Some(format!(
+            "No write-up was made: no {provider} key is configured for the notes model ({detail})."
+        )),
+        VxError::Config(detail) => Some(format!(
+            "No write-up was made: the notes model is not available ({detail})."
+        )),
+        _ => None,
     }
 }
 
@@ -540,10 +678,20 @@ pub fn render_meeting_transcript(
     format: TranscriptFormat,
 ) -> String {
     use vx_providers::transcript_doc::{DocHeader, render_markdown, render_text, source_label};
-    let names = speaker_map
+    let mut names: std::collections::HashMap<String, String> = speaker_map
         .iter()
         .map(|m| (m.raw_speaker_id.clone(), m.resolved_name.clone()))
         .collect();
+    if is_think_out_loud(&meeting.source) {
+        // One person thinking aloud: a voice diarization split in two is still that person.
+        let me = host_name
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .unwrap_or(vx_providers::transcript_doc::DEFAULT_HOST_NAME);
+        for segment in &transcript.segments {
+            names.insert(segment.speaker_id.clone(), me.to_owned());
+        }
+    }
     let invited: Vec<String> = calendar_event
         .map(|e| {
             e.attendees
@@ -823,6 +971,209 @@ mod tests {
             md.contains("We launch the receptionist on Tuesday."),
             "{md}"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Answers think-out-loud write-up requests (and checks it was sent the think prompt).
+    struct ThinkLlm;
+
+    #[async_trait]
+    impl LlmProvider for ThinkLlm {
+        fn vendor(&self) -> ProviderVendor {
+            ProviderVendor::OpenRouter
+        }
+        fn default_model(&self) -> &str {
+            "fake"
+        }
+        async fn complete(&self, request: LlmRequest) -> VxResult<LlmResponse> {
+            assert!(
+                request.messages[0].content.contains("thinking out loud"),
+                "a think session must get the write-up prompt"
+            );
+            Ok(LlmResponse {
+                provider: ProviderVendor::OpenRouter,
+                model_id: "fake".into(),
+                content: serde_json::json!({
+                    "title": "Receptionist launch plan",
+                    "folder_name": "Receptionist launch plan",
+                    "summary": "Thinking through the receptionist launch.",
+                    "topics": [{"topic": "Launch", "ideas": ["Launch on Tuesday"]}],
+                    "decisions": ["Launch Tuesday"],
+                    "todos": ["Tell the team"],
+                    "open_questions": [],
+                    "coding_tasks": [{"task": "Ship the receptionist", "project": "receptionist"}],
+                    "quotes": []
+                })
+                .to_string(),
+                input_tokens: None,
+                output_tokens: None,
+            })
+        }
+        async fn generate_meeting_notes(
+            &self,
+            _: &Transcript,
+            _: Option<&CalendarEvent>,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> VxResult<MeetingNotes> {
+            panic!("a think session must not get meeting notes")
+        }
+    }
+
+    /// No notes model at all: no key saved.
+    struct NoKeyLlm;
+
+    #[async_trait]
+    impl LlmProvider for NoKeyLlm {
+        fn vendor(&self) -> ProviderVendor {
+            ProviderVendor::OpenRouter
+        }
+        fn default_model(&self) -> &str {
+            "fake"
+        }
+        async fn complete(&self, _: LlmRequest) -> VxResult<LlmResponse> {
+            Err(VxError::MissingCredential {
+                provider: "openrouter".into(),
+                detail: "API key is not configured".into(),
+            })
+        }
+        async fn generate_meeting_notes(
+            &self,
+            _: &Transcript,
+            _: Option<&CalendarEvent>,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> VxResult<MeetingNotes> {
+            unreachable!()
+        }
+    }
+
+    /// A calendar that must never be asked (thinking out loud is not a meeting).
+    struct NoCalendar;
+
+    #[async_trait]
+    impl CalendarProvider for NoCalendar {
+        async fn list_events(
+            &self,
+            _: &ConnectedAccount,
+            _: chrono::DateTime<Utc>,
+            _: chrono::DateTime<Utc>,
+        ) -> VxResult<Vec<CalendarEvent>> {
+            panic!("a think-out-loud session must not be matched to a calendar event")
+        }
+    }
+
+    #[tokio::test]
+    async fn think_out_loud_records_the_mic_only_and_files_a_write_up() {
+        let (state, root) = test_support::test_state();
+        state.config.write().unwrap().host_name = Some("Chris".into());
+        recording::start_think_out_loud(&state).await.unwrap();
+        assert!(recording::active_is_think(&state).await);
+        let meeting = recording::stop_recording(&state).await.unwrap();
+        assert_eq!(meeting.source, "desktop:think");
+        let audio = meeting.audio_path.clone().unwrap();
+        let (channels, _) =
+            vx_audio::verify_encoded_channels(&audio, meeting.audio_format.unwrap(), None, None)
+                .unwrap();
+        assert_eq!(channels, 1, "microphone only: no speaker-monitor channel");
+        let pipeline = Pipeline {
+            state: state.clone(),
+            stt: Some(Arc::new(FakeStt)),
+            llm: Some(Arc::new(ThinkLlm)),
+            calendar: Some(Arc::new(NoCalendar)),
+            drive: None,
+        };
+        let job = state.db.claim_next_job().unwrap().unwrap();
+        assert!(job.payload_json.contains("mono"), "{}", job.payload_json);
+        pipeline.run_job(job).await.unwrap(); // transcribe
+        assert!(pipeline.run_next().await.unwrap()); // write-up
+        let done = state.db.get_meeting(meeting.id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            MeetingStatus::Completed,
+            "{:?}",
+            done.error_message
+        );
+        assert_eq!(done.title, "Receptionist launch plan");
+        let dir = pipeline.meetings_root().join(done.folder_name.unwrap());
+        let summary = std::fs::read_to_string(dir.join("01_Summary_and_Notes.md")).unwrap();
+        for want in [
+            "# Receptionist launch plan",
+            "**Type:** Think out loud",
+            "## To-dos\n\n- [ ] Tell the team",
+            "- [ ] **receptionist:** Ship the receptionist",
+        ] {
+            assert!(summary.contains(want), "missing {want:?}:\n{summary}");
+        }
+        let transcript = std::fs::read_to_string(dir.join("02_Transcript.md")).unwrap();
+        assert!(
+            transcript.contains("Think out loud (this computer's microphone)"),
+            "{transcript}"
+        );
+        assert!(
+            transcript.contains("] Chris:"),
+            "the one voice is the host: {transcript}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn think_out_loud_with_no_notes_model_files_the_transcript_and_says_why() {
+        let (state, root) = test_support::test_state();
+        recording::start_think_out_loud(&state).await.unwrap();
+        let meeting = recording::stop_recording(&state).await.unwrap();
+        let pipeline = Pipeline {
+            state: state.clone(),
+            stt: Some(Arc::new(FakeStt)),
+            llm: Some(Arc::new(NoKeyLlm)),
+            calendar: Some(Arc::new(NoCalendar)),
+            drive: None,
+        };
+        assert!(pipeline.run_next().await.unwrap());
+        assert!(pipeline.run_next().await.unwrap());
+        assert!(!pipeline.run_next().await.unwrap(), "not parked or retried");
+        let done = state.db.get_meeting(meeting.id).unwrap().unwrap();
+        assert_eq!(done.status, MeetingStatus::Completed);
+        let folder = done.folder_name.clone().unwrap();
+        let dir = pipeline.meetings_root().join(&folder);
+        let summary = std::fs::read_to_string(dir.join("01_Summary_and_Notes.md")).unwrap();
+        assert!(summary.contains("## No write-up"), "{summary}");
+        assert!(
+            summary.contains("no openrouter key is configured"),
+            "{summary}"
+        );
+        assert!(dir.join("02_Transcript.md").is_file());
+
+        // A key is set later: Retry writes it up in the same folder.
+        let _ = crate::server::retry_for_test(&state, done.id)
+            .await
+            .unwrap();
+        let pipeline = Pipeline {
+            llm: Some(Arc::new(ThinkLlm)),
+            ..pipeline
+        };
+        assert!(pipeline.run_next().await.unwrap());
+        let again = state.db.get_meeting(meeting.id).unwrap().unwrap();
+        assert_eq!(again.folder_name.as_deref(), Some(folder.as_str()));
+        let summary = std::fs::read_to_string(dir.join("01_Summary_and_Notes.md")).unwrap();
+        assert!(
+            summary.contains("## Decisions\n\n- Launch Tuesday"),
+            "{summary}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_think_prompt_can_be_tuned_in_the_config_folder() {
+        let (state, root) = test_support::test_state();
+        assert_eq!(
+            think_prompt(&state.paths),
+            vx_providers::think::BUILTIN_PROMPT
+        );
+        let dir = state.paths.config_dir.join("prompts");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("think-out-loud.md"), "Custom prompt for {host}.").unwrap();
+        assert_eq!(think_prompt(&state.paths), "Custom prompt for {host}.");
         let _ = std::fs::remove_dir_all(root);
     }
 

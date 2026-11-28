@@ -451,6 +451,7 @@ fn openrouter_stt_request_body(
         AudioFormat::Wav => "wav",
         AudioFormat::OggOpus => "ogg",
         AudioFormat::M4a => "m4a",
+        AudioFormat::WebM => "webm",
     };
     json!({
         "model": model,
