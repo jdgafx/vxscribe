@@ -424,7 +424,7 @@ const run = {
       await finalized(rec.id, (ABANDON_SECS + 40) * 1000);
       check(`the daemon saves the meeting by itself (after ${ABANDON_SECS} s without audio)`, true, `${((Date.now() - t0) / 1000).toFixed(1)} s after the crash`);
       const left = realServerStreams(b.profile);
-      check('no capture stream is left open on any audio server by the crashed recorder', left.length === 0);
+      check('the crashed recorder holds no stream on the real audio server', left.length === 0);
       await verifyMeeting(rec.id, { lines: [0, 1], minSec: 17, maxSec: 23, name: 'extcrash' });
     } finally {
       await b.ctx.close().catch(() => {});
