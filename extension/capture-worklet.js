@@ -8,9 +8,18 @@ class VxCapture extends AudioWorkletProcessor {
     this.block = block;
     this.buf = Array.from({ length: channels }, () => new Float32Array(block));
     this.fill = 0;
+    // Stop: hand over the part-filled block too (up to 100 ms, the end of the last word), then nothing more.
+    this.port.onmessage = ({ data }) => {
+      if (data?.type !== 'flush') return;
+      const out = this.buf.map((b) => b.slice(0, this.fill));
+      this.port.postMessage({ channels: out, flushed: true }, out.map((b) => b.buffer));
+      this.fill = 0;
+      this.flushed = true;
+    };
   }
 
   process(inputs) {
+    if (this.flushed) return false;
     const input = inputs[0] || [];
     const n = input[0] ? input[0].length : 128;
     let offset = 0;

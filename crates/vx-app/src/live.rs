@@ -639,6 +639,7 @@ async fn stream_once(
         channels: s.mode.channels(),
         sample_rate: LIVE_SAMPLE_RATE,
         keyterms: &[],
+        no_delay: s.mode == LiveMode::Dictation,
     });
     let mut request = url
         .into_client_request()
