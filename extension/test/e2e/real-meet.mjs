@@ -1,12 +1,14 @@
 // A REAL Google Meet, recorded with VX Scribe, end to end (opt-in; needs a signed-in Google
 // session to host the meeting):
-//   - host: headless Chromium with the Google cookies read (read-only, over CDP) from a signed-in
-//     Chrome profile (MEET_CDP, default http://127.0.0.1:9223). Nothing is opened in that Chrome.
-//     The host creates the meeting (meet.google.com/new), joins muted and admits the guests.
-//   - two voice agents ("Dana", "Lee"): headless Chromium guests, each with its own private
-//     microphone fed a TTS track of the script (make-real-meet-audio.sh).
-//   - the recorder: headless Chromium with the VX Scribe extension, a guest whose private
-//     microphone speaks "my" lines; it records with "Record this tab + my mic" (tab capture, with
+//   - every participant is a headless Chromium signed in with the Google cookies read (read-only,
+//     over CDP) from a signed-in Chrome profile (MEET_CDP, default http://127.0.0.1:9223); nothing
+//     is opened in that Chrome. Meet refuses anonymous guests from automated browsers ("You can't
+//     join this video call", headless or not), so the voice agents join the same account's
+//     meeting with "Join here too", as a second device would.
+//   - voice agent "Dana" creates the meeting (meet.google.com/new); voice agent "Lee" joins; each
+//     has its own private microphone fed a TTS track of the script (make-real-meet-audio.sh).
+//   - the recorder: headless Chromium with the VX Scribe extension, whose private microphone
+//     speaks "my" lines; it records with "Record this tab + my mic" (tab capture, with
 //     --allowlisted-extension-id instead of a toolbar click), through this checkout's daemon to
 //     Deepgram, then the prerecorded pass and the meeting notes.
 //   - afterwards the host ends the call for everyone. meet.google.com/new makes no calendar event.
@@ -14,6 +16,11 @@
 // own private source (PULSE_SOURCE), and nothing reaches or changes the real audio devices.
 //
 //   test/e2e/private-audio.sh node test/e2e/real-meet.mjs
+//
+// KNOWN LIMIT (2026-11-28): reusing a desktop Chrome's Google cookies in other browsers gets the
+// copied session signed out by Google after a few runs (cookie theft protection), and Meet
+// refuses anonymous guests from automated browsers. Run it rarely, or with a dedicated test
+// Google account signed in to its own CDP profile.
 
 import { createRequire } from 'node:module';
 import { execFileSync, spawn } from 'node:child_process';
@@ -53,7 +60,7 @@ if (!PULSE || process.env.PULSE_SERVER !== PULSE) {
 const PA = (...args) => execFileSync('pactl', args, { env: { ...process.env, PULSE_SERVER: PULSE }, encoding: 'utf8' });
 
 // ---- private microphones, one per participant ----
-for (const who of ['host', 'me', 'dana', 'lee']) {
+for (const who of ['me', 'dana', 'lee']) {
   PA('load-module', 'module-null-sink', `sink_name=${who}feed`, `sink_properties=device.description=${who}feed`);
   PA('load-module', 'module-remap-source', `master=${who}feed.monitor`, `source_name=${who}mic`, `source_properties=device.description=${who}mic`);
 }
@@ -103,6 +110,7 @@ async function launch(who, { storageState, extension = false } = {}) {
       args: [...args, `--disable-extensions-except=${dist}`, `--load-extension=${dist}`, `--allowlisted-extension-id=${EXT_ID}`],
     });
     ctx.profile = profile;
+    if (storageState) await ctx.addCookies(JSON.parse(readFileSync(storageState, 'utf8')).cookies);
   } else {
     const b = await chromium.launch({ channel: 'chromium', headless: true, ignoreDefaultArgs: ['--mute-audio'], env: envFor(who), args });
     ctx = await b.newContext({ userAgent: UA, storageState, permissions: ['microphone'], viewport: { width: 1280, height: 800 } });
@@ -121,31 +129,26 @@ async function shot(page, name) {
   await page.screenshot({ path: join(work, `${name}.png`) }).catch(() => {});
 }
 
-/** A guest asks to join with a name; the host admits; resolves once the guest is in the call. */
-async function guestJoin(ctx, who, name, url, host) {
+/** Another session of the same account joins with "Join here too"; resolves once in the call. */
+async function joinToo(ctx, who, url) {
   const page = await ctx.newPage();
   await page.goto(url);
-  const nameBox = page.getByRole('textbox', { name: /your name/i });
-  await nameBox.waitFor({ timeout: 45000 }).catch(async (err) => {
+  const inCall = button(page, /leave call/i);
+  const too = page.getByText(/^join here too$/i).first();
+  const more = button(page, /other ways to join/i);
+  await too.or(more).first().waitFor({ timeout: 45000 }).catch(async (err) => {
     await shot(page, `${who}-prejoin`);
-    throw new Error(`${who}: no name box on the pre-join page (${(await page.textContent('body')).slice(0, 200)}): ${err.message}`);
+    throw new Error(`${who}: no join choice (${(await page.textContent('body')).slice(0, 200)}): ${err.message}`);
   });
-  await nameBox.fill(name);
   await dismissTips(page);
-  await button(page, /ask to join|join now/i).click();
-  const deadline = Date.now() + 90000;
-  while (Date.now() < deadline) {
-    if (await button(page, /leave call/i).isVisible().catch(() => false)) {
-      await dismissTips(page);
-      return page;
-    }
-    // The host's "Someone wants to join" prompt: Admit (or View all, then Admit).
-    for (const re of [/^admit$/i, /^admit all$/i, /^view all$/i, /^admit\b/i]) await button(host, re).click({ timeout: 1000 }).catch(() => {});
-    await sleep(1500);
-  }
-  await shot(page, `${who}-waiting`);
-  await shot(host, `host-admit-${who}`);
-  throw new Error(`${who} was not admitted within 90 s`);
+  if (!(await too.isVisible())) await more.click();
+  await too.click();
+  await inCall.waitFor({ timeout: 60000 }).catch(async (err) => {
+    await shot(page, `${who}-joining`);
+    throw new Error(`${who} did not get into the call: ${err.message}`);
+  });
+  await dismissTips(page);
+  return page;
 }
 
 function play(who) {
@@ -170,31 +173,29 @@ async function main() {
   await fetch(`http://127.0.0.1:${PORT}/api/settings`, { method: 'POST', headers: { Authorization: `Bearer ${daemon.token}`, 'content-type': 'application/json' }, body: JSON.stringify({ host_name: 'Chris' }) });
 
   // 1. The host makes the meeting and joins, muted.
-  const hostCtx = await launch('host', { storageState: await hostState() });
+  const state = await hostState();
+  const hostCtx = await launch('dana', { storageState: state });
   const host = await hostCtx.newPage();
   await host.goto('https://meet.google.com/new');
   // meet.google.com/new either shows a pre-join page or puts the host straight into the call.
   const inCall = button(host, /leave call/i);
   const joinButton = button(host, /^(join now|start now|join)$/i);
-  await inCall.or(joinButton).waitFor({ timeout: 60000 }).catch(async (e) => {
+  await inCall.or(joinButton).first().waitFor({ timeout: 60000 }).catch(async (e) => {
     await shot(host, 'host-prejoin');
     throw new Error(`host: neither a join button nor the call at ${host.url()}: ${e.message}`);
   });
   if (!(await inCall.isVisible())) await joinButton.click();
   await inCall.waitFor({ timeout: 60000 });
   await dismissTips(host);
-  await button(host, /turn off microphone/i).click({ timeout: 3000 }).catch(() => {}); // the host stays silent
   const url = host.url().split('?')[0];
-  check('a real Google Meet is created and the host is in it', /meet\.google\.com\/[a-z]{3}-[a-z]{4}-[a-z]{3}/.test(url), url);
+  check('a real Google Meet is created; voice agent Dana is in it', /meet\.google\.com\/[a-z]{3}-[a-z]{4}-[a-z]{3}/.test(url), url);
 
-  // 2. The two voice agents and the recorder join as guests; the host admits them.
-  const danaCtx = await launch('dana');
-  const leeCtx = await launch('lee');
-  const recCtx = await launch('me', { extension: true });
-  await guestJoin(danaCtx, 'dana', 'Dana (voice agent)', url, host);
-  await guestJoin(leeCtx, 'lee', 'Lee (voice agent)', url, host);
-  const meet = await guestJoin(recCtx, 'me', 'VX Scribe test recorder', url, host);
-  check('both voice agents and the recorder were admitted', true);
+  // 2. Voice agent Lee and the recorder join too.
+  const leeCtx = await launch('lee', { storageState: state });
+  const recCtx = await launch('me', { extension: true, storageState: state });
+  await joinToo(leeCtx, 'lee', url);
+  const meet = await joinToo(recCtx, 'me', url);
+  check('voice agent Lee and the VX Scribe recorder are in the call', true);
 
   // 3. Record this tab + my mic, from the extension (as the popup's first button does).
   const sw = recCtx.serviceWorkers().find((w) => w.url().includes(EXT_ID)) || (await recCtx.waitForEvent('serviceworker', { timeout: 15000 }));
@@ -223,7 +224,7 @@ async function main() {
   check('Stop is accepted', stop?.ok, JSON.stringify(stop));
 
   // 5. End the meeting for everyone.
-  for (const ctx of [danaCtx, leeCtx, recCtx]) for (const p of ctx.pages()) if (p.url().includes('meet.google.com')) await button(p, /leave call/i).click({ timeout: 3000 }).catch(() => {});
+  for (const ctx of [leeCtx, recCtx]) for (const p of ctx.pages()) if (p.url().includes('meet.google.com')) await button(p, /leave call/i).click({ timeout: 3000 }).catch(() => {});
   await button(host, /leave call/i).click({ timeout: 5000 }).catch(() => {});
   const ended = await button(host, /end the call|end call for everyone|end for everyone/i).click({ timeout: 8000 }).then(() => true).catch(() => false);
   check('the host ended the call (meet.google.com/new creates no calendar event to delete)', ended || /left the meeting|you left/i.test(await host.textContent('body').catch(() => '')));
@@ -271,6 +272,7 @@ main()
       await ctx.browserHandle?.close().catch(() => {});
     }
     rmSync(join(work, 'host-state.json'), { force: true }); // the copied Google cookies
+    for (const ctx of browsers) if (ctx.profile) rmSync(ctx.profile, { recursive: true, force: true });
     await daemon.stop();
     writeFileSync(join(work, 'real-meet-results.json'), JSON.stringify(results, null, 2));
     const failed = results.filter((c) => !c.ok);

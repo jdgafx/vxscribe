@@ -344,7 +344,9 @@ const run = {
     await stopHere(page);
     const saved = await recOf(page, rec.id);
     const expect = LONG_MIN * 60;
-    check(`a ${LONG_MIN}-minute recording, offline the whole time, is kept second by second`, saved.state === 'queued' && saved.chunks >= expect - 5, `${saved.chunks} chunks for ${expect} s, ${(saved.bytes / 1e6).toFixed(1)} MB`);
+    // MediaRecorder's 1 s timeslice is a minimum, so there are a few chunks fewer than seconds;
+    // the decoded length of the uploaded file below is what proves nothing was lost.
+    check(`a ${LONG_MIN}-minute recording, offline the whole time, is kept on the phone as it goes`, saved.state === 'queued' && saved.chunks >= expect * 0.95, `${saved.chunks} chunks for ${expect} s, ${(saved.bytes / 1e6).toFixed(1)} MB`);
     await ctx.setOffline(false);
     desktopReachable = true;
     await page.evaluate(() => VxRecorder.sync());
@@ -355,6 +357,9 @@ const run = {
     const mt = await settled(up.meetingId, 900000);
     const txt = await (await daemon.api(`/api/meetings/${mt.id}/transcript?format=txt`)).text();
     const hits = (txt.match(/irrigation/gi) || []).length;
+    const time = (execFileSync('bash', ['-c', 'ffmpeg -hide_banner -i "$1" -f null - 2>&1 | grep -o "time=[0-9:.]*" | tail -1', '_', mt.audio_path]).toString().match(/time=(\d+):(\d+):([\d.]+)/) || []).slice(1).map(Number);
+    const sec = time.length ? time[0] * 3600 + time[1] * 60 + time[2] : 0;
+    check('the uploaded file decodes to the full length (no second lost)', sec >= expect - 2, `${sec.toFixed(1)} s decoded for ${expect} s recorded`);
     check('the long recording is transcribed end to end', mt.duration_ms / 1000 >= expect - 10 && hits >= LONG_MIN * 3, `${(mt.duration_ms / 1000).toFixed(0)} s, "irrigation" heard ${hits} times`);
   },
 };
