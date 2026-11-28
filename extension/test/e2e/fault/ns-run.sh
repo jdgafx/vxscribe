@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # ns-run.sh netdrop|netstall|offlinestop|diskfull [WORK_ROOT] — run faults.mjs in a private user+mount+net namespace.
+# offlinestop must stay offline through Stop: FAULT_AT=300 FAULT_FRAMES=1000 ./ns-run.sh offlinestop (the defaults restore the
+# network at frame 180, before Stop, so the live transcript finishes and the case is not exercised).
 # Inside: only loopback; api.deepgram.com -> 127.0.0.1 (bind-mounted hosts file); 127.0.0.1:443 is bridged over a
 # unix socket to a socat outside that connects to the real api.deepgram.com:443 (TLS stays end to end).
 # netdrop: the outside bridge is killed while the flag file net.off exists (live connection cut, reconnects refused).
