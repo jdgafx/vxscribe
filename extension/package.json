@@ -1,0 +1,12 @@
+{
+  "name": "vxscribe-extension",
+  "private": true,
+  "type": "module",
+  "description": "VX Scribe Chrome extension (Manifest V3): mic + meeting-tab capture, streamed through the local vxscribe daemon to Deepgram Nova-3.",
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "build": "node scripts/build.mjs",
+    "e2e": "node test/e2e/run.mjs",
+    "e2e:mic": "node test/e2e/mic-release.mjs"
+  }
+}

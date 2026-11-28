@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><!-- VXScribe mark, idle: dark tile, short voice bars resting on a writing line -->
+<rect x="3" y="3" width="58" height="58" rx="14" fill="#0f172a" stroke="#38bdf8" stroke-width="5"/>
+<g stroke="#38bdf8" stroke-width="9" stroke-linecap="round" fill="none"><path d="M18 30v8M32 24v14M46 33v5"/></g>
+<path d="M13 48h38" stroke="#e2e8f0" stroke-width="5" stroke-linecap="round"/>
+</svg>

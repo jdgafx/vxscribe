@@ -1,0 +1,69 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/vx-core",
+    "crates/vx-audio",
+    "crates/vx-providers",
+    "crates/vx-cloud",
+    "crates/vx-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Chris Gentile"]
+
+[workspace.dependencies]
+vx-core = { path = "crates/vx-core" }
+vx-audio = { path = "crates/vx-audio" }
+vx-providers = { path = "crates/vx-providers" }
+vx-cloud = { path = "crates/vx-cloud" }
+
+# Async & concurrency
+tokio = { version = "1.45", features = ["full"] }
+async-trait = "0.1.89"
+futures-util = "0.3.31"
+
+# Serialization & data
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.140"
+chrono = { version = "0.4.41", features = ["serde"] }
+uuid = { version = "1.17", features = ["v4", "serde"] }
+url = { version = "2.5", features = ["serde"] }
+
+# Error handling & logging
+thiserror = "2.0.12"
+tracing = "0.1.41"
+tracing-subscriber = { version = "0.3.19", features = ["env-filter", "fmt"] }
+
+# Crypto, auth & encoding
+base64 = "0.22.1"
+sha2 = "0.10.9"
+rand = "0.9.1"
+
+# Storage (100% bundled SQLite, zero external libs)
+rusqlite = { version = "0.34.0", features = ["bundled", "chrono"] }
+
+# HTTP client (pure-Rust rustls TLS, zero OpenSSL/curl)
+reqwest = { version = "0.12.22", default-features = false, features = ["rustls-tls", "json", "multipart", "stream", "gzip", "http2"] }
+
+# Native in-process audio & encoding (zero -dev packages, zero parec/ffmpeg)
+libloading = "0.8.8"
+hound = "3.5.1"
+flacenc = { version = "0.5.1", default-features = false, features = ["par"] }
+ogg = "0.9.2"
+
+# Calendar / CalDAV / ICS parsing
+ical = "0.11.0"
+quick-xml = "0.37.5"
+
+# App server, UI embedding, QR pairing, CLI, KDE tray (pure D-Bus zbus)
+axum = { version = "0.8.4", features = ["ws", "multipart"] }
+tower-http = { version = "0.6.6", features = ["cors", "trace"] }
+# debug-embed: debug builds embed ui/ too, so a running binary never serves a newer checkout's files.
+rust-embed = { version = "8.7.2", features = ["debug-embed"] }
+mime_guess = "2.0.5"
+qrcode = "0.14.1"
+ksni = { version = "0.3.7", default-features = false, features = ["tokio"] }
+clap = { version = "4.5.40", features = ["derive"] }

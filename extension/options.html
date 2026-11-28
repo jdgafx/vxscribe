@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>VX Scribe options</title>
+<link rel="stylesheet" href="styles.css">
+<body>
+<div class="page">
+  <h1><img src="icons/icon32.png" alt=""> VX Scribe options</h1>
+
+  <h2>Daemon</h2>
+  <div class="card stack">
+    <p class="small">Audio goes to the VX Scribe daemon on this computer, which holds the Deepgram key and streams to Deepgram. The extension never stores the Deepgram key.</p>
+    <p id="pair-status" class="small"></p>
+    <button id="pair" class="primary">Pair automatically</button>
+    <p class="small muted">Needs <code>vxscribe install-extension-host</code> run once. Or paste the owner token from <code>~/.config/universal-vxscribe/owner_token</code>:</p>
+    <label>URL <input type="text" id="url"></label>
+    <label>Token <input type="password" id="token" autocomplete="off"></label>
+    <button id="save-token">Save token</button>
+    <p id="pair-result" class="small"></p>
+  </div>
+
+  <h2>Noise filter</h2>
+  <div class="card stack">
+    <p class="small">The microphone always uses the browser's echo cancellation, noise suppression and automatic gain. The speech gate also silences everything between words that is not a voice.</p>
+    <label><input type="checkbox" id="gate-mic"> Speech gate on my microphone</label>
+    <label><input type="checkbox" id="gate-tab"> Speech gate on the meeting tab</label>
+    <p id="gate-result" class="small"></p>
+  </div>
+
+  <h2>Microphone</h2>
+  <div class="card stack">
+    <p id="mic-status" class="small"></p>
+    <button id="mic">Allow microphone</button>
+  </div>
+</div>
+<script type="module" src="options.js"></script>
+</body>
+</html>

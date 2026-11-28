@@ -1,0 +1,119 @@
+# Universal VXScribe — Architecture & Parallel Worker Contract
+
+## Core Architectural Mandates
+1. **100% Truly Bundled / Zero External Runtime Dependencies**
+   - Single Rust binary (`vxscribe`) with embedded SQLite (`rusqlite` bundled), pure-Rust TLS (`reqwest` + `rustls-tls`), pure-D-Bus KDE StatusNotifierItem tray (`ksni` over `zbus`), and compile-time embedded web UI (`rust-embed`).
+   - **Zero runtime calls** to `rclone`, `gws`, `ffmpeg`, `parec`, `pactl`, `claude` CLI, or Docker.
+   - **Native In-Process Audio & Encoding (Zero `-dev` Packages Needed):**
+     - Passive read-only PipeWire/PulseAudio capture via runtime `dlopen` (`libloading`) of `libpulse-simple.so.0` and `libpulse.so.0` (`PA_STREAM_RECORD` only). Never creates virtual sinks, never loads modules, never modifies card profiles or defaults — so it coexists with any audio-routing guard the desktop runs.
+     - In-process pure-Rust FLAC (`flacenc`) and WAV (`hound`) encoders, plus Ogg/Opus (`ogg` container + optional runtime `dlopen` of `libopus.so.0`).
+2. **100% Platform-Independent & Botless**
+   - Never joins or requests admission to any call. Works across Chrome (Meet/Zoom/Teams/Webex), Zoom, Teams, Discord, Slack, speakerphone/Bluetooth HFP/A2DP, and Android phone companion.
+3. **Deepgram Credits Default + Pluggable STT/TTS/LLM + Live "Refresh to Newest"**
+   - Default STT: Deepgram `nova-3`.
+   - **`Ctrl+G` Deepgram Key Auto-Discovery:** Other local tools commonly read `DEEPGRAM_API_KEY` from the environment (exported in `~/.profile` or `~/.bashrc`). `vx_core::config::SecretStore::resolve_provider_key` and `vx_core::discover_deepgram_api_key` check:
+     1. Chmod-600 VXscribe secret store (`$XDG_CONFIG_HOME/universal-vxscribe/secrets.json`)
+     2. Process environment variable `DEEPGRAM_API_KEY`
+     3. Safe read-only parser (no shell execution, never prints values) of `~/.profile`, `~/.bashrc`, and `~/.config/environment.d/*.conf` so `systemd --user` services also discover the key automatically.
+   - Live model catalog refresh (`ModelCatalogRefresher`) queries live `/models` endpoints (Deepgram, OpenRouter, OpenAI, Groq, Gemini), auto-selects newest recommended STT/TTS/LLM models, and caches them in SQLite.
+4. **Exact Same App on Android (Private Sideloaded APK + Instant PWA)**
+   - Shared `ui/` embedded into `vxscribe` AND packaged into `android/` APK built reproducibly via `android/Dockerfile`, served at `/download/vxscribe.apk`.
+   - Phone pairs ONCE via QR code (`vxscribe://pair?data=...`) over private Tailscale/LAN with a permanent 256-bit bearer token (stored SHA-256 hashed in SQLite). Android holds ZERO cloud OAuth tokens and never re-signs in.
+
+---
+
+## Workspace Layout & Zero-Overlap Worker Boundaries
+
+`crates/vx-core` is the **stable shared interface contract** established in Stage 0. Stage 1 workers **must not edit `crates/vx-core` or root `Cargo.toml`** unless coordinated sequentially, guaranteeing zero merge conflicts across all 4 parallel worktrees.
+
+| Worker | Owned Paths (Exclusive) | Responsibilities |
+| --- | --- | --- |
+| **Stage 0 (Contract)** | `Cargo.toml`, `ARCHITECTURE.md`, `crates/vx-core/**` | Domain types, fail-closed `VxError`, XDG config + chmod-600 `SecretStore`, `Ctrl+G` Deepgram key discovery, bundled SQLite schema + crash-safe job queue, and all async trait contracts. |
+| **Worker 1 (`vx-audio`)** | `crates/vx-audio/**` | Runtime `dlopen` `libpulse.so.0` + `libpulse-simple.so.0` passive capture (`L=Mic`, `R=Speaker Monitor`), speakerphone mono auto-detect, mid-call device-switch resilience, live RMS/peak telemetry, pure-Rust FLAC/WAV + Ogg/Opus (`ogg` + `libopus.so.0`) encoding, and botless meeting detector that only reads the audio server's stream list: one app that both captures a microphone and plays audio is a call (any browser tab or native client); named apps (Zoom, Teams) and, where a DevTools port is open, a meeting tab title add confidence. |
+| **Worker 2 (`vx-providers`)** | `crates/vx-providers/**` | Deepgram Nova-3 default + OpenAI + Groq + AssemblyAI + Gemini + OpenRouter + optional local whisper.cpp STT; Deepgram Aura + OpenAI + ElevenLabs + Gemini + OpenRouter TTS; OpenRouter default + OpenAI + Anthropic + Gemini + optional local CLI hook LLM; live `"Refresh to Newest"` `ModelCatalogRefresher` for all live `/models` APIs; smart creative folder namer, speaker mapping, and structured Markdown notes generator. |
+| **Worker 3 (`vx-cloud`)** | `crates/vx-cloud/**` | Built-in OAuth 2.0 + PKCE localhost callback (any number of Google Workspace/Personal and Microsoft 365 accounts); native Google Drive REST API v3 publisher (`01_Summary_and_Notes.md`, `02_Transcript.md`, `03_Transcript.json`, `04_Recording.*`, `INDEX.md`; scope `drive.file`, so only folders and files VXScribe creates); unified Google Calendar + Gmail invites, Microsoft Graph Calendar + Mail, Apple iCloud CalDAV, and generic ICS feed sync; per-meeting account router (Work vs Personal + 1-click override). |
+| **Worker 4 (`vx-app`, `ui`, `android`)** | `crates/vx-app/**`, `ui/**`, `android/**` | Full `vxscribe` daemon & CLI (`serve`, `doctor`, `install-systemd`), `axum` HTTP + WebSocket server (record/stop, live L/R meters, calendar events, provider settings + `"Refresh to Newest"`, OAuth connect flows, meeting library with Drive links, Android upload endpoint, QR pairing + Bearer auth middleware, `/download/vxscribe.apk`), background SQLite job runner, `ksni` KDE tray controls, responsive desktop + mobile PWA (`ui/`), and Android APK wrapper (`android/` with Foreground Service recorder + `Recordings/Call` & `Voice Recorder` auto-watcher + reproducible Docker build). |
+
+---
+
+## Core Trait Contracts (`crates/vx-core/src/traits.rs`)
+
+- **`AudioCapturer`** (`vx-audio`)
+  - `start(&self, config: CaptureConfig) -> VxResult<()>`
+  - `stop(&self, session_id: Uuid) -> VxResult<CaptureArtifact>`
+  - `active_session(&self) -> Option<Uuid>`
+  - `subscribe_levels(&self) -> broadcast::Receiver<AudioLevels>`
+- **`MeetingDetector`** (`vx-audio`)
+  - `poll_once(&self) -> VxResult<Option<DetectedMeeting>>`
+- **`SttProvider`** (`vx-providers`)
+  - `vendor(&self) -> ProviderVendor`
+  - `default_model(&self) -> &str`
+  - `transcribe(&self, request: SttRequest) -> VxResult<Transcript>`
+- **`LlmProvider`** (`vx-providers`)
+  - `vendor(&self) -> ProviderVendor`
+  - `default_model(&self) -> &str`
+  - `complete(&self, request: LlmRequest) -> VxResult<LlmResponse>`
+  - `generate_meeting_notes(&self, transcript: &Transcript, calendar_event: Option<&CalendarEvent>, model_override: Option<&str>) -> VxResult<MeetingNotes>`
+- **`ModelCatalogRefresher`** (`vx-providers`)
+  - `vendor(&self) -> ProviderVendor`
+  - `fetch_live_models(&self) -> VxResult<Vec<ModelCatalogEntry>>`
+- **`CalendarProvider`** (`vx-cloud`)
+  - `list_events(&self, account: &ConnectedAccount, window_start: DateTime<Utc>, window_end: DateTime<Utc>) -> VxResult<Vec<CalendarEvent>>`
+- **`DrivePublisher`** (`vx-cloud`)
+  - `publish_meeting(&self, account: &ConnectedAccount, bundle: &PublishBundle) -> VxResult<PublishedMeetingLinks>`
+
+---
+
+## Fail-Closed Policy
+All unimplemented scaffold methods return `Err(VxError::NotImplemented { subsystem, feature })`. No mock implementations, no synthetic fallback data, and no optimistic success returns on failure.
+
+---
+
+## Built-in Sign-in Apps
+Connect Google / Connect Microsoft work with no setup because the sign-in apps are built into the binary (`crates/vx-app/src/accounts.rs`, `BuiltinClients`). Settings › Sign-in apps (saved in `secrets.json`) or the process environment (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `MS_CLIENT_ID`) override them.
+- **Google:** the Desktop-app client ID and secret come from the build environment, never from git. Build releases with:
+  `VXSCRIBE_GOOGLE_CLIENT_ID=... VXSCRIBE_GOOGLE_CLIENT_SECRET=... cargo build --release -p vx-app`
+  **A release build (`--release`) without both values stops with an error** naming the missing variable (`crates/vx-app/build_check.rs`, run by `build.rs`). Debug builds and tests compile with a `cargo:warning`; to build a release without Google sign-in on purpose, set `VXSCRIBE_ALLOW_NO_GOOGLE=1`. In a build without them, the home screen, the setup wizard and Connect Google all say that this copy was built without a Google sign-in app and that one can be added in Settings › Sign-in apps.
+  Where the values come from: the Google Cloud project's OAuth client of type "Desktop app" (APIs & Services › Credentials). Whoever builds the release keeps them outside the repository, for example in a `0600` file they `source` before `cargo build --release -p vx-app`, or in their CI system's secret store as two masked variables of these names. Nothing in git holds them, and the build prints neither value.
+  Google treats a Desktop-app client as public: the built-in secret is readable from the binary and is not relied on to keep anything confidential (PKCE and the loopback `state` protect the sign-in).
+- **Where sign-ins are kept:** OAuth tokens and saved sign-in apps are plain JSON in `secrets.json` (file `0600`, folder `0700`), readable by any process of the same OS user, as with other local tools that cache tokens; no OS keyring is used. Remove (Recorder › Accounts) deletes the token and the account on this computer only; the grant stays at Google (myaccount.google.com/connections) or Microsoft (that account's app permissions) until withdrawn there.
+- **Microsoft:** a public client (no secret), so its Application (client) ID is the constant `MICROSOFT_CLIENT_ID` in `accounts.rs`. Registration: any organizational directory + personal accounts, platform "Mobile and desktop applications", redirect URIs `http://127.0.0.1/callback` (what the app sends; added through the manifest) and `http://localhost/callback` (older builds), public client flows on, delegated `openid email offline_access User.Read Calendars.Read`).
+
+---
+
+## Chrome Extension: Live Transcription (`extension/`)
+Botless live transcript for dictation and any browser meeting. The extension records; the daemon holds the Deepgram key, keeps the audio on disk and streams it to Deepgram.
+
+- **Capture (MV3 offscreen document, `extension/offscreen.js`):** the microphone (`echoCancellation`, `noiseSuppression`, `autoGainControl`) is channel 0 ("Me"), and the meeting tab (`chrome.tabCapture`) is channel 1 (remote speakers, played back to you). Both run at 16 kHz in one 2-channel stream. Dictation is the microphone alone, one channel, with speakers told apart by diarization.
+- **Noise and speech:** the browser's own processing runs first, then the speech gate (`extension/lib/vad.js`). It compares energy against an adaptive noise floor and checks spectral flatness and the share of energy in the 80-4000 Hz voice band. It needs two 20 ms subframes in a row to open, keeps 200 ms of pre-roll and a 400 ms hangover, and lowers non-speech by 20 dB. It never drops or zeroes samples, so a misjudged word is still in the recording, and timestamps and channel alignment are unchanged; a gate turned off in Options keeps the same 200 ms delay. Deepgram adds `vad_events`, `endpointing=300` and `utterance_end_ms=1000`.
+- **Never lose audio:**
+  - The extension sends numbered 100 ms frames of 16-bit PCM over `/ws/live` (frame = u32 LE seq + PCM).
+  - Every frame goes to IndexedDB first and is deleted only after the daemon's `ack` (`extension/lib/uplink.js`).
+  - The daemon appends frames to `<data>/live/<id>/audio.pcm` and fsyncs before acking (`crates/vx-app/src/live.rs`).
+  - Reconnects use backoff with jitter. `ready.next_seq` says how many frames the daemon already holds, and the extension replays the rest.
+  - A daemon restart reopens open sessions from disk (`live::recover`).
+  - A full disk is not fatal. A frame whose write fails is cut back off `audio.pcm` (a torn frame would shift every later frame), the daemon sends a non-fatal `error` and closes, and the extension reconnects with backoff and resends from the last durable frame. `ready.next_seq` counts only fsynced frames.
+  - If Deepgram stays unreachable for 30 s after Stop (with all audio in), the meeting is saved anyway and queued for batch transcription.
+  - Any job whose provider gives no HTTP answer at all (`vx_providers::NETWORK_REQUEST_FAILED`: offline, DNS, reset) is requeued without using up attempts and retried every minute until the network is back, so an outage never fails a meeting (desktop recordings included). A provider that answers with an error still fails after its attempts.
+  - Fault-tested end to end with `test/e2e/fault/` (see there): daemon SIGKILL mid-stream, Deepgram connection cut, half-open stall, full disk, offline at Stop, and SIGKILL of a desktop recording.
+- **Deepgram (`crates/vx-providers/src/live.rs`):**
+  - Streaming parameters: `wss://api.deepgram.com/v1/listen?model=nova-3&encoding=linear16&sample_rate=16000&channels=N&multichannel=…&diarize=true&smart_format=true&punctuate=true&interim_results=true&vad_events=true&endpointing=300&utterance_end_ms=1000`.
+  - The worker streams from the disk file. After a drop it reconnects and replays from the earliest point no channel has finalized, and `Stitcher` offsets the new connection's timestamps and drops words already final.
+  - Finals are appended to `finals.jsonl`. `CloseStream` flushes at Stop, and `KeepAlive` is sent while idle.
+- **Output:**
+  - `GET /api/live/sessions/{id}/transcript?format=txt|md` returns `[mm:ss] Speaker: text` paragraphs with a header ("Me" / "Remote n" in a meeting, "Speaker n" in dictation).
+  - A finished session becomes an ordinary meeting: a FLAC in `recordings/`, the transcript after mic-bleed dedupe, and a queued Summarize job, so notes and Drive work as for any recording.
+  - If live transcription could not finish (no key, key refused), the meeting is queued for batch transcription instead.
+- **Auth and pairing:**
+  - The manifest `key` pins the extension ID to `ceoaaengebmlofhfbgihcbcpbpjoemak` (`auth::EXTENSION_ID`). Only that `chrome-extension://` origin passes `is_local_owner`, and it still needs the owner token (subprotocol `vx-bearer.<token>`).
+  - The token comes from the native-messaging host `com.vxscribe.daemon` (`vxscribe extension-host`, registered by `vxscribe install-extension-host` for Chrome, Chromium and Brave). The host answers only that origin.
+  - The extension stores the daemon URL and owner token in `chrome.storage.local`. The Deepgram key never leaves the daemon.
+- **Build and test:**
+  - `cd extension && npm test` runs the unit tests (VAD, PCM framing, uplink reconnect/replay, live view).
+  - `npm run build` writes `extension/dist/`, which you load unpacked.
+  - `E2E_DEEPGRAM=1 npm run e2e` runs headless Chromium dictation with a fake two-voice mic and a SIGKILL plus restart of the daemon mid-stream.
+  - `E2E_DEEPGRAM=1 node test/e2e/meeting-stream.mjs` runs meeting mode over the same protocol with a stereo WAV.
+  - With `E2E_NO_KEY=1` instead, both run with a daemon that finds no Deepgram key: no external call, and the audio is kept and queued for batch transcription.
+  - Both start this checkout's daemon on its own port and in its own XDG folders.
+  - `npm run e2e:mic` checks microphone lifetime on the real machine: an idle daemon or extension holds no `pactl list source-outputs` stream; on Record each opens one; on Stop, a failed start, or the recorder page closing, none is left; other apps' streams keep their ids. Streams are matched by owning process id, never by name.
+- **Microphone lifetime:** the mic opens only on Record. Stop ends every track (mic and tab), closes both AudioContexts and the worklet, and the offscreen document closes once the session is saved; a failed start, a Stop while the mic is still opening, a mic re-acquired after Stop, and the document unloading (`pagehide`) all release it too (`extension/lib/media.js`). The daemon's meeting auto-detection (`auto_detect_meetings`) is off by default and never counts a desktop voice assistant (Claude, ChatGPT) as a meeting.

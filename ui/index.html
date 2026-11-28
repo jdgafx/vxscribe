@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#0f172a" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/styles.css" />
+    <title>Universal VXScribe</title>
+  </head>
+  <body>
+    <header class="topbar">
+      <h1>Universal VXScribe</h1>
+      <nav class="topnav" id="owner-nav" aria-label="Main">
+        <button type="button" class="btn ghost" id="nav-home" aria-current="page">Recorder</button>
+        <button type="button" class="btn ghost" id="nav-settings">Settings</button>
+        <button type="button" class="btn" id="btn-run-setup">Run setup</button>
+      </nav>
+      <span id="status-badge" class="badge">Connecting…</span>
+    </header>
+    <main class="grid" id="view-home">
+      <section class="card attention" id="readiness-panel" aria-labelledby="readiness-title" hidden>
+        <h2 id="readiness-title">Before you record: still missing</h2>
+        <ul id="readiness-missing" class="list"></ul>
+        <p id="readiness-now" class="pill warn"></p>
+        <div class="controls">
+          <button type="button" id="btn-readiness-setup" class="btn primary">Run setup</button>
+          <button type="button" id="btn-readiness-settings" class="btn">Open Settings</button>
+        </div>
+      </section>
+      <section class="card" id="recorder-panel">
+        <h2>Passive Recorder</h2>
+        <p class="muted">Zero-bot capture (L=Mic, R=Speaker Monitor). Compatible with audio-guard.</p>
+        <div class="controls">
+          <button id="btn-record" class="btn primary">Start Recording</button>
+          <button id="btn-stop" class="btn danger" disabled>Stop</button>
+        </div>
+        <div class="meters">
+          <label>L · Mic <progress id="meter-left" max="1" value="0"></progress></label>
+          <label>R · Monitor <progress id="meter-right" max="1" value="0"></progress></label>
+        </div>
+        <p id="mic-warning" class="pill warn" role="alert" hidden>Your mic is picking up speech quietly. VXScribe boosts the mic channel in the saved recording; for the best transcript you can also raise the mic input level in your sound settings.</p>
+        <p id="recorder-status" class="muted" role="status"></p>
+      </section>
+
+      <section class="card" id="phone-panel" hidden>
+        <h2>Record on This Phone</h2>
+        <p class="muted">Screen-off foreground recording; uploads to the desktop when it stops. Call &amp; Voice Recorder files upload automatically.</p>
+        <div class="controls">
+          <button id="btn-phone-record" class="btn primary">Start Phone Recording</button>
+          <button id="btn-phone-stop" class="btn danger">Stop &amp; Upload</button>
+        </div>
+      </section>
+
+      <section class="card" id="providers-panel">
+        <h2>AI Providers</h2>
+        <p id="providers-summary" class="muted">Loading…</p>
+        <button type="button" id="btn-open-settings" class="btn">Open Settings › Providers</button>
+      </section>
+
+      <section class="card" id="accounts-panel">
+        <h2>Calendar &amp; Drive Accounts</h2>
+        <p class="muted">Sign in once per account; tokens stay on this computer. Meetings with people from your work domains, or on a Work calendar, upload to a Work account; the rest to a Personal one.</p>
+        <div class="controls">
+          <button id="btn-connect-google" class="btn" data-provider="google">Connect Google</button>
+          <button id="btn-connect-microsoft" class="btn" data-provider="microsoft">Connect Microsoft</button>
+        </div>
+        <p id="accounts-status" class="muted" role="status"></p>
+        <ul id="accounts-list" class="list"></ul>
+      </section>
+
+      <section class="card" id="pairing-panel">
+        <h2>Android Companion (QR Pair Once)</h2>
+        <p class="muted">Permanent 256-bit device token over Tailscale/LAN. Zero Play Store, zero re-sign-in.</p>
+        <div class="controls">
+          <button id="btn-pair-qr" class="btn">Generate Pairing QR</button>
+          <a class="btn" href="/download/vxscribe.apk">Download APK</a>
+        </div>
+        <div id="qr-container" aria-live="polite"></div>
+      </section>
+
+      <section class="card" id="meetings-panel">
+        <h2>Meeting Library</h2>
+        <div class="controls">
+          <button type="button" id="btn-import" class="btn">Import a file</button>
+          <input type="file" id="import-file" accept=".flac,.wav,.ogg,.opus,.m4a,.mp4" aria-label="Audio or video file to import" hidden />
+          <span id="import-status" class="muted" role="status"></span>
+        </div>
+        <p id="library-status" class="muted" role="status"></p>
+        <ul id="meetings-list" class="list"></ul>
+      </section>
+    </main>
+
+    <main class="settings" id="view-settings" hidden>
+      <section class="card">
+        <h2>Defaults</h2>
+        <p class="muted">Used for the next recording. No restart needed.</p>
+        <div id="defaults-form" class="defaults"></div>
+        <div class="controls">
+          <button type="button" id="btn-refresh-models" class="btn">Refresh to Newest</button>
+          <span id="refresh-status" class="muted" role="status"></span>
+        </div>
+      </section>
+      <section class="card">
+        <h2>Providers</h2>
+        <p class="muted">Keys are saved only in <code>secrets.json</code> on this computer (owner-only file). A saved key is never shown again; you see its last 4 characters.</p>
+        <div id="providers-list" class="providers"></div>
+      </section>
+      <section class="card">
+        <h2>Sign-in apps</h2>
+        <p class="muted">The OAuth app (Client ID, and for Google its Client secret) that Connect Google / Connect Microsoft signs in with. Each one below says whether this copy of VXScribe has one built in; where it says not set, save one here before connecting. Saved in <code>secrets.json</code> and shown masked only.</p>
+        <div id="clients-list" class="providers"></div>
+      </section>
+    </main>
+
+    <main class="settings meeting" id="view-meeting" hidden>
+      <section class="card">
+        <a href="#" class="btn ghost" id="meeting-back">‹ Meeting Library</a>
+        <h2 id="meeting-title" class="meeting-title"></h2>
+        <dl id="meeting-facts" class="facts"></dl>
+        <p id="meeting-error" class="pill bad" hidden></p>
+        <div class="controls">
+          <a id="meeting-drive" class="btn" target="_blank" rel="noopener" hidden>Open in Drive</a>
+          <button type="button" id="meeting-retry" class="btn primary" hidden>Retry</button>
+          <span id="meeting-retry-status" class="muted" role="status"></span>
+          <button type="button" id="meeting-delete" class="btn" aria-expanded="false" aria-controls="meeting-delete-confirm" hidden>Delete meeting…</button>
+        </div>
+        <div id="meeting-delete-confirm" class="confirm" role="group" aria-labelledby="meeting-delete-q" hidden>
+          <p id="meeting-delete-q"><strong>Move this meeting to the trash?</strong></p>
+          <p class="muted">It leaves the Meeting Library and its waiting steps are cancelled. Its folder and recording on this computer go to the system trash, where you can restore them.</p>
+          <p id="meeting-delete-drive" class="muted">Checking Google Drive…</p>
+          <label id="meeting-delete-drive-choice" class="check" hidden><input type="checkbox" id="meeting-delete-drive-trash" /> Also move the Drive copy to Drive's trash</label>
+          <div class="controls">
+            <button type="button" id="meeting-delete-yes" class="btn danger">Move to trash</button>
+            <button type="button" id="meeting-delete-no" class="btn">Cancel</button>
+          </div>
+          <p id="meeting-delete-status" class="muted" role="status"></p>
+        </div>
+      </section>
+      <section class="card">
+        <h2>Speakers</h2>
+        <ul id="meeting-speakers" class="list"></ul>
+      </section>
+      <section class="card">
+        <h2>Summary</h2>
+        <div id="meeting-summary" class="prose"></div>
+      </section>
+      <section class="card">
+        <h2>Transcript</h2>
+        <ol id="meeting-transcript" class="transcript"></ol>
+      </section>
+    </main>
+
+    <dialog id="wizard" aria-labelledby="wizard-title">
+      <div class="wizard-head">
+        <p id="wizard-step" class="muted"></p>
+        <h2 id="wizard-title"></h2>
+      </div>
+      <div id="wizard-body"></div>
+      <div class="wizard-actions">
+        <button type="button" class="btn ghost" id="wizard-close">Close</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn" id="wizard-back">Back</button>
+        <button type="button" class="btn primary" id="wizard-next">Next</button>
+      </div>
+    </dialog>
+    <script src="/app.js" defer></script>
+    <script src="/settings.js" defer></script>
+  </body>
+</html>
