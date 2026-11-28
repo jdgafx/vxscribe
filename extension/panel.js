@@ -33,7 +33,7 @@ async function loadState() {
     }
     // The recorder's copy is complete (finals since the start plus current interim words).
     view.finals = (live.paragraphs || []).filter((p) => !p.interim).map((p) => ({ ...p }));
-    statusBox.textContent = `${{ meeting: 'Meeting', think: 'Think out loud' }[live.session.mode] ?? 'Dictation'}: ${live.session.title} · ${live.status}${live.stats?.connected ? '' : ' · daemon unreachable, buffering locally'}`;
+    statusBox.textContent = `${{ meeting: 'Tab', think: 'Think out loud' }[live.session.mode] ?? 'Dictation'}: ${live.session.title} · ${live.status}${live.stats?.connected ? '' : ' · daemon unreachable, buffering locally'}`;
   } else {
     sessionId = null;
     statusBox.textContent = s.paired ? '' : 'Not paired with the daemon yet (see Options).';
