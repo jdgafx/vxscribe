@@ -52,7 +52,7 @@ const IDLE_CLOSE_AFTER: Duration = Duration::from_secs(10);
 /// After Stop, with every frame on disk, how long an unreachable Deepgram may hold up saving the meeting.
 /// Past this the meeting is saved and queued for batch transcription (which retries by itself).
 const STOP_OFFLINE_GIVE_UP: Duration = Duration::from_secs(30);
-/// An open session that gets no audio from any client for this long is finished with what is on
+/// An open meeting session that gets no audio from any client for this long is finished with what is on
 /// disk: the browser crashed or was closed and nobody came back, and the meeting still gets its
 /// recording and transcript. A full disk does not count (the extension keeps sending), nor does
 /// a daemon restart (the clock starts again when the session is reopened).
@@ -447,7 +447,10 @@ fn ensure_worker(state: &Arc<AppState>, session: &Arc<LiveSession>) {
     if session.worker_started.swap(true, Ordering::SeqCst) {
         return;
     }
-    tokio::spawn(finish_if_abandoned(session.clone(), abandoned_after()));
+    // Meetings only: dictation sessions belong to the dictation path and keep their own lifetime.
+    if session.mode == LiveMode::Meeting {
+        tokio::spawn(finish_if_abandoned(session.clone(), abandoned_after()));
+    }
     let (state, session) = (state.clone(), session.clone());
     tokio::spawn(async move {
         let transcribed = run_worker(&state, &session).await;
