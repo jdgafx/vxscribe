@@ -471,6 +471,7 @@ mod tests {
             assert_eq!(tray.title(), tip.title, "Title matches the tooltip");
             format!("{} | {}", tip.title, tip.description)
         };
+        state.config.write().unwrap().auto_detect_meetings = true;
         let idle = said(&mut tray, current_status(&state).await);
         assert!(
             idle.starts_with("VXScribe: idle, listening for meetings (mic not in use)"),

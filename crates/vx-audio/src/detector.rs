@@ -47,7 +47,7 @@ impl MeetingDetector for BotlessMeetingDetector {
             }
         };
 
-        let live = |c: &PulseAudioClient| !c.corked && !is_vxscribe(c);
+        let live = |c: &PulseAudioClient| !c.corked && !is_ignored(c);
         if !snapshot
             .source_outputs
             .iter()
@@ -85,14 +85,14 @@ fn assess(snapshot: &PulseSnapshot, tab: Option<&BrowserMeetingTab>) -> Option<D
         .iter()
         .filter(|client| {
             !client.corked
-                && !is_vxscribe(client)
+                && !is_ignored(client)
                 && microphone_source_indices.contains(&client.device_index)
         })
         .collect::<Vec<_>>();
     let live_playback = snapshot
         .sink_inputs
         .iter()
-        .filter(|client| !client.corked && !is_vxscribe(client))
+        .filter(|client| !client.corked && !is_ignored(client))
         .collect::<Vec<_>>();
     let mic_present = !live_mics.is_empty();
     let playback_present = !live_playback.is_empty();
@@ -109,7 +109,7 @@ fn assess(snapshot: &PulseSnapshot, tab: Option<&BrowserMeetingTab>) -> Option<D
         .source_outputs
         .iter()
         .chain(snapshot.sink_inputs.iter())
-        .filter(|client| !client.corked && !is_vxscribe(client))
+        .filter(|client| !client.corked && !is_ignored(client))
         .flat_map(|client| {
             [
                 client.application_name.as_deref().unwrap_or_default(),
@@ -169,6 +169,23 @@ fn same_app(a: &PulseAudioClient, b: &PulseAudioClient) -> bool {
         n.strip_suffix(" input").unwrap_or(n).to_ascii_lowercase()
     };
     !name(a).is_empty() && name(a) == name(b)
+}
+
+/// Streams that never make a meeting: VXScribe's own, and a voice assistant's (talking to the
+/// Claude or ChatGPT desktop app holds the mic and plays audio, like a call, but it is not one).
+fn is_ignored(client: &PulseAudioClient) -> bool {
+    is_vxscribe(client) || is_voice_assistant(client)
+}
+
+fn is_voice_assistant(client: &PulseAudioClient) -> bool {
+    let binary = client.process_binary.as_deref().unwrap_or_default();
+    let app = client.application_name.as_deref().unwrap_or_default().trim();
+    ["claude-desktop", "claude", "chatgpt"]
+        .iter()
+        .any(|b| binary.eq_ignore_ascii_case(b))
+        || ["claude", "chatgpt"]
+            .iter()
+            .any(|a| app.eq_ignore_ascii_case(a))
 }
 
 fn is_vxscribe(client: &PulseAudioClient) -> bool {
@@ -655,6 +672,32 @@ mod tests {
             None,
         );
         assert!(m.as_ref().is_none_or(|m| m.confidence < 0.8), "{m:?}");
+    }
+
+    #[test]
+    fn a_voice_call_with_the_claude_desktop_app_is_not_a_meeting() {
+        // As pipewire-pulse lists the Claude desktop app in voice mode (2026-11-28): it captures
+        // the mic and plays back, which alone scored 0.88 and opened VXScribe's mic.
+        let claude_mic = stream("Claude", "claude-desktop", "RecordStream", MIC, false);
+        let claude_play = stream("Claude", "claude-desktop", "Playback", 52, false);
+        assert!(is_voice_assistant(&claude_mic));
+        let m = assess(
+            &snapshot(vec![claude_mic.clone()], vec![claude_play.clone()]),
+            None,
+        );
+        assert!(m.is_none(), "{m:?}");
+        // A real call in the browser next to it is still a meeting, named for the browser.
+        let m = assess(
+            &snapshot(
+                vec![claude_mic, chrome_mic(false)],
+                vec![claude_play, chrome_playback()],
+            ),
+            None,
+        )
+        .expect("the browser call");
+        assert!(m.confidence >= 0.8, "{m:?}");
+        assert_eq!(m.app_name, "Google Chrome");
+        assert!(!is_voice_assistant(&chrome_mic(false)));
     }
 
     #[test]

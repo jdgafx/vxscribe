@@ -84,6 +84,8 @@ pub struct AppConfig {
     pub default_llm_model: String,
     pub default_audio_format: AudioFormat,
     pub sample_rate: u32,
+    /// Start recording by itself when a call is seen. Off by default: the microphone opens only
+    /// when Record is pressed, unless the user turns this on.
     pub auto_detect_meetings: bool,
     pub auto_detect_speakerphone: bool,
     /// Mic segments within this many seconds of a matching monitor segment count as bleed.
@@ -121,7 +123,7 @@ impl Default for AppConfig {
             default_llm_model: "openai/gpt-4.1-mini".to_string(),
             default_audio_format: AudioFormat::OggOpus,
             sample_rate: 16_000,
-            auto_detect_meetings: true,
+            auto_detect_meetings: false,
             auto_detect_speakerphone: true,
             bleed_window_sec: default_bleed_window_sec(),
             bleed_jaccard: default_bleed_jaccard(),

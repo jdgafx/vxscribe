@@ -1,5 +1,5 @@
-//! Meeting auto-detection: a meeting that starts is recorded without a press and stops when it
-//! ends. Polling only reads the audio server's stream list (`MeetingDetector`); it never opens a
+//! Meeting auto-detection (opt-in, off by default): when turned on, a meeting that starts is
+//! recorded without a press and stops when it ends. Polling only reads the audio server's stream list (`MeetingDetector`); it never opens a
 //! capture stream. Only a detected meeting starts capture.
 
 use std::sync::Arc;
@@ -154,6 +154,7 @@ mod tests {
     #[tokio::test]
     async fn a_detected_meeting_is_recorded_and_stops_when_it_ends() {
         let (state, root) = test_state();
+        state.config.write().unwrap().auto_detect_meetings = true;
         let script = Script::default();
         let mut auto = AutoDetect::default();
 
@@ -200,8 +201,10 @@ mod tests {
 
     #[tokio::test]
     async fn the_setting_off_means_no_polling_and_no_recording() {
+        // Off out of the box: the microphone opens only when Record is pressed.
+        assert!(!vx_core::AppConfig::default().auto_detect_meetings);
         let (state, root) = test_state();
-        state.config.write().unwrap().auto_detect_meetings = false;
+        assert!(!state.config.read().unwrap().auto_detect_meetings);
         let script = Script::default();
         script.push(&[Some(0.98), Some(0.98)]);
         let mut auto = AutoDetect::default();
@@ -214,6 +217,7 @@ mod tests {
     #[tokio::test]
     async fn a_manual_stop_is_respected_until_the_meeting_ends() {
         let (state, root) = test_state();
+        state.config.write().unwrap().auto_detect_meetings = true;
         let script = Script::default();
         let mut auto = AutoDetect::default();
         script.push(&[Some(0.98)]);
