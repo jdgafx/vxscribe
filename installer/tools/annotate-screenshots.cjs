@@ -80,10 +80,10 @@ fs.mkdirSync(assetsDir, { recursive: true });
   const left = right - 330; // covers the "Developer mode" label to the switch's left
   const top = Math.round(d.y * s) - 22;
   const bottom = Math.round((d.y + d.height) * s) + 22;
-  const tipX = Math.round(left + (right - left) * 0.55);
+  const tipX = Math.round((d.x + d.width / 2) * s) - cx; // the switch itself, not its label
   render('01-developer-mode.png', cx, [
     ...box(left, top, right, bottom),
-    ...arrow(tipX - 260, stripH + 120, tipX, bottom + 10),
+    ...arrow(tipX - 300, stripH + 120, tipX, bottom + 10),
     ...text(40, stripH + 145, 'Step 1: turn on Developer mode'),
   ]);
 }

@@ -185,6 +185,7 @@ Environment variables for both installers:
 | `VX_CHROME_CDP_PORT` | open the page in the Chrome on this DevTools port |
 | `VX_IMAGE_PROTOCOL` | `kitty`, `iterm`, `sixel`, `viewer` or `none` |
 | `VX_RECORDING_WAIT_MIN` | how long to wait for a running recording to end before giving up (default 180) |
+| `VX_INSTALL_NO_OPEN=1` | never open the image viewer or file manager (automatic when there is no terminal; use it for tests) |
 
 ## Platform status
 

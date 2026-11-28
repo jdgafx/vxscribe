@@ -18,7 +18,7 @@ Options (switches when run as a file; the VX_* environment variables also work u
   -RestartNow     VX_RESTART_NOW=1    don't wait for a running recording to end
   -AllowNoGoogle  VX_ALLOW_NO_GOOGLE=1  allow a build without the built-in Google sign-in app
 Other settings: VX_REPO_URL, VX_REF, VX_BUILD_ENV_FILE, VX_CHROME_BIN, VX_CHROME_CDP_PORT,
-VX_RECORDING_WAIT_MIN (see README.md).
+VX_RECORDING_WAIT_MIN, VX_INSTALL_NO_OPEN (see README.md).
 
 VX_INSTALL_BASE is where the four install scripts are served from. It is a placeholder until the
 repository has a public home (a GitHub raw URL: https://raw.githubusercontent.com/<owner>/<repo>/<branch>).
@@ -58,6 +58,8 @@ function Install-VXScribe {
     $OnWindows = ($env:OS -eq 'Windows_NT')
     if (-not $OnWindows -and -not $DryRun) { throw 'install.ps1 is for Windows. On Linux and macOS use install.sh.' }
     $Interactive = (-not $AssumeYes) -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected
+    # VX_INSTALL_NO_OPEN=1 (automatic when unattended): never open pictures or Explorer windows.
+    $NoOpen = (-not $Interactive) -or (@('1', 'true', 'yes') -contains "$env:VX_INSTALL_NO_OPEN".ToLower())
 
     # ------------------------------------------------------------------------------ paths
     $LocalAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $HOME 'AppData/Local' }
@@ -374,7 +376,8 @@ function Install-VXScribe {
         } | ConvertTo-Json
         Invoke-Action "write $manifest and register it for Chrome, Chromium and Brave (HKCU)" {
             New-Item -ItemType Directory -Force -Path $HostDir | Out-Null
-            Set-Content -Path $manifest -Value $json -Encoding UTF8
+            # No byte-order mark (Set-Content -Encoding UTF8 writes one on Windows PowerShell 5.1).
+            [IO.File]::WriteAllText($manifest, $json, (New-Object System.Text.UTF8Encoding $false))
             foreach ($base in $HostRegistryKeys) {
                 $key = "$base\$HostName"   # string join: Join-Path needs the HKCU drive to exist
                 New-Item -Path $key -Force | Out-Null
@@ -411,7 +414,7 @@ function Install-VXScribe {
 
     function Show-Picture([string]$path) {
         if (-not (Test-Path $path)) { Write-Warn "picture missing: $path"; return }
-        if ($Interactive -and -not $NoBrowser -and -not $DryRun) {
+        if (-not $NoOpen -and -not $NoBrowser -and -not $DryRun) {
             Start-Process -FilePath $path
             Write-Host '  (opened in your picture viewer)' -ForegroundColor DarkGray
         }
@@ -435,7 +438,7 @@ function Install-VXScribe {
             Invoke-Action "Set-Clipboard '$ExtDir'" { Set-Clipboard -Value $ExtDir }
             Write-Ok 'The folder path is on your clipboard: in the folder picker click the address bar, press Ctrl+V, then Enter'
             Wait-Enter 'Press Enter to open chrome://extensions and the folder'
-            Invoke-Action "explorer.exe `"$ExtDir`"" { Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$ExtDir`"" }
+            if (-not $NoOpen) { Invoke-Action "explorer.exe `"$ExtDir`"" { Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$ExtDir`"" } }
             Open-ChromeExtensionPage
         } else {
             Write-Host '  Open chrome://extensions in Chrome, then do the two steps above.'

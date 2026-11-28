@@ -31,6 +31,8 @@ set -euo pipefail
 #   VX_CHROME_CDP_PORT       open chrome://extensions in the Chrome listening on this DevTools port
 #   VX_IMAGE_PROTOCOL        kitty | iterm | sixel | viewer | none (default: detected)
 #   VX_RECORDING_WAIT_MIN    minutes to wait for a running recording to end (default 180)
+#   VX_INSTALL_NO_OPEN=1     never hand files or folders to the desktop (no image viewer, no file
+#                            manager); automatic when there is no terminal, and for tests
 # ----------------------------------------------------------------------------------------------
 
 NODE_VERSION="22.22.0"   # used only when no Node >= 18 is installed
@@ -46,6 +48,7 @@ ALLOW_NO_GOOGLE=0
 SKIP_OPTIONAL_PKGS="${VX_SKIP_OPTIONAL_PACKAGES:-0}"
 FORCE_OS=""
 WAIT_MIN="${VX_RECORDING_WAIT_MIN:-180}"
+NO_OPEN="${VX_INSTALL_NO_OPEN:-0}"
 
 OS=""
 TTY_OK=0
@@ -218,7 +221,7 @@ show_image() {
       else convert "$file" -resize 900x sixel:- || true; fi
       printf '\n' ;;
     viewer)
-      if [ "$TTY_OK" = 1 ] && [ "$DRY_RUN" = 0 ]; then
+      if [ "$TTY_OK" = 1 ] && [ "$DRY_RUN" = 0 ] && [ "$NO_OPEN" != 1 ]; then
         if [ "$OS" = macos ]; then open "$file" >/dev/null 2>&1 || true
         else (xdg-open "$file" >/dev/null 2>&1 &) ; fi
         say "${C_DIM}(opened in your image viewer)${C_RESET}"
@@ -796,6 +799,7 @@ copy_to_clipboard() {
 
 open_folder() {
   [ "$DRY_RUN" = 1 ] && { run open-file-manager "$1"; return 0; }
+  [ "$NO_OPEN" = 1 ] && return 1
   if [ "$OS" = macos ]; then open "$1" >/dev/null 2>&1 && return 0
   elif have xdg-open; then (xdg-open "$1" >/dev/null 2>&1 &); return 0; fi
   return 1
@@ -937,6 +941,8 @@ main() {
     exec 3<&-
     TTY_OK=1
   fi
+  # Unattended: nobody is there to close a viewer or file manager window.
+  [ "$TTY_OK" = 1 ] || NO_OPEN=1
   set_paths
   if [ "$DRY_RUN" = 1 ]; then
     LOG_FILE=$(mktemp)
