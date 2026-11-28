@@ -105,9 +105,10 @@ stop_autostart() {
     remove_file "$UNIT"
   fi
   remove_file "$DESKTOP_AUTOSTART"
-  # A daemon started outside the service manager (autostart entry, or by hand).
-  if [ "$DRY_RUN" = 0 ] && pgrep -x vxscribe >/dev/null 2>&1; then
-    pkill -x vxscribe 2>/dev/null || true
+  # A daemon started outside the service manager (autostart entry): only this install's binary,
+  # never another vxscribe (a test instance, another checkout).
+  if [ "$DRY_RUN" = 0 ] && pgrep -u "$(id -u)" -f "^$BIN serve" >/dev/null 2>&1; then
+    pkill -u "$(id -u)" -f "^$BIN serve" 2>/dev/null || true
     ok "Stopped the running vxscribe"
   fi
 }

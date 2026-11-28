@@ -43,6 +43,7 @@ ASSUME_YES=0
 OPEN_BROWSER=1
 RESTART_NOW=0
 ALLOW_NO_GOOGLE=0
+SKIP_OPTIONAL_PKGS="${VX_SKIP_OPTIONAL_PACKAGES:-0}"
 FORCE_OS=""
 WAIT_MIN="${VX_RECORDING_WAIT_MIN:-180}"
 
@@ -70,6 +71,8 @@ Options
   --no-browser       don't open Chrome, the file manager or the image viewer
   --restart-now      don't wait for a running recording to end before restarting the daemon
                      (the daemon finishes an interrupted recording when it starts again)
+  --no-optional-packages
+                     skip the audio development headers (the build doesn't need them)
   --allow-no-google  allow replacing a build that has the built-in Google sign-in with one
                      that doesn't
   -h, --help         this help
@@ -148,7 +151,9 @@ run_logged() {
     "$@" >>"$LOG_FILE" 2>&1 &
     # shellcheck disable=SC1003  # a backslash, not an escaped quote
     local pid=$! spin='|/-\' i=0 last width
-    width=$(( $(cols) - 24 ))
+    # Keep the status on one line: a wrapped line would not be overwritten by \r.
+    width=$(( $(cols) - ${#label} - 18 ))
+    [ "$width" -ge 10 ] || width=10
     while kill -0 "$pid" 2>/dev/null; do
       last=$(tail -n 1 "$LOG_FILE" 2>/dev/null | tr -d '\r' | cut -c1-"$width")
       printf '\r\033[K  %s %s (%ds)  %s%s%s' "${spin:i++%4:1}" "$label" $((SECONDS - start)) "$C_DIM" "$last" "$C_RESET"
@@ -390,6 +395,8 @@ ensure_linux_packages() {
   fi
   if [ ${#optional[@]} -eq 0 ]; then
     ok "Audio development headers are installed"
+  elif [ "$SKIP_OPTIONAL_PKGS" = 1 ]; then
+    info "Skipped the audio development headers (--no-optional-packages): ${optional[*]}"
   else
     pkg_install optional "${optional[@]}"
   fi
@@ -647,7 +654,7 @@ start_service() {
       if systemd_user_ok; then
         run systemctl --user restart vxscribe.service
       else
-        if [ "$DRY_RUN" = 0 ]; then pkill -x vxscribe 2>/dev/null || true; sleep 1; fi
+        if [ "$DRY_RUN" = 0 ]; then pkill -u "$(id -u)" -f "^$BIN serve" 2>/dev/null || true; sleep 1; fi
         if [ "$DRY_RUN" = 1 ]; then run nohup "$BIN" serve
         else nohup "$BIN" serve >>"$APP_DIR/vxscribe.log" 2>&1 </dev/null & fi
       fi ;;
@@ -903,6 +910,7 @@ parse_args() {
       --no-browser) OPEN_BROWSER=0 ;;
       --restart-now) RESTART_NOW=1 ;;
       --allow-no-google) ALLOW_NO_GOOGLE=1 ;;
+      --no-optional-packages) SKIP_OPTIONAL_PKGS=1 ;;
       -h|--help) usage; exit 0 ;;
       *) usage >&2; die "Unknown option: $1" ;;
     esac
