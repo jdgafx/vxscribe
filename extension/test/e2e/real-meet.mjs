@@ -112,7 +112,11 @@ async function launch(who, { storageState, extension = false } = {}) {
   return ctx;
 }
 
-const button = (page, re) => page.locator('button, [role="button"]').filter({ hasText: re }).first();
+// Meet's buttons are icons with aria-labels ("Leave call") or text ("Join now"): match the name.
+const button = (page, re) => page.getByRole('button', { name: re }).first();
+async function dismissTips(page) {
+  for (const re of [/don.t show again/i, /^got it$/i, /^dismiss$/i, /^close$/i]) await button(page, re).click({ timeout: 1500 }).catch(() => {});
+}
 async function shot(page, name) {
   await page.screenshot({ path: join(work, `${name}.png`) }).catch(() => {});
 }
@@ -127,13 +131,16 @@ async function guestJoin(ctx, who, name, url, host) {
     throw new Error(`${who}: no name box on the pre-join page (${(await page.textContent('body')).slice(0, 200)}): ${err.message}`);
   });
   await nameBox.fill(name);
+  await dismissTips(page);
   await button(page, /ask to join|join now/i).click();
   const deadline = Date.now() + 90000;
   while (Date.now() < deadline) {
-    if (await button(page, /leave call/i).isVisible().catch(() => false)) return page;
-    const admit = host.locator('button, [role="button"]').filter({ hasText: /^(admit|view all|admit all)$/i });
-    for (const b of await admit.all()) await b.click({ timeout: 2000 }).catch(() => {});
-    await host.getByRole('button', { name: /^admit/i }).first().click({ timeout: 1000 }).catch(() => {});
+    if (await button(page, /leave call/i).isVisible().catch(() => false)) {
+      await dismissTips(page);
+      return page;
+    }
+    // The host's "Someone wants to join" prompt: Admit (or View all, then Admit).
+    for (const re of [/^admit$/i, /^admit all$/i, /^view all$/i, /^admit\b/i]) await button(host, re).click({ timeout: 1000 }).catch(() => {});
     await sleep(1500);
   }
   await shot(page, `${who}-waiting`);
@@ -166,16 +173,19 @@ async function main() {
   const hostCtx = await launch('host', { storageState: await hostState() });
   const host = await hostCtx.newPage();
   await host.goto('https://meet.google.com/new');
-  await button(host, /join now|start now|join$/i).waitFor({ timeout: 60000 }).catch(async (e) => {
+  // meet.google.com/new either shows a pre-join page or puts the host straight into the call.
+  const inCall = button(host, /leave call/i);
+  const joinButton = button(host, /^(join now|start now|join)$/i);
+  await inCall.or(joinButton).waitFor({ timeout: 60000 }).catch(async (e) => {
     await shot(host, 'host-prejoin');
-    throw new Error(`host pre-join page: ${host.url()} ${e.message}`);
+    throw new Error(`host: neither a join button nor the call at ${host.url()}: ${e.message}`);
   });
-  await host.keyboard.press('Control+d').catch(() => {}); // mic off before joining
-  await button(host, /join now|start now|join$/i).click();
-  await button(host, /leave call/i).waitFor({ timeout: 60000 });
+  if (!(await inCall.isVisible())) await joinButton.click();
+  await inCall.waitFor({ timeout: 60000 });
+  await dismissTips(host);
+  await button(host, /turn off microphone/i).click({ timeout: 3000 }).catch(() => {}); // the host stays silent
   const url = host.url().split('?')[0];
   check('a real Google Meet is created and the host is in it', /meet\.google\.com\/[a-z]{3}-[a-z]{4}-[a-z]{3}/.test(url), url);
-  await button(host, /^close$|got it|dismiss/i).click({ timeout: 3000 }).catch(() => {});
 
   // 2. The two voice agents and the recorder join as guests; the host admits them.
   const danaCtx = await launch('dana');
