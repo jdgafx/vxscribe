@@ -296,6 +296,9 @@ const handlers = {
     try {
       capturing = await startCapture(streamId);
     } catch (err) {
+      // Stop came in while the devices were opening and the session is being saved: whatever
+      // failed here (the mic itself, say) must not cut that save short.
+      if (r && (rec !== r || r.status === 'saving')) return { session: session.id, stopped: true };
       if (r && rec === r) {
         r.uplink.close();
         rec = null;
