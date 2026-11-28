@@ -75,3 +75,25 @@ input[type=text], input[type=password] {
 table { width: 100%; border-collapse: collapse; }
 td { padding: 6px 4px; border-top: 1px solid var(--line); vertical-align: top; }
 a { color: var(--accent); }
+/* The recording light in the popup: same red as the toolbar badge, impossible to miss. */
+.recbar {
+  display: flex; align-items: center; gap: 8px; padding: 9px 12px; border-radius: 8px;
+  background: #d93025; color: #fff; font-weight: 700; font-size: 15px; font-variant-numeric: tabular-nums;
+}
+.recdot { width: 11px; height: 11px; border-radius: 50%; background: #fff; animation: pulse 1.2s infinite; }
+.ok { color: var(--ok); }
+.footer { margin: 10px 0 0; }
+.step { display: flex; gap: 10px; align-items: flex-start; }
+.step > .num {
+  flex: none; width: 22px; height: 22px; border-radius: 50%; background: var(--line); color: var(--ink);
+  display: inline-flex; align-items: center; justify-content: center; font-weight: 700; font-size: 12px;
+}
+.step.done > .num { background: var(--ok); color: #fff; }
+.step > .body { flex: 1; min-width: 0; }
+.step h3 { margin: 1px 0 6px; font-size: 14px; }
+.bigmeter { height: 14px; background: var(--line); border-radius: 7px; overflow: hidden; }
+.bigmeter > i { display: block; height: 100%; width: 0; background: var(--ok); transition: width .08s; }
+.pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--line); }
+.pill.good { background: color-mix(in srgb, var(--ok) 18%, transparent); color: var(--ok); }
+.pill.bad { background: color-mix(in srgb, var(--rec) 18%, transparent); color: var(--rec); }
+audio { width: 100%; }
