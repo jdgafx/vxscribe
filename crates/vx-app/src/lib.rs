@@ -14,6 +14,7 @@ pub mod recording;
 pub mod server;
 pub mod settings;
 pub mod systemd;
+pub mod transcript_export;
 pub mod tray;
 
 #[cfg(test)]

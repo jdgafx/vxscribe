@@ -361,11 +361,11 @@ pub fn deepgram_query(request: &SttRequest, model: &str) -> Vec<(String, String)
         ("smart_format".to_owned(), "true".to_owned()),
         ("punctuate".to_owned(), "true".to_owned()),
         ("redact_usage".to_owned(), "true".to_owned()),
+        // Utterances split at pauses and at every diarized speaker change, on one channel or two,
+        // so each becomes one transcript segment with one speaker.
+        ("paragraphs".to_owned(), "true".to_owned()),
+        ("utterances".to_owned(), "true".to_owned()),
     ];
-    if stereo {
-        query.push(("paragraphs".to_owned(), "true".to_owned()));
-        query.push(("utterances".to_owned(), "true".to_owned()));
-    }
     if let Some(language) = request.language.as_ref().filter(|s| !s.trim().is_empty()) {
         query.push(("language".to_owned(), language.trim().to_owned()));
     }
@@ -1008,7 +1008,6 @@ mod tests {
         let query = deepgram_query(&req, "nova-3");
         assert!(query.contains(&("diarize".to_owned(), "false".to_owned())));
         assert!(query.contains(&("multichannel".to_owned(), "false".to_owned())));
-        assert!(!query.iter().any(|(key, _)| key == "utterances"));
         // Multichannel on a mono file is meaningless; the layout still gates it.
         let mut mono = request(ChannelLayout::MonoExternal);
         mono.enable_multichannel = true;
@@ -1017,15 +1016,16 @@ mod tests {
     }
 
     #[test]
-    fn deepgram_mono_disables_multichannel_but_keeps_diarization() {
+    fn deepgram_mono_disables_multichannel_but_keeps_diarization_and_utterances() {
         let query = deepgram_query(&request(ChannelLayout::MonoExternal), "nova-3");
         assert!(query.contains(&("multichannel".to_owned(), "false".to_owned())));
         assert!(query.contains(&("diarize".to_owned(), "true".to_owned())));
-        assert!(
-            !query
-                .iter()
-                .any(|(key, _)| key == "paragraphs" || key == "utterances")
-        );
+        for key in ["paragraphs", "utterances", "smart_format", "punctuate"] {
+            assert!(
+                query.contains(&(key.to_owned(), "true".to_owned())),
+                "{key}"
+            );
+        }
     }
 
     #[test]
