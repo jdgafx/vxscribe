@@ -1,8 +1,8 @@
 <#
 VX Scribe installer for Windows 10 and 11: a step-by-step console wizard.
 
-  irm "$env:VX_INSTALL_BASE/install.ps1" | iex
-  curl.exe -fsSL "$env:VX_INSTALL_BASE/install.ps1" -o "$env:TEMP\vx-install.ps1"; powershell -ExecutionPolicy Bypass -File "$env:TEMP\vx-install.ps1"
+  irm https://raw.githubusercontent.com/jdgafx/vxscribe/main/install.ps1 | iex
+  curl.exe -fsSL https://raw.githubusercontent.com/jdgafx/vxscribe/main/install.ps1 -o "$env:TEMP\vx-install.ps1"; powershell -ExecutionPolicy Bypass -File "$env:TEMP\vx-install.ps1"
   .\install.ps1                       (from a checkout of the repository)
 
 It installs what the build needs with winget (Git, rustup, Node.js LTS, the Visual Studio C++
@@ -20,8 +20,8 @@ Options (switches when run as a file; the VX_* environment variables also work u
 Other settings: VX_REPO_URL, VX_REF, VX_BUILD_ENV_FILE, VX_CHROME_BIN, VX_CHROME_CDP_PORT,
 VX_RECORDING_WAIT_MIN, VX_INSTALL_NO_OPEN (see README.md).
 
-VX_INSTALL_BASE is where the four install scripts are served from. It is a placeholder until the
-repository has a public home (a GitHub raw URL: https://raw.githubusercontent.com/<owner>/<repo>/<branch>).
+VX_INSTALL_BASE is where the four install scripts are served from. The default is
+https://raw.githubusercontent.com/jdgafx/vxscribe/main; for a fork, set it to https://raw.githubusercontent.com/<owner>/<repo>/<branch>.
 #>
 param(
     [switch]$DryRun,
@@ -31,7 +31,7 @@ param(
     [switch]$AllowNoGoogle
 )
 
-$VX_INSTALL_BASE = if ($env:VX_INSTALL_BASE) { $env:VX_INSTALL_BASE } else { 'https://VX_INSTALL_BASE.invalid' }
+$VX_INSTALL_BASE = if ($env:VX_INSTALL_BASE) { $env:VX_INSTALL_BASE } else { 'https://raw.githubusercontent.com/jdgafx/vxscribe/main' }
 
 function Install-VXScribe {
     # A console wizard: Write-Host is what draws it. Nested helpers read the switches from this scope.

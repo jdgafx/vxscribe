@@ -5,7 +5,7 @@
 # sinks only), separate daemon instance on its own port with private HOME/XDG dirs. Usage: desktop-kill.sh BIN
 set -uo pipefail
 BIN=${1:?usage: desktop-kill.sh BIN}
-FIX=${VX_FIXTURES:-/home/chris2/dev/user-checks/vxscribe/fixtures}  # speaker_a.wav (mic) and speaker_b.wav (speakers)
+FIX=${VX_FIXTURES:-$HOME/dev/user-checks/vxscribe/fixtures}  # speaker_a.wav (mic) and speaker_b.wav (speakers)
 RUN="$(mktemp -d "$XDG_RUNTIME_DIR/vxf.XXXXXX")"; chmod 700 "$RUN"
 mkdir -p "$RUN/pwcfg" "$RUN/home" "$RUN/xdg/config/universal-vxscribe" "$RUN/xdg/data" "$RUN/xdg/state"
 PIDS=(); FAILS=0

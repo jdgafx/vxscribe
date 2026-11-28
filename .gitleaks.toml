@@ -1,0 +1,13 @@
+# gitleaks config for this repository: the default rules plus the known test fixtures below.
+# Add a fixture here only when it is plainly fake; never allowlist a real value.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Test fixtures and public values"
+regexes = [
+  '''^GOCSPX-test_[A-Za-z0-9_]+$''',                    # fake Google client secret in server.rs tests
+  '''^aai_test_key_[0-9]+$''',                          # fake AssemblyAI key in server.rs tests
+  '''^dGhlIHNhbXBsZSBub25jZQ==$''',                     # RFC 6455 sample Sec-WebSocket-Key
+  '''^MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA''',  # extension manifest "key": an RSA *public* key
+]

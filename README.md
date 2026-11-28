@@ -8,36 +8,29 @@ for a live transcript.
 VX Scribe is not in the Chrome Web Store. The installer below builds it on your computer and
 then shows you how to load it into Chrome. Loading it takes two clicks.
 
-> **Install address.** The commands below use `VX_INSTALL_BASE`, the web address the install
-> scripts are served from. It is a placeholder until the repository has a public home. For a
-> GitHub repository it is the raw address, `https://raw.githubusercontent.com/<owner>/<repo>/<branch>`,
-> and the installer clones `https://github.com/<owner>/<repo>.git` at that branch. To install from
-> another host, also set `VX_REPO_URL` to the git URL. Until then, run the scripts from a checkout
-> (see "From a checkout").
-
-```sh
-export VX_INSTALL_BASE="https://raw.githubusercontent.com/<owner>/<repo>/<branch>"   # placeholder
-```
+The install scripts are served from `https://raw.githubusercontent.com/jdgafx/vxscribe/main`. The installer clones
+`https://github.com/jdgafx/vxscribe.git` at `main` and builds it. To install from a fork, set
+`VX_INSTALL_BASE` to `https://raw.githubusercontent.com/<owner>/<repo>/<branch>` (any other host:
+also set `VX_REPO_URL` to the git URL).
 
 ## Install
 
 ### Linux and macOS
 
 ```sh
-curl -fsSL "$VX_INSTALL_BASE/install.sh" | bash
+curl -fsSL https://raw.githubusercontent.com/jdgafx/vxscribe/main/install.sh | bash
 ```
 
 ### Windows 10 and 11 (PowerShell)
 
 ```powershell
-$env:VX_INSTALL_BASE = "https://raw.githubusercontent.com/<owner>/<repo>/<branch>"   # placeholder
-irm "$env:VX_INSTALL_BASE/install.ps1" | iex
+irm https://raw.githubusercontent.com/jdgafx/vxscribe/main/install.ps1 | iex
 ```
 
 Or with curl:
 
 ```powershell
-curl.exe -fsSL "$env:VX_INSTALL_BASE/install.ps1" -o "$env:TEMP\vx-install.ps1"; powershell -ExecutionPolicy Bypass -File "$env:TEMP\vx-install.ps1"
+curl.exe -fsSL https://raw.githubusercontent.com/jdgafx/vxscribe/main/install.ps1 -o "$env:TEMP\vx-install.ps1"; powershell -ExecutionPolicy Bypass -File "$env:TEMP\vx-install.ps1"
 ```
 
 ### From a checkout
@@ -83,6 +76,30 @@ sign-in app and says so, and Connect Google then asks for a sign-in app in Setti
 The installer will not replace a build that has the built-in Google sign-in app with one that
 lacks it unless you pass `--allow-no-google`.
 
+**Google is optional.** Recording, live transcripts and local notes work without any Google
+account. Google sign-in is only for Calendar matching and publishing meetings to Drive. No Google
+client ID or secret is in this repository, and none is ever committed: the build reads them from
+the environment only. To get the built-in Connect Google, bring your own OAuth client:
+
+1. In the [Google Cloud console](https://console.cloud.google.com/apis/credentials), create a
+   project, enable the Google Drive API and Google Calendar API, and set up the OAuth consent
+   screen (add yourself as a test user while it is in testing).
+2. Create an OAuth client ID of type **Desktop app**.
+3. Put its two values in a private file outside the repository, for example
+   `~/.config/vxscribe-build.env`:
+
+   ```sh
+   VXSCRIBE_GOOGLE_CLIENT_ID=<your-client-id>.apps.googleusercontent.com
+   VXSCRIBE_GOOGLE_CLIENT_SECRET=<your-client-secret>
+   ```
+
+4. Install with `VX_BUILD_ENV_FILE=~/.config/vxscribe-build.env` set (or export the two
+   variables). Without them, pass `--allow-no-google`: the build has no built-in sign-in app,
+   and you can still add your client later in Settings › Sign-in apps.
+
+Google's documentation says a Desktop-app client secret is not treated as confidential, but it
+still does not belong in git: `.env`, `.env.*`, `*.env` and `secrets.json` are ignored.
+
 ## Load the extension in Chrome (one time)
 
 Chrome only loads an extension that is not from the Chrome Web Store when you pick it yourself.
@@ -124,15 +141,15 @@ The uninstaller keeps your recordings, meetings and settings unless you ask it t
 
 ```sh
 # Linux, macOS
-curl -fsSL "$VX_INSTALL_BASE/uninstall.sh" | bash                  # keeps recordings
-curl -fsSL "$VX_INSTALL_BASE/uninstall.sh" | bash -s -- --purge    # deletes them too
+curl -fsSL https://raw.githubusercontent.com/jdgafx/vxscribe/main/uninstall.sh | bash                  # keeps recordings
+curl -fsSL https://raw.githubusercontent.com/jdgafx/vxscribe/main/uninstall.sh | bash -s -- --purge    # deletes them too
 bash uninstall.sh [--purge]                                         # from a checkout
 ```
 
 ```powershell
 # Windows
-irm "$env:VX_INSTALL_BASE/uninstall.ps1" | iex                      # keeps recordings
-$env:VX_PURGE=1; irm "$env:VX_INSTALL_BASE/uninstall.ps1" | iex     # deletes them too
+irm https://raw.githubusercontent.com/jdgafx/vxscribe/main/uninstall.ps1 | iex                      # keeps recordings
+$env:VX_PURGE=1; irm https://raw.githubusercontent.com/jdgafx/vxscribe/main/uninstall.ps1 | iex     # deletes them too
 .\uninstall.ps1 [-Purge]                                            # from a checkout
 ```
 
@@ -215,3 +232,14 @@ node installer/tools/annotate-screenshots.cjs /tmp/vx-shots installer/assets   #
 ```
 
 For how the daemon and the extension work, see [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## How updates reach this repository
+
+Development happens on a private branch with its own history. Public `main` has unrelated
+history: each release copies that branch's tree onto `main` as one commit, after a secret scan.
+`scripts/publish-public.sh` does this. It runs gitleaks and a check for personal identifiers on
+the exact tree first and stops if either finds anything.
+
+## License
+
+MIT, as declared in `Cargo.toml`. See [LICENSE](LICENSE).

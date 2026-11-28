@@ -26,3 +26,27 @@ android/build/
 # Chrome extension build output
 extension/dist/
 extension/node_modules/
+
+# Secrets and credentials: never committed (the build reads them from the environment)
+*.env
+!.env.example
+cloud-env.txt
+secrets*.json
+credentials*.json
+client_secret*.json
+token*.json
+owner_token
+*.pem
+*.key
+*.crx
+*.p12
+
+# Personal recordings and transcripts
+*.pcm
+*.mp3
+*.m4a
+*.webm
+*.aac
+/recordings/
+/meetings/
+/live/

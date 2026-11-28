@@ -1,8 +1,8 @@
 <#
 VX Scribe uninstaller for Windows 10 and 11.
 
-  irm "$env:VX_INSTALL_BASE/uninstall.ps1" | iex                                  (keeps your recordings)
-  $env:VX_PURGE=1; irm "$env:VX_INSTALL_BASE/uninstall.ps1" | iex                 (deletes them too)
+  irm https://raw.githubusercontent.com/jdgafx/vxscribe/main/uninstall.ps1 | iex                (keeps your recordings)
+  $env:VX_PURGE=1; irm https://raw.githubusercontent.com/jdgafx/vxscribe/main/uninstall.ps1 | iex   (deletes them too)
   .\uninstall.ps1 [-Purge] [-DryRun] [-Force]                                     (from a checkout)
 
 Removes the sign-in task (or Startup shortcut), the vxscribe daemon, the Chrome pairing helper,

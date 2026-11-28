@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # VX Scribe installer for Linux and macOS: a step-by-step terminal wizard.
 #
-#   curl -fsSL "$VX_INSTALL_BASE/install.sh" | bash          # from the web
+#   curl -fsSL https://raw.githubusercontent.com/jdgafx/vxscribe/main/install.sh | bash   # from the web
 #   bash install.sh                                           # from a checkout of the repo
 #
 # It installs what the build needs (Rust via rustup, Node, a C compiler, the audio libraries),
@@ -11,10 +11,10 @@
 # Run it again to update in place. Options: bash install.sh --help
 #
 # VX_INSTALL_BASE is where install.sh, uninstall.sh, install.ps1 and uninstall.ps1 are served from.
-# It is a placeholder until the repository has a public home. For a GitHub repository use the
-# raw URL, e.g. https://raw.githubusercontent.com/<owner>/<repo>/<branch>: the installer then
-# clones https://github.com/<owner>/<repo>.git at <branch>. Any other host: also set VX_REPO_URL.
-VX_INSTALL_BASE="${VX_INSTALL_BASE:-https://VX_INSTALL_BASE.invalid}"
+# The default is this repository's GitHub raw URL. For a fork, set it to
+# https://raw.githubusercontent.com/<owner>/<repo>/<branch>: the installer then clones
+# https://github.com/<owner>/<repo>.git at <branch>. Any other host: also set VX_REPO_URL.
+VX_INSTALL_BASE="${VX_INSTALL_BASE:-https://raw.githubusercontent.com/jdgafx/vxscribe/main}"
 
 set -euo pipefail
 

@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # VX Scribe uninstaller for Linux and macOS.
 #
-#   curl -fsSL "$VX_INSTALL_BASE/uninstall.sh" | bash                 # keeps your recordings
-#   curl -fsSL "$VX_INSTALL_BASE/uninstall.sh" | bash -s -- --purge   # deletes them too
+#   curl -fsSL https://raw.githubusercontent.com/jdgafx/vxscribe/main/uninstall.sh | bash                 # keeps your recordings
+#   curl -fsSL https://raw.githubusercontent.com/jdgafx/vxscribe/main/uninstall.sh | bash -s -- --purge   # deletes them too
 #   bash uninstall.sh [--purge] [--dry-run] [--force]                  # from a checkout
 #
 # Removes the autostart (systemd user service / launchd agent), the vxscribe binary, the Chrome
 # pairing helper and the installed extension folder. Recordings, meetings, the database and your
 # settings stay where they are unless you pass --purge. Chrome itself keeps the extension listed
 # until you remove it on chrome://extensions (Chrome does not let a script do that).
-VX_INSTALL_BASE="${VX_INSTALL_BASE:-https://VX_INSTALL_BASE.invalid}"
+VX_INSTALL_BASE="${VX_INSTALL_BASE:-https://raw.githubusercontent.com/jdgafx/vxscribe/main}"
 
 set -euo pipefail
 
