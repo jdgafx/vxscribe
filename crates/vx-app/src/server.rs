@@ -194,6 +194,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(settings::save_key).delete(settings::remove_key),
         )
         .route("/api/providers/test", post(settings::test_provider))
+        .route("/api/providers/verify", post(settings::verify_key))
         .route(
             "/api/upload",
             post(upload_handler).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
