@@ -165,14 +165,24 @@ async function start({ mode, streamId, tab }) {
   } catch (err) {
     reply = { ok: false, error: err.message || String(err) };
   }
+  const now = await getLocal('activeSession');
   if (!reply.ok) {
+    // Stop was pressed while the microphone was opening: that session is being saved, or already
+    // is (its recorder page may have closed before this start could answer). Not a failed start.
+    const last = await getLocal('lastSession');
+    if (last?.id === session.id || (now?.id === session.id && now.state === 'stopping')) {
+      await setMicOpen(false);
+      return { session, stopped: true };
+    }
     await chrome.storage.local.remove('activeSession');
     await closeOffscreenIfIdle();
     await setMicOpen(false);
     throw new Error(reply.error);
   }
-  await setMicOpen(true);
-  return { session };
+  // Stop pressed while the microphone was opening: the recorder closed it again and is saving.
+  const recording = !reply.stopped && now?.id === session.id && now.state === 'recording';
+  await setMicOpen(recording);
+  return { session, stopped: !recording };
 }
 
 /** After a browser or extension restart: upload what was buffered; recording waits for the user. */

@@ -68,36 +68,63 @@ function monoInput(ctx, stream) {
   return { source, mono };
 }
 
+/** False once Stop was pressed (or the session closed) while the devices were opening. */
+function stillWanted(r) {
+  return rec === r && r.status !== 'saving';
+}
+
 /** Open the microphone (and the tab) only now, on Record. Anything that fails after that
- *  releases them again before the error goes on, so a failed start never leaves the mic open. */
+ *  releases them again before the error goes on, so a failed start never leaves the mic open.
+ *  Returns false when Stop came in while they were opening: they are closed again at once and
+ *  nothing is recorded (the session is already being saved, so this is not a failed start). */
 async function startCapture(streamId) {
+  const r = rec;
+  if (!r) return false;
+  const mode = r.session.mode;
   const mic = await navigator.mediaDevices.getUserMedia(micConstraints());
   let tab = null;
   let ctx = null;
   try {
-    if (rec.session.mode === 'meeting') {
+    if (!stillWanted(r)) {
+      stopStreams(mic);
+      return false;
+    }
+    if (mode === 'meeting') {
       try {
         tab = await tabStream(streamId);
       } catch (err) {
         throw new Error(`Could not capture the tab's audio: ${err.message}`);
       }
+      if (!stillWanted(r)) {
+        stopStreams(mic, tab);
+        return false;
+      }
     }
-    if (!rec) throw new Error('the recording was closed while the microphone opened');
     ctx = new AudioContext({ sampleRate: SAMPLE_RATE, latencyHint: 'playback' });
-    await buildGraph(ctx, mic, tab);
+    await buildGraph(r, ctx, mic, tab);
   } catch (err) {
-    const c = rec?.capture;
-    if (rec) rec.capture = null;
+    const c = r.capture;
+    r.capture = null;
     await releaseCapture(c || { mic, tab, ctx });
     stopStreams(mic, tab);
+    if (!stillWanted(r)) return false;
     throw err;
   }
-  // Stop came in while the microphone was opening: close it again right away.
-  if (rec?.status === 'saving') await stopCapture();
+  // Stop came in while the graph was being built: close it again right away.
+  if (!stillWanted(r)) {
+    if (rec === r) await stopCapture();
+    else {
+      const c = r.capture;
+      r.capture = null;
+      await releaseCapture(c);
+    }
+    return false;
+  }
+  return true;
 }
 
-async function buildGraph(ctx, mic, tab) {
-  const { session, settings } = rec;
+async function buildGraph(r, ctx, mic, tab) {
+  const { session, settings } = r;
   const channels = session.mode === 'meeting' ? 2 : 1;
   await ctx.audioWorklet.addModule('capture-worklet.js');
   const merger = ctx.createChannelMerger(channels);
@@ -118,7 +145,7 @@ async function buildGraph(ctx, mic, tab) {
   const micIn = monoInput(ctx, mic);
   micIn.mono.connect(merger, 0, 0);
   const capture = { ctx, merger, node, mic, micIn, tab: null, tabIn: null, playCtx: null, gates: null };
-  rec.capture = capture;
+  r.capture = capture;
   if (tab) attachTabStream(tab);
 
   const gates = [new VadGate({ enabled: settings.gateMic })];
@@ -126,9 +153,9 @@ async function buildGraph(ctx, mic, tab) {
   capture.gates = gates;
   const levels = { at: 0 };
   const assembler = new FrameAssembler(channels, (bytes) => {
-    rec.uplink.push(bytes).catch((err) => report(`frame not queued: ${err.message}`));
+    r.uplink.push(bytes).catch((err) => report(`frame not queued: ${err.message}`));
   });
-  rec.assembler = assembler;
+  r.assembler = assembler;
   node.port.onmessage = ({ data }) => {
     if (data.flushed) return capture.onFlushed?.(data.channels);
     const gated = data.channels.map((block, i) => gates[i].process(block));
@@ -137,14 +164,14 @@ async function buildGraph(ctx, mic, tab) {
     if (now - levels.at > 250) {
       levels.at = now;
       const rms = data.channels.map((b) => Math.sqrt(b.reduce((a, v) => a + v * v, 0) / b.length));
-      emit({ type: 'levels', rms, speaking: gates.map((g) => g.speaking), stats: rec.uplink.stats });
+      emit({ type: 'levels', rms, speaking: gates.map((g) => g.speaking), stats: r.uplink.stats });
     }
   };
   mic.getAudioTracks()[0].addEventListener('ended', () => {
     emit({ type: 'capture', event: 'mic-ended', message: 'The microphone stopped (unplugged or switched). Trying the default microphone again.' });
     reacquireMic().catch((err) => report(err));
   });
-  if (rec.status !== 'saving') rec.status = 'recording';
+  if (r.status !== 'saving') r.status = 'recording';
 }
 
 async function reacquireMic() {
@@ -215,33 +242,36 @@ function flushWorklet(c) {
 }
 
 async function stopCapture() {
-  const c = rec?.capture;
+  const r = rec;
+  const c = r?.capture;
   if (!c) return;
-  rec.capture = null;
+  r.capture = null;
   // The microphone is let go at once; what the chain still holds (the worklet's part-filled block and the
   // speech gate's 200 ms pre-roll: the end of the last word) is sent before the recording closes.
   stopStreams(c.mic, c.tab);
   // A Stop that came while the microphone was opening has already closed the uplink: nothing more can be queued.
-  const drain = Boolean(c.node && c.gates && rec?.assembler && !rec.uplink?.stopping);
+  const drain = Boolean(c.node && c.gates && r.assembler && !r.uplink?.stopping);
   const partial = drain ? await flushWorklet(c) : null;
-  if (drain && rec?.assembler) drainTail(c.gates, rec.assembler, partial); // queued before the contexts close
+  if (drain && r.assembler) drainTail(c.gates, r.assembler, partial); // queued before the contexts close
   await releaseCapture(c);
   // Keep the last partial frame: pad it to 100 ms with silence.
-  const a = rec.assembler;
-  if (a && a.fill > 0 && !rec.uplink?.stopping) a.push(Array.from({ length: a.channels }, () => new Float32Array(SAMPLES_PER_FRAME - a.fill)));
-  rec.assembler = null;
+  const a = r.assembler;
+  if (a && a.fill > 0 && !r.uplink?.stopping) a.push(Array.from({ length: a.channels }, () => new Float32Array(SAMPLES_PER_FRAME - a.fill)));
+  r.assembler = null;
 }
 
 async function openSession(session, daemon, settings) {
   if (rec && rec.session.id !== session.id) throw new Error('another recording is open in the recorder');
   if (rec) {
     rec.settings = settings;
-    return;
+    return rec;
   }
-  rec = { session, daemon, settings, transcript: new LiveTranscript(), status: 'connecting', deepgram: null, uplinkState: null };
-  rec.uplink = new Uplink({ session, store, daemon, onEvent: emit });
-  await rec.uplink.init();
-  rec.uplink.start();
+  const r = { session, daemon, settings, transcript: new LiveTranscript(), status: 'connecting', deepgram: null, uplinkState: null };
+  r.uplink = new Uplink({ session, store, daemon, onEvent: emit });
+  rec = r;
+  await r.uplink.init();
+  r.uplink.start();
+  return r;
 }
 
 function finishInBackground() {
@@ -261,24 +291,28 @@ function finishInBackground() {
 
 const handlers = {
   async start({ session, daemon, streamId, settings }) {
-    await openSession(session, daemon, settings);
+    const r = await openSession(session, daemon, settings);
+    let capturing;
     try {
-      await startCapture(streamId);
+      capturing = await startCapture(streamId);
     } catch (err) {
-      rec.uplink.close();
-      rec = null;
+      if (r && rec === r) {
+        r.uplink.close();
+        rec = null;
+      }
       throw err;
     }
-    return { session: session.id };
+    // stopped: Stop was pressed while the microphone was opening; the session is saved without audio.
+    return { session: session.id, stopped: !capturing };
   },
   async resume({ session, daemon, capture, finish, streamId, settings }) {
-    await openSession(session, daemon, settings);
-    if (capture && !rec.capture) await startCapture(streamId);
-    if (finish) {
+    const r = await openSession(session, daemon, settings);
+    if (capture && !r.capture) await startCapture(streamId);
+    if (finish && rec === r && r.status !== 'saving') {
       await stopCapture();
       finishInBackground();
     }
-    return { status: rec.status };
+    return { status: rec === r ? r.status : 'saved' };
   },
   async stop() {
     if (!rec) throw new Error('nothing is recording');
