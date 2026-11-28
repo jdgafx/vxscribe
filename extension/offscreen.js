@@ -5,7 +5,7 @@
 // Both are resampled to 16 kHz by the AudioContext, gated by the speech detector, cut into
 // 100 ms frames, saved to IndexedDB and streamed to the daemon (lib/uplink.js).
 
-import { VadGate } from './lib/vad.js';
+import { VadGate, drainTail } from './lib/vad.js';
 import { FrameAssembler, SAMPLE_RATE, SAMPLES_PER_FRAME } from './lib/pcm.js';
 import { Uplink } from './lib/uplink.js';
 import { IdbFrameStore } from './lib/frame-store.js';
@@ -117,18 +117,20 @@ async function buildGraph(ctx, mic, tab) {
 
   const micIn = monoInput(ctx, mic);
   micIn.mono.connect(merger, 0, 0);
-  const capture = { ctx, merger, node, mic, micIn, tab: null, tabIn: null, playCtx: null };
+  const capture = { ctx, merger, node, mic, micIn, tab: null, tabIn: null, playCtx: null, gates: null };
   rec.capture = capture;
   if (tab) attachTabStream(tab);
 
   const gates = [new VadGate({ enabled: settings.gateMic })];
   if (channels === 2) gates.push(new VadGate({ enabled: settings.gateTab, snrDb: 6 }));
+  capture.gates = gates;
   const levels = { at: 0 };
   const assembler = new FrameAssembler(channels, (bytes) => {
     rec.uplink.push(bytes).catch((err) => report(`frame not queued: ${err.message}`));
   });
   rec.assembler = assembler;
   node.port.onmessage = ({ data }) => {
+    if (data.flushed) return capture.onFlushed?.(data.channels);
     const gated = data.channels.map((block, i) => gates[i].process(block));
     assembler.push(gated);
     const now = performance.now();
@@ -195,14 +197,38 @@ function attachTabStream(tab) {
   });
 }
 
+/** The worklet's part-filled block, or null if it does not answer in time. */
+function flushWorklet(c) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), 250);
+    c.onFlushed = (channels) => {
+      clearTimeout(timer);
+      resolve(channels);
+    };
+    try {
+      c.node.port.postMessage({ type: 'flush' });
+    } catch {
+      clearTimeout(timer);
+      resolve(null);
+    }
+  });
+}
+
 async function stopCapture() {
   const c = rec?.capture;
   if (!c) return;
   rec.capture = null;
+  // The microphone is let go at once; what the chain still holds (the worklet's part-filled block and the
+  // speech gate's 200 ms pre-roll: the end of the last word) is sent before the recording closes.
+  stopStreams(c.mic, c.tab);
+  // A Stop that came while the microphone was opening has already closed the uplink: nothing more can be queued.
+  const drain = Boolean(c.node && c.gates && rec?.assembler && !rec.uplink?.stopping);
+  const partial = drain ? await flushWorklet(c) : null;
+  if (drain && rec?.assembler) drainTail(c.gates, rec.assembler, partial); // queued before the contexts close
   await releaseCapture(c);
   // Keep the last partial frame: pad it to 100 ms with silence.
   const a = rec.assembler;
-  if (a && a.fill > 0) a.push(Array.from({ length: a.channels }, () => new Float32Array(SAMPLES_PER_FRAME - a.fill)));
+  if (a && a.fill > 0 && !rec.uplink?.stopping) a.push(Array.from({ length: a.channels }, () => new Float32Array(SAMPLES_PER_FRAME - a.fill)));
   rec.assembler = null;
 }
 

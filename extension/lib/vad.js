@@ -157,3 +157,24 @@ export class VadGate {
     return out;
   }
 }
+
+/**
+ * Stop: push out what is still inside the capture chain, so the end of the last word reaches the
+ * transcript: the worklet's part-filled block (`partial`, per channel, any length; padded with
+ * silence to whole subframes) and then each gate's pre-roll delay line (fed silence to empty it).
+ * Every channel gets the same number of samples, so the channels stay aligned.
+ */
+export function drainTail(gates, assembler, partial) {
+  const sub = gates[0].sub;
+  if (partial && partial[0]?.length) {
+    const n = Math.ceil(partial[0].length / sub) * sub;
+    const padded = gates.map((_, i) => {
+      const p = new Float32Array(n);
+      if (partial[i]) p.set(partial[i]);
+      return p;
+    });
+    assembler.push(padded.map((b, i) => gates[i].process(b)));
+  }
+  const delay = gates[0].latencySamples;
+  if (delay) assembler.push(gates.map((g) => g.process(new Float32Array(delay))));
+}
