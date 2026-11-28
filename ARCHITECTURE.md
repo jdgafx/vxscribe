@@ -92,6 +92,9 @@ Botless live transcript for dictation and any browser meeting. The extension rec
   - The daemon appends frames to `<data>/live/<id>/audio.pcm` and fsyncs before acking (`crates/vx-app/src/live.rs`).
   - Reconnects use backoff with jitter. `ready.next_seq` says how many frames the daemon already holds, and the extension replays the rest.
   - A daemon restart reopens open sessions from disk (`live::recover`).
+  - A full disk is not fatal. A frame whose write fails is cut back off `audio.pcm` (a torn frame would shift every later frame), the daemon sends a non-fatal `error` and closes, and the extension reconnects with backoff and resends from the last durable frame. `ready.next_seq` counts only fsynced frames.
+  - If Deepgram stays unreachable for 30 s after Stop (with all audio in), the meeting is saved anyway and queued for batch transcription, which retries by itself.
+  - Fault-tested end to end with `test/e2e/fault/` (see there): daemon SIGKILL mid-stream, Deepgram connection cut, half-open stall, full disk, offline at Stop, and SIGKILL of a desktop recording.
 - **Deepgram (`crates/vx-providers/src/live.rs`):**
   - Streaming parameters: `wss://api.deepgram.com/v1/listen?model=nova-3&encoding=linear16&sample_rate=16000&channels=N&multichannel=…&diarize=true&smart_format=true&punctuate=true&interim_results=true&vad_events=true&endpointing=300&utterance_end_ms=1000`.
   - The worker streams from the disk file. After a drop it reconnects and replays from the earliest point no channel has finalized, and `Stitcher` offsets the new connection's timestamps and drops words already final.

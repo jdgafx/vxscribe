@@ -49,6 +49,9 @@ const FRAME_HEADER: usize = 4;
 /// Faster than real time when catching up on a backlog (after a drop or daemon restart).
 const BACKLOG_FRAME_GAP: Duration = Duration::from_millis(25);
 const IDLE_CLOSE_AFTER: Duration = Duration::from_secs(10);
+/// After Stop, with every frame on disk, how long an unreachable Deepgram may hold up saving the meeting.
+/// Past this the meeting is saved and queued for batch transcription (which retries by itself).
+const STOP_OFFLINE_GIVE_UP: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -177,9 +180,24 @@ impl LiveSession {
                 expected: audio.frames,
             });
         }
-        audio.file.write_all(pcm).await?;
         // tokio hands writes to a background task; flush so the worker can read the frame now.
-        audio.file.flush().await?;
+        let written = match audio.file.write_all(pcm).await {
+            Ok(()) => audio.file.flush().await,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = written {
+            // A full disk can leave part of the frame in the file. Cut it back to the last whole frame, or
+            // every later frame would land off its boundary and the saved audio would be garbled from here on.
+            let keep = audio.frames * pcm.len() as u64;
+            let cut = async {
+                audio.file.set_len(keep).await?;
+                audio.file.seek(SeekFrom::Start(keep)).await
+            };
+            if let Err(cut_err) = cut.await {
+                tracing::error!(session = %self.id, error = %cut_err, "could not cut a torn frame off the live audio file");
+            }
+            return Err(err.into());
+        }
         audio.frames += 1;
         self.frames_tx.send_replace(audio.frames);
         Ok(FrameOutcome::Written)
@@ -446,6 +464,8 @@ async fn run_worker(state: &Arc<AppState>, s: &Arc<LiveSession>) -> bool {
     let mut frames_rx = s.frames_tx.subscribe();
     let mut stop_rx = s.stop_tx.subscribe();
     let mut backoff = Backoff { attempt: 0 };
+    // Set at the first failed connection after Stop with all audio in; cleared by any finished stream.
+    let mut offline_after_stop: Option<tokio::time::Instant> = None;
     loop {
         let frames = *frames_rx.borrow_and_update();
         let stop = *stop_rx.borrow_and_update();
@@ -486,6 +506,7 @@ async fn run_worker(state: &Arc<AppState>, s: &Arc<LiveSession>) -> bool {
         match stream_once(s, &key, start, &mut frames_rx, &mut stop_rx).await {
             Ok(ConnectionEnd::Flushed { through }) => {
                 backoff = Backoff { attempt: 0 };
+                offline_after_stop = None;
                 let _ = s.update_meta(|m| {
                     m.flushed_frames = m.flushed_frames.max(through);
                     m.transcription_problem = None;
@@ -493,7 +514,25 @@ async fn run_worker(state: &Arc<AppState>, s: &Arc<LiveSession>) -> bool {
                 s.emit(json!({"type": "status", "deepgram": "idle"}));
             }
             Ok(ConnectionEnd::Dropped(why)) | Err(StreamError::Retry(why)) => {
-                let wait = backoff.next();
+                if stop.is_some_and(|total| frames >= total) {
+                    let since = *offline_after_stop.get_or_insert_with(tokio::time::Instant::now);
+                    if since.elapsed() >= STOP_OFFLINE_GIVE_UP {
+                        // Without this a Stop while offline never saved the meeting: no FLAC, no library
+                        // entry, the extension waiting on "saving" until the network came back.
+                        let why = format!(
+                            "Deepgram could not be reached for {} s after Stop ({why}). The recording is saved and queued for transcription, which retries by itself.",
+                            STOP_OFFLINE_GIVE_UP.as_secs()
+                        );
+                        tracing::warn!(session = %s.id, %why, "saving the live session without its live transcript");
+                        s.emit(json!({"type": "status", "deepgram": "error", "message": why}));
+                        let _ = s.update_meta(|m| m.transcription_problem = Some(why.clone()));
+                        return false;
+                    }
+                }
+                let mut wait = backoff.next();
+                if offline_after_stop.is_some() {
+                    wait = wait.min(Duration::from_secs(5)); // someone is waiting on the save
+                }
                 tracing::warn!(session = %s.id, %why, wait_ms = wait.as_millis() as u64, "Deepgram stream dropped; reconnecting");
                 s.emit(json!({"type": "status", "deepgram": "reconnecting", "message": why, "retry_ms": wait.as_millis() as u64}));
                 tokio::time::sleep(wait).await;
@@ -951,9 +990,11 @@ async fn serve_extension(state: Arc<AppState>, mut socket: WebSocket) {
     let session = match state.live.open(&hello).await {
         Ok(s) => s,
         Err(err) => {
+            // A disk error (full disk) passes: the extension keeps the audio and tries again. A refusal does not.
+            let fatal = !matches!(err, VxError::Io(_));
             let _ = send_json(
                 &mut socket,
-                json!({"type": "error", "fatal": true, "message": err.to_string()}),
+                json!({"type": "error", "fatal": fatal, "message": err.to_string()}),
             )
             .await;
             return;
@@ -966,8 +1007,16 @@ async fn serve_extension(state: Arc<AppState>, mut socket: WebSocket) {
         .iter()
         .map(|p| piece_json(session.mode, p))
         .collect();
+    // Only frames that are on disk count as held: the extension deletes its own copy of everything below.
+    let held = match session.sync().await {
+        Ok(held) => held,
+        Err(err) => {
+            let _ = send_json(&mut socket, json!({"type": "error", "fatal": false, "message": format!("cannot save audio: {err}; the extension keeps it and retries")})).await;
+            return;
+        }
+    };
     let ready = json!({
-        "type": "ready", "session_id": session.id, "next_seq": session.frames(),
+        "type": "ready", "session_id": session.id, "next_seq": held,
         "status": meta.status, "meeting_id": meta.meeting_id, "finals": pieces,
         "transcription_problem": meta.transcription_problem,
         "key_configured": deepgram_key(&state).is_some(),
@@ -982,7 +1031,7 @@ async fn serve_extension(state: Arc<AppState>, mut socket: WebSocket) {
     session.attached.fetch_add(1, Ordering::SeqCst);
     ensure_worker(&state, &session);
 
-    let mut acked = session.frames();
+    let mut acked = held;
     let mut tick = tokio::time::interval(Duration::from_millis(300));
     loop {
         tokio::select! {
@@ -998,7 +1047,12 @@ async fn serve_extension(state: Arc<AppState>, mut socket: WebSocket) {
                             if !send_json(&mut socket, json!({"type": "resend", "from": expected})).await { break; }
                         }
                         Err(err) => {
-                            let _ = send_json(&mut socket, json!({"type": "error", "fatal": true, "message": err.to_string()})).await;
+                            // Not fatal on a disk error: closing makes the extension reconnect with backoff and
+                            // resend from what is on disk, so a full disk that is cleared loses nothing.
+                            let fatal = !matches!(err, VxError::Io(_));
+                            let message = if fatal { err.to_string() } else { format!("cannot save audio: {err}; the extension keeps it and retries") };
+                            tracing::warn!(session = %session.id, %message, "live frame not saved");
+                            let _ = send_json(&mut socket, json!({"type": "error", "fatal": fatal, "message": message})).await;
                             break;
                         }
                     }
@@ -1034,7 +1088,9 @@ async fn serve_extension(state: Arc<AppState>, mut socket: WebSocket) {
                     }
                     Ok(_) => {}
                     Err(err) => {
-                        let _ = send_json(&mut socket, json!({"type": "error", "fatal": true, "message": format!("cannot save audio: {err}")})).await;
+                        let fatal = !matches!(err, VxError::Io(_));
+                        tracing::warn!(session = %session.id, error = %err, "live audio not synced to disk");
+                        let _ = send_json(&mut socket, json!({"type": "error", "fatal": fatal, "message": format!("cannot save audio: {err}; the extension keeps it and retries")})).await;
                         break;
                     }
                 }
