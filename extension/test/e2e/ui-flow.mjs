@@ -15,7 +15,7 @@
 //     daemon already uses and "Test it" passes (Deepgram GET /v1/projects, free); a bogus typed
 //     key is refused and not saved.
 //  2. Mic test: level meter + 3 s record and play back; the mic is released afterwards (pactl).
-//  3. Meeting: a tab plays the other voice (started by a real click); the popup records it plus
+//  3. Any tab, not a meeting: a local podcast page plays the other voice (started by a real click); the popup records it plus
 //     the mic (tabCapture allowed for this test Chromium with --allowlisted-extension-id, which
 //     stands in for the toolbar click). The light: badge REC + red icon, "Recording · m:ss" in
 //     the popup, Chrome's captured-tab list holds the tab.
@@ -168,18 +168,18 @@ function makeAudio() {
   const mic = join(work, 'mic.wav');
   const tab = join(work, 'tab.wav');
   const raw = join(work, 'mic-raw.wav');
-  execFileSync('bash', ['-c', `echo "$1" | "$2" -m "$3" -f "$4" >/dev/null 2>&1`, '_', 'This is my microphone. The weekly status meeting starts now, and I will share the project timeline.', piper, voice, raw]);
+  execFileSync('bash', ['-c', `echo "$1" | "$2" -m "$3" -f "$4" >/dev/null 2>&1`, '_', 'This is my microphone. I am listening to the podcast and taking notes on the project timeline.', piper, voice, raw]);
   execFileSync('sox', [raw, '-r', '48000', '-c', '1', '-b', '16', join(work, 'mic-1.wav'), 'norm', '-3', 'pad', '0', '1.2']);
   execFileSync('sox', [...Array(12).fill(join(work, 'mic-1.wav')), mic]); // ~ 90 s, the whole run
-  execFileSync('espeak', ['-v', 'en-us+f3', '-s', '150', '-w', join(work, 'tab-raw.wav'), 'Hello from the meeting tab. The budget review moves to Thursday afternoon.']);
+  execFileSync('espeak', ['-v', 'en-us+f3', '-s', '150', '-w', join(work, 'tab-raw.wav'), 'Welcome back to the podcast. The budget review moves to Thursday afternoon.']);
   execFileSync('sox', [join(work, 'tab-raw.wav'), '-r', '48000', '-c', '1', '-b', '16', tab, 'norm', '-3', 'pad', '0.8', '0.8']);
   return { mic, tab };
 }
 
-/** A meeting page that plays the other voice on a button press (a real click, no autoplay flag). */
+/** Not a meeting: a podcast page (local, no meeting site or words) that plays its audio on a real click. */
 function servePage(tabWav) {
-  const html = `<!doctype html><title>Weekly status meeting</title><h1>Weekly status meeting</h1>
-<button id="play">Join audio</button><audio id="a" src="/tab.wav" loop></audio>
+  const html = `<!doctype html><title>Podcast: episode 12</title><h1>Podcast: episode 12</h1>
+<button id="play">Play episode</button><audio id="a" src="/tab.wav" loop></audio>
 <script>document.getElementById('play').onclick=()=>document.getElementById('a').play().then(()=>document.body.dataset.playing='1')</script>`;
   const server = createServer((req, res) => {
     if (req.url === '/tab.wav') return res.writeHead(200, { 'content-type': 'audio/wav' }).end(readFileSync(tabWav));
@@ -309,7 +309,7 @@ async function main() {
     check('first run explains tab capture (granted with the extension, per toolbar click)', /Allowed/.test(tabText), tabText.slice(0, 80));
     if (SHOTS) await welcome.screenshot({ path: join(SHOTS, 'first-run.png'), fullPage: true });
 
-    // 3. Record a meeting -------------------------------------------------------------------------
+    // 3. Record a tab that is not a meeting (tab + mic) -------------------------------------------------------------------------
     meeting = await context.newPage();
     await meeting.goto(`http://127.0.0.1:${PAGE_PORT}/`);
     await meeting.click('#play');
@@ -320,7 +320,9 @@ async function main() {
     await meeting.bringToFront();
     const meetingTabId = await popup.evaluate(async () => (await chrome.tabs.query({ active: true, currentWindow: true }))[0]?.id);
     const meetingTitle = await popup.evaluate(async (id) => (await chrome.tabs.get(id)).title, meetingTabId);
-    check('the popup sees the meeting tab as the active tab', meetingTitle === 'Weekly status meeting', meetingTitle);
+    check('the popup sees the podcast tab as the active tab', meetingTitle === 'Podcast: episode 12', meetingTitle);
+    await popup.waitForSelector('#start-meeting');
+    check('the popup offers "Record this tab + my mic" and "Dictation (mic only)"', (await popup.textContent('#start-meeting')) === 'Record this tab + my mic' && (await popup.textContent('#start-dictation')) === 'Dictation (mic only)', `${await popup.textContent('#start-meeting')} / ${await popup.textContent('#start-dictation')}`);
     check('idle: the light is off', (await badge()).text === '');
     await popup.evaluate(() => document.getElementById('start-meeting').click());
     await popup.waitForSelector('#rec-light', { timeout: 15000 }).catch(async () => {
@@ -330,7 +332,7 @@ async function main() {
     });
     const recStart = Date.now();
     const b1 = await badge();
-    check('recording: the toolbar badge reads REC (red icon)', b1.text === 'REC' && /RECORDING \(meeting tab \+ microphone\)/.test(b1.title), JSON.stringify(b1));
+    check('recording: the toolbar badge reads REC (red icon)', b1.text === 'REC' && /RECORDING \(tab \+ microphone\)/.test(b1.title), JSON.stringify(b1));
     check("recording: Chrome's own captured-tab list holds the meeting tab", (await captured()).includes(meetingTabId), JSON.stringify(await captured()));
     const recOutputs = chromiumOutputs();
     check('recording: Chromium holds the microphone (the private test source)', recOutputs.length >= 1, fmt(recOutputs));
@@ -384,7 +386,7 @@ async function main() {
     const speakers = [...new Set([...md.matchAll(/\*\*\[[\d:]+\] ([^:*]+):\*\*/g)].map((m) => m[1]))];
     check('the transcript has the mic ("Me") and the tab (remote) as speakers', speakers.includes('Me') && speakers.some((s) => /^Remote/.test(s)), speakers.join(', '));
     const lower = md.toLowerCase();
-    check('...with the spoken words', /status meeting|timeline|microphone/.test(lower) && /thursday|budget/.test(lower), md.split('\n').filter((l) => l.includes('**[')).slice(0, 4).join(' | '));
+    check('...with the spoken words', /podcast|timeline|microphone/.test(lower) && /thursday|budget/.test(lower), md.split('\n').filter((l) => l.includes('**[')).slice(0, 4).join(' | '));
     writeFileSync(join(work, 'transcript.md'), md);
     if (SHOTS) await popup.screenshot({ path: join(SHOTS, 'export.png'), fullPage: true });
 

@@ -65,7 +65,7 @@ async function resumeRecording() {
 
 function meters(live) {
   if (!levels || !live) return null;
-  const names = live.session?.mode === 'meeting' ? ['Me (mic)', 'Meeting tab'] : ['Mic'];
+  const names = live.session?.mode === 'meeting' ? ['Me (mic)', 'Tab'] : ['Mic'];
   return el(
     'div',
     { class: 'stack' },
@@ -98,9 +98,9 @@ function render() {
       el(
         'div',
         { class: 'card stack' },
-        el('button', { class: 'primary wide', id: 'start-meeting', onclick: () => act(startMeeting) }, 'Record this meeting tab + my mic'),
-        el('button', { class: 'wide', id: 'start-dictation', onclick: () => act(startDictation) }, 'Dictate (mic only)'),
-        el('p', { class: 'muted small' }, 'No bot joins. Your mic is “Me”; the tab’s audio is the other speakers.'),
+        el('button', { class: 'primary wide', id: 'start-meeting', onclick: () => act(startMeeting) }, 'Record this tab + my mic'),
+        el('button', { class: 'wide', id: 'start-dictation', onclick: () => act(startDictation) }, 'Dictation (mic only)'),
+        el('p', { class: 'muted small' }, 'Any tab with sound: a meeting, a video, a podcast. No bot joins anything. Your mic is you; the tab’s audio is everyone else.'),
       ),
     );
   } else {
@@ -124,14 +124,14 @@ function render() {
               : 'Starting…';
       card.append(el('div', { class: 'status', id: 'status' }, el('span', { class: 'dot warn' }), statusText));
     }
-    card.append(el('div', { class: 'small muted', id: 'title' }, `${active.mode === 'meeting' ? 'Meeting' : 'Dictation'}: ${active.title}`));
+    card.append(el('div', { class: 'small muted', id: 'title' }, `${active.mode === 'meeting' ? 'Tab' : 'Dictation'}: ${active.title}`));
     if (lightOn && active.mode === 'meeting') {
       const captured = (s.capturedTabs || []).includes(active.tabId);
       card.append(
         el(
           'div',
           { class: 'small', id: 'tab-capture' },
-          captured ? 'Microphone + this meeting tab’s audio. Chrome also marks the tab as captured.' : 'Microphone only: the meeting tab is not being captured.',
+          captured ? 'Microphone + this tab’s audio. Chrome also marks the tab as captured.' : 'Microphone only: the tab is not being captured.',
         ),
       );
     }
@@ -147,7 +147,7 @@ function render() {
       );
     }
     if (dg && dg.deepgram !== 'connected') card.append(el('div', { class: 'small' }, `Transcription: ${dg.deepgram}${dg.message ? ` (${dg.message})` : ''}`));
-    if (live?.tabEnded) card.append(el('div', { class: 'small error' }, 'The meeting tab stopped; the mic is still recording.'), el('button', { onclick: () => act(attachTab) }, 'Attach the current tab'));
+    if (live?.tabEnded) card.append(el('div', { class: 'small error' }, 'The recorded tab stopped; the mic is still recording.'), el('button', { onclick: () => act(attachTab) }, 'Attach the current tab'));
     const m = meters(live);
     if (m) card.append(m);
     if (live) card.append(lastLines(live));

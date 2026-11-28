@@ -23,7 +23,7 @@ export function elapsed(fromIso, now = Date.now()) {
 export function lightFor(active, micOpen) {
   // 'stopping' with the mic still open: Stop was pressed and the recorder is releasing it now.
   if (active && (active.state === 'recording' || active.state === 'stopping') && micOpen) {
-    const what = active.mode === 'meeting' ? 'meeting tab + microphone' : 'microphone';
+    const what = active.mode === 'meeting' ? 'tab + microphone' : 'microphone';
     return { on: true, text: 'REC', color: REC_COLOR, icon: REC_ICON, title: `VX Scribe: RECORDING (${what})` };
   }
   if (active && active.state === 'interrupted') {
