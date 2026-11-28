@@ -3,7 +3,10 @@
 // here (a service worker can be stopped at any time): the active session is in storage and the
 // recording itself runs in the offscreen document.
 
+import { lightFor } from './lib/light.js';
+
 const OFFSCREEN = 'offscreen.html';
+const WELCOME = 'welcome.html';
 const HOST = 'com.vxscribe.daemon';
 const DEFAULT_SETTINGS = { gateMic: true, gateTab: true };
 
@@ -101,6 +104,43 @@ async function toOffscreen(msg) {
   throw new Error('the recorder did not start');
 }
 
+// The recording light (badge, icon, tooltip). `micOpen` (session storage) is set when the
+// recorder's start reply says the microphone is open and cleared when its stop reply says it has
+// been released, so the light follows the microphone itself, not the button press.
+async function setMicOpen(open) {
+  await chrome.storage.session.set({ micOpen: Boolean(open) });
+  return syncLight();
+}
+
+async function syncLight() {
+  const active = await getLocal('activeSession');
+  let { micOpen = false } = await chrome.storage.session.get('micOpen');
+  // The recorder page went away (closed, crashed): it released the microphone on the way out.
+  if (micOpen && !(await hasOffscreen())) {
+    micOpen = false;
+    await chrome.storage.session.set({ micOpen: false });
+  }
+  const light = lightFor(active, micOpen);
+  await Promise.all([
+    chrome.action.setBadgeText({ text: light.text }),
+    chrome.action.setBadgeBackgroundColor({ color: light.color }),
+    chrome.action.setBadgeTextColor({ color: '#ffffff' }),
+    chrome.action.setIcon({ path: light.icon }),
+    chrome.action.setTitle({ title: light.title }),
+  ]);
+  return light;
+}
+
+/** Tabs Chrome itself shows as captured right now (its own tab-capture indicator). */
+async function capturedTabs() {
+  try {
+    const list = await chrome.tabCapture.getCapturedTabs();
+    return list.filter((c) => c.status === 'active' || c.status === 'pending').map((c) => c.tabId);
+  } catch {
+    return [];
+  }
+}
+
 async function settings() {
   return { ...DEFAULT_SETTINGS, ...((await getLocal('settings')) || {}) };
 }
@@ -125,12 +165,24 @@ async function start({ mode, streamId, tab }) {
   } catch (err) {
     reply = { ok: false, error: err.message || String(err) };
   }
+  const now = await getLocal('activeSession');
   if (!reply.ok) {
+    // Stop was pressed while the microphone was opening: that session is being saved, or already
+    // is (its recorder page may have closed before this start could answer). Not a failed start.
+    const last = await getLocal('lastSession');
+    if (last?.id === session.id || (now?.id === session.id && now.state === 'stopping')) {
+      await setMicOpen(false);
+      return { session, stopped: true };
+    }
     await chrome.storage.local.remove('activeSession');
     await closeOffscreenIfIdle();
+    await setMicOpen(false);
     throw new Error(reply.error);
   }
-  return { session };
+  // Stop pressed while the microphone was opening: the recorder closed it again and is saving.
+  const recording = !reply.stopped && now?.id === session.id && now.state === 'recording';
+  await setMicOpen(recording);
+  return { session, stopped: !recording };
 }
 
 /** After a browser or extension restart: upload what was buffered; recording waits for the user. */
@@ -141,6 +193,7 @@ async function recoverInterrupted() {
     return;
   }
   await chrome.storage.local.set({ activeSession: { ...active, state: 'interrupted' } });
+  await setMicOpen(false);
   try {
     const daemon = await ensureDaemon();
     await ensureOffscreen();
@@ -159,7 +212,11 @@ async function resume({ capture, finish, streamId, tab }) {
   const session = { ...active, tabId: tab?.id ?? active.tabId };
   await chrome.storage.local.set({ activeSession: { ...session, state } });
   const reply = await toOffscreen({ type: 'resume', session, daemon, capture, finish, streamId, settings: await settings() });
-  if (!reply.ok) throw new Error(reply.error);
+  if (!reply.ok) {
+    await syncLight();
+    throw new Error(reply.error);
+  }
+  await setMicOpen(Boolean(capture) && !finish);
   return reply;
 }
 
@@ -169,6 +226,8 @@ async function stop() {
   await chrome.storage.local.set({ activeSession: { ...active, state: 'stopping' } });
   if (!(await hasOffscreen())) return resume({ capture: false, finish: true });
   const reply = await toOffscreen({ type: 'stop' });
+  // The recorder answers only after every track is stopped and its audio contexts are closed.
+  await setMicOpen(false);
   if (!reply.ok) throw new Error(reply.error);
   return reply;
 }
@@ -182,6 +241,7 @@ async function onFinalized(event) {
     await chrome.storage.local.remove('activeSession');
   }
   if (await hasOffscreen()) await chrome.offscreen.closeDocument().catch(() => {});
+  await syncLight();
 }
 
 async function state() {
@@ -189,7 +249,8 @@ async function state() {
   let live = null;
   if (await hasOffscreen()) live = await toOffscreen({ type: 'snapshot' }).catch(() => null);
   const { errors = [] } = await chrome.storage.session.get('errors');
-  return { activeSession, lastSession, paired: Boolean(daemon), daemonUrl: daemon?.url, live, errors };
+  const light = await syncLight();
+  return { activeSession, lastSession, paired: Boolean(daemon), daemonUrl: daemon?.url, live, errors, light, capturedTabs: await capturedTabs() };
 }
 
 const handlers = {
@@ -202,6 +263,9 @@ const handlers = {
   'attach-tab': async ({ streamId, tab }) => {
     const reply = await toOffscreen({ type: 'attach-tab', streamId, tabId: tab?.id });
     if (!reply.ok) throw new Error(reply.error);
+    // The recording now follows this tab: closing it (not the old one) is what ends the meeting.
+    const active = await getLocal('activeSession');
+    if (active && tab?.id != null) await chrome.storage.local.set({ activeSession: { ...active, tabId: tab.id } });
     return reply;
   },
   log: ({ message, source }) => logError(message, source),
@@ -224,5 +288,25 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   return true;
 });
 
+// The meeting tab was closed: the meeting is over. Stop and save, so the recording and its
+// transcript are made and the microphone is released, instead of recording the mic on its own
+// until someone presses Stop. (A tab that only navigates keeps recording.)
+chrome.tabs.onRemoved.addListener(async (tabId) => {
+  try {
+    const active = await getLocal('activeSession');
+    if (!active || active.mode !== 'meeting' || active.tabId !== tabId) return;
+    if (active.state !== 'recording' && active.state !== 'interrupted') return;
+    if (active.state === 'interrupted') await resume({ capture: false, finish: true });
+    else await stop();
+  } catch (err) {
+    logError(`could not save the recording after its meeting tab closed: ${err.message || err}`);
+  }
+});
+
 chrome.runtime.onStartup.addListener(() => recoverInterrupted().catch((e) => logError(e)));
-chrome.runtime.onInstalled.addListener(() => recoverInterrupted().catch((e) => logError(e)));
+chrome.runtime.onInstalled.addListener((details) => {
+  recoverInterrupted().catch((e) => logError(e));
+  // First install only: an update or a reload of the unpacked extension never opens it again.
+  if (details.reason === 'install') chrome.tabs.create({ url: chrome.runtime.getURL(WELCOME) }).catch((e) => logError(e));
+});
+syncLight().catch((e) => logError(e));

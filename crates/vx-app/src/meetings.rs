@@ -175,6 +175,8 @@ enum Step {
     LocalIndex(PathBuf, String),
     Folder(PathBuf, String),
     File(PathBuf),
+    /// The browser session's live folder (its audio spool and live transcript files).
+    Live(PathBuf),
 }
 
 impl Step {
@@ -192,6 +194,7 @@ impl Step {
                 "the recording {} (to this computer's trash)",
                 path.file_name().unwrap_or_default().to_string_lossy()
             ),
+            Step::Live(_) => "its live transcript files (to this computer's trash)".into(),
         }
     }
 }
@@ -277,6 +280,12 @@ pub async fn delete_meeting(
     {
         steps.push(Step::File(path));
     }
+    // A browser (extension) session keeps its live transcript next to its audio spool, named by
+    // the meeting id: a deleted meeting must not leave its words behind there.
+    let live = state.paths.data_dir.join("live").join(id.to_string());
+    if live.is_dir() {
+        steps.push(Step::Live(live));
+    }
 
     let note = "Delete did not finish (VXScribe stopped part way). Nothing will process this \
                 meeting now; press Delete again to finish.";
@@ -317,18 +326,21 @@ pub async fn delete_meeting(
             },
             Step::LocalIndex(root, name) => vx_cloud::remove_local_index_entry(root, name)
                 .map_err(|e| format!("its line in this computer's INDEX.md was not removed ({e})")),
-            Step::Folder(path, _) | Step::File(path) => move_to_trash(&trash, path)
-                .map(|t| trashed.push(t))
-                .map_err(|e| {
-                    let what = match &step {
-                        Step::Folder(_, name) => format!("the meeting folder \"{name}\""),
-                        _ => format!(
-                            "the recording {}",
-                            path.file_name().unwrap_or_default().to_string_lossy()
-                        ),
-                    };
-                    format!("{what} could not be moved to the trash ({})", plain(e))
-                }),
+            Step::Folder(path, _) | Step::File(path) | Step::Live(path) => {
+                move_to_trash(&trash, path)
+                    .map(|t| trashed.push(t))
+                    .map_err(|e| {
+                        let what = match &step {
+                            Step::Folder(_, name) => format!("the meeting folder \"{name}\""),
+                            Step::Live(_) => "its live transcript files".into(),
+                            _ => format!(
+                                "the recording {}",
+                                path.file_name().unwrap_or_default().to_string_lossy()
+                            ),
+                        };
+                        format!("{what} could not be moved to the trash ({})", plain(e))
+                    })
+            }
         };
         match result {
             Ok(()) => removed.push(label),
@@ -523,6 +535,31 @@ mod tests {
         let index = std::fs::read_to_string(meetings.join("INDEX.md")).unwrap();
         assert!(!index.contains("Made-up"), "{index}");
         assert!(index.contains("2026-11-20 Other"), "{index}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn delete_takes_a_browser_sessions_live_transcript_files_too() {
+        let (state, root) = test_state();
+        let m = finished_meeting(&state);
+        let live = state.paths.data_dir.join("live").join(m.id.to_string());
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(
+            live.join("transcript.md"),
+            "**[00:01] Chris:** made-up words",
+        )
+        .unwrap();
+        std::fs::write(live.join("finals.jsonl"), "{}").unwrap();
+
+        delete_meeting(&state, &drive(true), m.id, false)
+            .await
+            .unwrap();
+        assert!(!live.exists(), "the live folder is gone");
+        let kept = trash_dir(&state).join("files").join(m.id.to_string());
+        assert_eq!(
+            std::fs::read_to_string(kept.join("transcript.md")).unwrap(),
+            "**[00:01] Chris:** made-up words"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

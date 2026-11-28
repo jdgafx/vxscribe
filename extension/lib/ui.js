@@ -1,4 +1,6 @@
-// Shared by the popup, side panel and options page.
+// Shared by the popup, side panel, options and first-run pages.
+import { exportTranscript, exportSummary } from './export.js';
+export { elapsed } from './light.js';
 
 export function send(type, payload = {}) {
   return chrome.runtime.sendMessage({ type, ...payload }).then((r) => {
@@ -27,12 +29,9 @@ export async function api(path, init = {}) {
   return res;
 }
 
-/** Download the session's transcript (`txt` or `md`) as the daemon formats it. */
-export async function downloadTranscript(sessionId, format) {
-  const res = await api(`/api/live/sessions/${sessionId}/transcript?format=${format}`);
-  const disposition = res.headers.get('content-disposition') || '';
-  const name = /filename="([^"]+)"/.exec(disposition)?.[1] || `transcript.${format}`;
-  const url = URL.createObjectURL(await res.blob());
+/** Save `text` as a file named `name` (the browser's normal download). */
+export function saveFile(name, text, mime = 'text/plain') {
+  const url = URL.createObjectURL(new Blob([text], { type: mime }));
   const a = document.createElement('a');
   a.href = url;
   a.download = name;
@@ -40,7 +39,21 @@ export async function downloadTranscript(sessionId, format) {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 10000);
-  return name;
+}
+
+/** One click: the transcript as the daemon formats it (`md` or `txt`), copied to the clipboard
+ *  and saved as a file. Returns the sentence to show. */
+export async function exportSession(sessionId, format) {
+  const result = await exportTranscript(
+    {
+      fetchTranscript: (id, f) => api(`/api/live/sessions/${id}/transcript?format=${f}`),
+      copy: (text) => navigator.clipboard.writeText(text),
+      download: saveFile,
+    },
+    sessionId,
+    format,
+  );
+  return exportSummary(result);
 }
 
 export async function micPermission() {
@@ -60,9 +73,4 @@ export function el(tag, attrs = {}, ...children) {
   }
   for (const c of children.flat()) if (c != null) node.append(c);
   return node;
-}
-
-export function elapsed(fromIso) {
-  const s = Math.max(0, Math.floor((Date.now() - Date.parse(fromIso)) / 1000));
-  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 }

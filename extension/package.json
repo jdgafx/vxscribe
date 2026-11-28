@@ -7,6 +7,8 @@
     "test": "node --test test/*.test.js",
     "build": "node scripts/build.mjs",
     "e2e": "node test/e2e/run.mjs",
-    "e2e:mic": "node test/e2e/mic-release.mjs"
+    "e2e:mic": "node test/e2e/mic-release.mjs",
+    "e2e:ui": "node test/e2e/ui-flow.mjs",
+    "e2e:meeting": "test/e2e/private-audio.sh node test/e2e/meeting-browser.mjs"
   }
 }

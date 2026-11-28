@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Set up VX Scribe</title>
+<link rel="stylesheet" href="styles.css">
+<body>
+<div class="page">
+  <h1><img src="icons/icon32.png" alt=""> Set up VX Scribe</h1>
+  <p class="muted">VX Scribe records your microphone and the meeting tab you are in, and the VX Scribe app on this computer turns it into a transcript. No bot ever joins the meeting.</p>
+
+  <div class="card step" id="step-daemon">
+    <span class="num">1</span>
+    <div class="body stack">
+      <h3>Connect to VX Scribe on this computer</h3>
+      <p id="daemon-status" class="small">Checking…</p>
+      <div class="row"><button id="daemon-retry" hidden>Try again</button></div>
+    </div>
+  </div>
+
+  <div class="card step" id="step-key">
+    <span class="num">2</span>
+    <div class="body stack">
+      <h3>Deepgram API key</h3>
+      <p class="small muted">Deepgram turns speech into text. VX Scribe keeps the key on this computer (in its own settings file), never in the browser.</p>
+      <div id="key-found" class="stack" hidden>
+        <p class="small"><span class="pill good">Key found</span> <span id="key-where"></span></p>
+        <div class="row">
+          <button id="key-test" class="primary">Test it</button>
+          <button id="key-replace">Use a different key</button>
+        </div>
+      </div>
+      <form id="key-form" class="stack" hidden>
+        <label>Key <input type="password" id="key-input" autocomplete="off" spellcheck="false" placeholder="Paste your Deepgram API key"></label>
+        <div class="row"><button id="key-save" class="primary" type="submit">Check and save</button></div>
+        <p class="small muted">No key yet? Create one at <a href="https://console.deepgram.com/" target="_blank" rel="noopener">console.deepgram.com</a> under API Keys.</p>
+      </form>
+      <p id="key-result" class="small" role="status"></p>
+      <p class="small muted">The check asks Deepgram for your project list, which uses no credits.</p>
+    </div>
+  </div>
+
+  <div class="card step" id="step-mic">
+    <span class="num">3</span>
+    <div class="body stack">
+      <h3>Microphone test</h3>
+      <p class="small muted">About 7 seconds: a level meter, then a 3-second recording played back to you. Chrome asks for the microphone the first time. The microphone is closed again right after.</p>
+      <div class="row"><button id="mic-test" class="primary">Test microphone</button></div>
+      <div class="bigmeter" aria-label="Microphone level"><i id="mic-level"></i></div>
+      <p id="mic-phase" class="small"></p>
+      <audio id="mic-playback" controls hidden></audio>
+      <p id="mic-result" class="small" role="status"></p>
+    </div>
+  </div>
+
+  <div class="card step" id="step-tab">
+    <span class="num">4</span>
+    <div class="body stack">
+      <h3>Meeting tab audio</h3>
+      <p id="tab-status" class="small"></p>
+      <p id="pin-status" class="small"></p>
+    </div>
+  </div>
+
+  <p class="small muted">Change the noise filter or pair by hand in <a href="options.html">Options</a>.</p>
+</div>
+<script type="module" src="welcome.js"></script>
+</body>
+</html>

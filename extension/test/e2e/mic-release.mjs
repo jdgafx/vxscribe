@@ -11,7 +11,9 @@
 //  2. Extension: Playwright Chromium with the extension, real microphone. Idle: no stream. Dictate
 //     a few seconds and Stop: no stream left, the offscreen recorder closed, the audio saved. A
 //     start that fails after the mic opened (meeting mode with a bad tab stream id) leaves no
-//     stream and no recorder page. Closing the recorder page mid-recording releases the mic.
+//     stream and no recorder page. Stop pressed while the mic is still opening: the start does
+//     not fail, the mic is closed again, the light is off and the session is saved. Closing the
+//     recorder page mid-recording releases the mic.
 //  3. Every other application's source-output that existed before is still there after.
 // Exit 0 = all held. The daemon's logs go to the work folder.
 
@@ -172,6 +174,30 @@ async function extensionPart(daemon) {
     await sleep(1000);
     check('...and leaves no capture stream', ownedBy(tree()).length === 0, fmt(ownedBy(tree())));
     check('...and no offscreen recorder document', (await offscreenCount()) === 0);
+
+    // Stop pressed while the microphone is still opening: the start must not fail with an error
+    // about the closed session, the mic must be closed again, and the session saved.
+    await sw.evaluate(() => chrome.storage.session.set({ errors: [] }));
+    const race = await popup.evaluate(async () => {
+      const startP = chrome.runtime.sendMessage({ type: 'start', mode: 'dictation' });
+      let active = null;
+      for (let i = 0; i < 2000 && !active; i++) ({ activeSession: active } = await chrome.storage.local.get('activeSession'));
+      const stop = await chrome.runtime.sendMessage({ type: 'stop' });
+      return { start: await startP, stop, id: active?.id };
+    });
+    check('Stop while the mic is opening is accepted', race.stop.ok, race.stop.error);
+    check('...and the start it interrupted does not fail', race.start.ok, race.start.error);
+    const raceSaved = race.id ? await saved(race.id).then(() => true, (e) => e.message) : 'no session id seen';
+    check('...and that session is closed and saved (not left running)', raceSaved === true, String(raceSaved));
+    const raceLeft = await waitFor(() => ownedBy(tree()).length === 0 && [], { timeout: 5000, what: 'mic release' }).catch(() => ownedBy(tree()));
+    check('...and leaves no capture stream', raceLeft.length === 0, fmt(raceLeft));
+    await waitFor(async () => (await offscreenCount()) === 0, { timeout: 8000, what: 'recorder close' }).catch(() => {});
+    check('...and no offscreen recorder document', (await offscreenCount()) === 0);
+    const { errors: raceErrors = [] } = await sw.evaluate(() => chrome.storage.session.get('errors'));
+    const nulls = raceErrors.filter((e) => /Cannot read properties of null/.test(JSON.stringify(e)));
+    check('...and logs no null-session error', nulls.length === 0, JSON.stringify(nulls));
+    const light = await sw.evaluate(() => chrome.action.getBadgeText({}));
+    check('...and the recording light is off', light === '', JSON.stringify(light));
 
     // The recorder page goes away mid-recording (crash, reload): the mic is released, and the
     // buffered audio is still saved by the normal Stop afterwards.

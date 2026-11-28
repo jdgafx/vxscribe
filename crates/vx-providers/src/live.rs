@@ -41,10 +41,18 @@ pub struct LiveQuery<'a> {
     pub channels: u8,
     pub sample_rate: u32,
     pub keyterms: &'a [String],
+    /// Finals without smart_format's wait for a possibly unfinished entity (a time, a number, a date). Deepgram holds
+    /// those up to 3 s of silence otherwise; `no_delay=true` "forces immediate finalization of streaming transcripts
+    /// without waiting for entity completion" and may skip formatting them
+    /// (https://developers.deepgram.com/docs/smart-format). On for dictation, where the words are wanted the moment
+    /// the speaker stops; off for meetings, where nobody waits on the last words and formatting matters more.
+    pub no_delay: bool,
 }
 
 /// The listen URL for raw interleaved 16-bit PCM: diarization, smart formatting, punctuation,
 /// interim results, voice-activity events and endpointing on; one Deepgram channel per input.
+/// Parameters as documented: endpointing = ms of silence before a final (https://developers.deepgram.com/docs/endpointing);
+/// utterance_end_ms 1000-5000, needs interim_results (https://developers.deepgram.com/docs/utterance-end).
 pub fn deepgram_live_url(query: &LiveQuery<'_>) -> String {
     let mut pairs: Vec<(&str, String)> = vec![
         ("model", query.model.to_owned()),
@@ -62,6 +70,9 @@ pub fn deepgram_live_url(query: &LiveQuery<'_>) -> String {
         // Needs interim_results; marks the end of an utterance even when noise keeps endpointing open.
         ("utterance_end_ms", "1000".to_owned()),
     ];
+    if query.no_delay {
+        pairs.push(("no_delay", "true".to_owned()));
+    }
     for term in query
         .keyterms
         .iter()
@@ -598,6 +609,7 @@ mod tests {
             channels: 2,
             sample_rate: 16_000,
             keyterms: &terms,
+            no_delay: false,
         });
         let parsed = reqwest::Url::parse(&url).unwrap();
         assert_eq!(parsed.host_str(), Some("api.deepgram.com"));
@@ -630,6 +642,10 @@ mod tests {
             !url.contains("utterances="),
             "utterances is prerecorded-only"
         );
+        assert!(
+            get("no_delay").is_empty(),
+            "a meeting keeps smart_format's entity wait"
+        );
 
         let mono = deepgram_live_url(&LiveQuery {
             model: "nova-3",
@@ -637,8 +653,13 @@ mod tests {
             channels: 1,
             sample_rate: 16_000,
             keyterms: &[],
+            no_delay: true,
         });
         assert!(mono.contains("channels=1") && mono.contains("multichannel=false"));
+        assert!(
+            mono.contains("no_delay=true"),
+            "dictation finals do not wait up to 3 s on a number"
+        );
     }
 
     #[test]

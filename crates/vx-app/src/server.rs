@@ -163,6 +163,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(get_meeting_handler).delete(delete_meeting_handler),
         )
         .route("/api/meetings/{id}/drive-copy", get(drive_copy_handler))
+        .route(
+            "/api/meetings/{id}/transcript",
+            get(crate::transcript_export::meeting_transcript_handler),
+        )
         .route("/api/meetings/{id}/retry", post(retry_meeting_handler))
         .route("/api/record/start", post(record_start_handler))
         .route("/api/record/stop", post(record_stop_handler))
@@ -194,6 +198,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(settings::save_key).delete(settings::remove_key),
         )
         .route("/api/providers/test", post(settings::test_provider))
+        .route("/api/providers/verify", post(settings::verify_key))
         .route(
             "/api/upload",
             post(upload_handler).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
@@ -1387,6 +1392,63 @@ pub(crate) mod tests {
         }
         assert_eq!(staged(), 0, "a dropped upload left its staging file");
         assert!(state.db.list_meetings(10).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_meeting_transcript_downloads_as_markdown_or_text_with_the_host_named() {
+        let (addr, state, root) = spawn_app().await;
+        state.config.write().unwrap().host_name = Some("Chris".into());
+        let mut m = recording::new_meeting(
+            Uuid::new_v4(),
+            "Acme / pilot".into(),
+            "chrome-extension:meeting".into(),
+            vx_core::AccountProfile::Personal,
+            Utc::now(),
+        );
+        m.duration_ms = Some(65_000);
+        let path = format!("/api/meetings/{}/transcript", m.id);
+        state.db.upsert_meeting(&m).unwrap();
+        let (status, body) = send(addr, "GET", &path, LOCAL, b"").await;
+        assert_eq!(status, 404, "no transcript yet: {body}");
+        m.transcript_json = Some(
+            r#"{"provider":"deepgram","model_id":"nova-3","language":"en","duration_sec":65.0,
+                "segments":[
+                  {"index":0,"start_sec":1.2,"end_sec":3.0,"channel":0,"speaker_id":"Channel 0","speaker_name":null,"text":"Hi all.","confidence":0.9},
+                  {"index":1,"start_sec":4.0,"end_sec":6.0,"channel":1,"speaker_id":"Channel 1 Speaker 0","speaker_name":null,"text":"Hello Chris.","confidence":0.9},
+                  {"index":2,"start_sec":7.0,"end_sec":9.0,"channel":1,"speaker_id":"Channel 1 Speaker 1","speaker_name":null,"text":"Morning.","confidence":0.9}],
+                "full_text":"Hi all. Hello Chris. Morning.","created_at":"2026-11-28T16:00:00Z"}"#
+                .into(),
+        );
+        state.db.upsert_meeting(&m).unwrap();
+        let (status, md) = send(addr, "GET", &format!("{path}?format=md"), LOCAL, b"").await;
+        assert_eq!(status, 200, "{md}");
+        assert!(md.contains("content-type: text/markdown"), "{md}");
+        assert!(md.contains("filename=\"Acme _ pilot "), "{md}");
+        assert!(md.contains("# Acme / pilot\n\n- **Date:** "), "{md}");
+        assert!(
+            md.contains(
+                "- **Duration:** 1 min 05 s\n- **Participants:** Chris, Remote 1, Remote 2\n"
+            ),
+            "{md}"
+        );
+        assert!(md.contains("**[00:01] Chris:** Hi all.\n\n**[00:04] Remote 1:** Hello Chris.\n\n**[00:07] Remote 2:** Morning."), "{md}");
+        let (status, txt) = send(addr, "GET", &path, LOCAL, b"").await;
+        assert_eq!(status, 200, "{txt}");
+        assert!(txt.contains("content-type: text/plain"), "{txt}");
+        assert!(txt.contains("\nParticipants: Chris, Remote 1, Remote 2\nSource: Browser meeting (your microphone + the meeting tab)\n\n[00:01] Chris: Hi all.\n\n[00:04] Remote 1: Hello Chris."), "{txt}");
+        assert_eq!(
+            send(addr, "GET", &format!("{path}?format=pdf"), LOCAL, b"")
+                .await
+                .0,
+            400
+        );
+        assert_eq!(
+            send(addr, "GET", &path, "Host: 127.0.0.1:47821\r\n", b"")
+                .await
+                .0,
+            401
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

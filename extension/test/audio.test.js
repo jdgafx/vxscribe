@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { VadGate, analyze } from '../lib/vad.js';
+import { VadGate, analyze, drainTail } from '../lib/vad.js';
 import { FrameAssembler, interleaveInt16, encodeFrame, floatToInt16, SAMPLES_PER_FRAME } from '../lib/pcm.js';
 import { LiveTranscript, stamp } from '../lib/transcript.js';
 
@@ -101,6 +101,37 @@ test('a disabled gate passes audio at full level with the same delay, so channel
   const out = runGate(off, x);
   for (const i of [3200, 3201, 4000, 4799]) assert.equal(out[i], x[i - 3200]);
   assert.ok(out.subarray(0, 3200).every((v) => v === 0), 'the delay line starts silent');
+});
+
+test('on Stop the end of the last word still in the chain (worklet block + gate pre-roll) reaches the frames', () => {
+  // 1.0 s of noise, then speech right up to the Stop, which lands 60 ms into a worklet block.
+  const rand = rng(7);
+  const speech = voice(SR, 0.2);
+  const signal = new Float32Array(SR + SR + 960);
+  signal.set(noise(SR, 0.002, rand), 0);
+  signal.set(speech, SR);
+  signal.set(voice(960, 0.2, SR), 2 * SR);
+  const gates = [new VadGate(), new VadGate({ enabled: false })]; // two channels: they must stay aligned
+  const frames = [];
+  const assembler = new FrameAssembler(2, (bytes) => frames.push(bytes));
+  for (let i = 0; i + 1600 <= signal.length; i += 1600) {
+    const block = signal.subarray(i, i + 1600);
+    assembler.push(gates.map((g) => g.process(block)));
+  }
+  const partial = [signal.subarray(2 * SR), signal.subarray(2 * SR)]; // the worklet's part block: 60 ms
+  const before = frames.length * SAMPLES_PER_FRAME + assembler.fill;
+  drainTail(gates, assembler, partial);
+  const after = frames.length * SAMPLES_PER_FRAME + assembler.fill;
+  // everything captured is out (behind the fixed delay the stream started with): the part block and the 200 ms pre-roll
+  assert.equal(after, signal.length + gates[0].latencySamples);
+  assert.equal(after - before, 960 + gates[0].latencySamples);
+  // the drained tail is speech at full level on the gated channel, not attenuated or silent
+  const last = frames.at(-1);
+  const view = new DataView(last.buffer, last.byteOffset, last.byteLength);
+  let sum = 0;
+  for (let i = 0; i < 400; i++) sum += (view.getInt16(i * 4, true) / 32768) ** 2;
+  assert.ok(Math.sqrt(sum / 400) > 0.05, 'last word kept');
+  assert.ok(gates[0].speaking, 'the gate was still open for the end of the word');
 });
 
 test('frames are 100 ms of interleaved little-endian 16-bit PCM with a u32 sequence header', () => {

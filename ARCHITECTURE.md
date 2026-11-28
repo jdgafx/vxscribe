@@ -94,6 +94,8 @@ Botless live transcript for dictation and any browser meeting. The extension rec
   - A daemon restart reopens open sessions from disk (`live::recover`).
   - A full disk is not fatal. A frame whose write fails is cut back off `audio.pcm` (a torn frame would shift every later frame), the daemon sends a non-fatal `error` and closes, and the extension reconnects with backoff and resends from the last durable frame. `ready.next_seq` counts only fsynced frames.
   - If Deepgram stays unreachable for 30 s after Stop (with all audio in), the meeting is saved anyway and queued for batch transcription.
+  - Closing the meeting tab stops and saves the meeting (`chrome.tabs.onRemoved` in `sw.js`), which also releases the microphone. A tab that only navigates keeps recording.
+  - An open meeting session (not dictation) that receives no audio from any client for 5 minutes is saved with what is on disk (`live::finish_if_abandoned`; `VXSCRIBE_LIVE_ABANDON_SECS` overrides this in tests). It ends when its audio did. This covers a browser that crashed or was closed and never reopened, and an extension reload. A browser that reopens first uploads what it buffered (`recoverInterrupted`). A full disk does not count, because the extension keeps sending. A daemon restart starts the clock again.
   - Any job whose provider gives no HTTP answer at all (`vx_providers::NETWORK_REQUEST_FAILED`: offline, DNS, reset) is requeued without using up attempts and retried every minute until the network is back, so an outage never fails a meeting (desktop recordings included). A provider that answers with an error still fails after its attempts.
   - Fault-tested end to end with `test/e2e/fault/` (see there): daemon SIGKILL mid-stream, Deepgram connection cut, half-open stall, full disk, offline at Stop, and SIGKILL of a desktop recording.
 - **Deepgram (`crates/vx-providers/src/live.rs`):**
@@ -101,13 +103,25 @@ Botless live transcript for dictation and any browser meeting. The extension rec
   - The worker streams from the disk file. After a drop it reconnects and replays from the earliest point no channel has finalized, and `Stitcher` offsets the new connection's timestamps and drops words already final.
   - Finals are appended to `finals.jsonl`. `CloseStream` flushes at Stop, and `KeepAlive` is sent while idle.
 - **Output:**
-  - `GET /api/live/sessions/{id}/transcript?format=txt|md` returns `[mm:ss] Speaker: text` paragraphs with a header ("Me" / "Remote n" in a meeting, "Speaker n" in dictation).
-  - A finished session becomes an ordinary meeting: a FLAC in `recordings/`, the transcript after mic-bleed dedupe, and a queued Summarize job, so notes and Drive work as for any recording.
+  - One formatter (`vx_providers::transcript_doc`) is used for `02_Transcript.md` (local folder and Drive), `GET /api/meetings/{id}/transcript?format=md|txt` (any meeting) and `GET /api/live/sessions/{id}/transcript?format=md|txt` (the extension's download).
+    - Header: title, date, duration, participants, invitees when a calendar event matched, and source.
+    - Body: paragraphs `[mm:ss] Name: text`, one per speaker turn, split at about 120 words.
+    - Prerecorded utterances are split wherever their words change speaker: Deepgram ends an utterance at a pause, so a reply within a fraction of a second shares an utterance with the question.
+    - Names: the microphone channel is Settings › Your name (`host_name`), else "Me". Voices on the meeting tab are "Remote 1", "Remote 2" unless the notes step matched an invitee with high confidence. Single-channel recordings use "Speaker n". The raw speaker ids in the transcript JSON are never changed.
+  - A finished meeting session becomes an ordinary meeting: a FLAC in `recordings/`, its live transcript (after mic-bleed dedupe) shown at once, and a Transcribe job that runs Deepgram's prerecorded nova-3 on the FLAC (`multichannel`, `diarize`, `smart_format`, `punctuate`, `paragraphs`, `utterances`).
+    - The prerecorded transcript replaces the live one, because it has one diarization over the whole meeting: live speaker numbers restart on every reconnect, the prerecorded ones never change mid-meeting.
+    - If the prerecorded pass fails, or hears nothing, the meeting goes on to notes with the live transcript (`refine_existing`). If the network is down, the pass is retried until it is back.
+    - Each extension meeting is therefore transcribed twice (live and prerecorded).
+  - Dictation sessions keep the live transcript and go straight to Summarize.
   - If live transcription could not finish (no key, key refused), the meeting is queued for batch transcription instead.
 - **Auth and pairing:**
   - The manifest `key` pins the extension ID to `ceoaaengebmlofhfbgihcbcpbpjoemak` (`auth::EXTENSION_ID`). Only that `chrome-extension://` origin passes `is_local_owner`, and it still needs the owner token (subprotocol `vx-bearer.<token>`).
   - The token comes from the native-messaging host `com.vxscribe.daemon` (`vxscribe extension-host`, registered by `vxscribe install-extension-host` for Chrome, Chromium and Brave). The host answers only that origin.
   - The extension stores the daemon URL and owner token in `chrome.storage.local`. The Deepgram key never leaves the daemon.
+- **UI (popup, first run, light, export):**
+  - **First run** (`welcome.html`, opened by `chrome.runtime.onInstalled` on a fresh install only, and from the popup's "Setup & mic test"): pairs with the daemon; reads the Deepgram key state from `GET /api/settings` (configured + where: saved, environment, shell profile) and shows "Key found, Test it", or a field to paste one; checks either with `POST /api/providers/verify {vendor:"deepgram", api_key?}`, which asks Deepgram `GET /v1/projects` (free) from the daemon and saves a typed key to `secrets.json` only if Deepgram accepts it. The key never stays in the extension. A mic test shows a level meter for 4 s, records 3 s, plays it back and releases the mic (`lib/media.js`). Tab capture has no runtime prompt; the page says Chrome grants it per click on the toolbar button.
+  - **Recording light** (`lib/light.js`, `syncLight` in `sw.js`): a red `REC` badge, a red toolbar icon (`icons/rec*.png`) and a "RECORDING" tooltip while the recorder holds the mic, plus a red "Recording · m:ss" bar in the popup. It turns on when the recorder's start reply says the mic is open, and off when its stop reply says every track is stopped. The same moment Chrome drops the tab from `chrome.tabCapture.getCapturedTabs()`, so Chrome's own captured-tab mark matches. If the recorder page goes away, the light goes off too. While interrupted it shows an amber `!` (not recording).
+  - **Export** (`lib/export.js`): one click on Markdown or Text, in the popup or on any row of the recordings list (side panel), fetches the daemon's formatted transcript once, copies it to the clipboard and saves the same bytes as a file (the daemon's file name). There is no reformatting, so any change to the daemon's format passes straight through.
 - **Build and test:**
   - `cd extension && npm test` runs the unit tests (VAD, PCM framing, uplink reconnect/replay, live view).
   - `npm run build` writes `extension/dist/`, which you load unpacked.
@@ -115,5 +129,18 @@ Botless live transcript for dictation and any browser meeting. The extension rec
   - `E2E_DEEPGRAM=1 node test/e2e/meeting-stream.mjs` runs meeting mode over the same protocol with a stereo WAV.
   - With `E2E_NO_KEY=1` instead, both run with a daemon that finds no Deepgram key: no external call, and the audio is kept and queued for batch transcription.
   - Both start this checkout's daemon on its own port and in its own XDG folders.
+  - `npm run e2e:ui` (`test/e2e/ui-flow.mjs`) is the UI end to end, in a test Chromium on a private PipeWire whose only "microphone" is a TTS voice (`PULSE_SOURCE`); the user's audio server is never changed. It covers first run (key found and tested, a bad key refused and not saved, the mic test and its release), a real meeting recording (tab capture allowed for the test browser with `--allowlisted-extension-id`, the other voice played in the tab), the light on, the light off at Stop with no source-output left and the tab no longer captured, and export from the popup and the recordings list (file and clipboard equal the daemon's transcript, both speakers present). It saves screenshots to `docs/extension-ui/`. Playwright's default `--mute-audio` is dropped (a muted tab is captured as silence), and `--use-fake-ui-for-media-stream` is not used (it answers tab capture with "Requested device not found").
+  - `npm run e2e:meeting` (`test/e2e/private-audio.sh node test/e2e/meeting-browser.mjs`) runs real browser meetings.
+    - Setup: headless Chromium with tab capture (`--allowlisted-extension-id`, so no toolbar click is needed) and a three-voice TTS meeting. The mic and the speakers are a private PipeWire server, so nothing reaches the real audio devices.
+    - Scenarios (each is a separate meeting):
+      - normal Stop
+      - meeting tab closed
+      - browser SIGKILLed and never reopened
+      - browser SIGKILLed and reopened
+      - extension reloaded
+      - daemon SIGKILLed and restarted
+    - Each scenario checks the FLAC channels, that the prerecorded pass ran, the header, and that every line appears once. It also checks the speaker labels: mic lines are the host's name, no tab line is the host, each remote voice keeps one label through the meeting, including across reconnects, and the two remote voices get different labels.
+    - The fixture needs the piper voices en_US-ryan-high and en_US-amy-medium. Deepgram's diarizer merges two similar synthetic voices, such as two espeak voices or two male piper voices. With `E2E_LOOSE_DIARIZATION=1` that last check is only reported.
+  - `node test/e2e/gate-speech.mjs AUDIO_DIR` measures the speech gate on that TTS speech. Speech must stay within 1 dB, including quiet speakers, and the noise between lines must be lowered by about 20 dB, not zeroed. The daemon adds no gate of its own: the recording and the prerecorded pass use the audio as captured.
   - `npm run e2e:mic` checks microphone lifetime on the real machine: an idle daemon or extension holds no `pactl list source-outputs` stream; on Record each opens one; on Stop, a failed start, or the recorder page closing, none is left; other apps' streams keep their ids. Streams are matched by owning process id, never by name.
 - **Microphone lifetime:** the mic opens only on Record. Stop ends every track (mic and tab), closes both AudioContexts and the worklet, and the offscreen document closes once the session is saved; a failed start, a Stop while the mic is still opening, a mic re-acquired after Stop, and the document unloading (`pagehide`) all release it too (`extension/lib/media.js`). The daemon's meeting auto-detection (`auto_detect_meetings`) is off by default and never counts a desktop voice assistant (Claude, ChatGPT) as a meeting.
