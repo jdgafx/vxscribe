@@ -20,9 +20,9 @@ use std::time::Duration;
 use axum::Json;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, Path as AxPath, Query, State};
-use axum::http::{StatusCode, header};
+use axum::http::header;
 use axum::response::{IntoResponse, Response};
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -34,11 +34,11 @@ use vx_core::{AudioFormat, ChannelLayout, JobKind, MeetingStatus, ProviderVendor
 use vx_core::{VxError, VxResult};
 use vx_providers::live::{
     CommittedResult, LIVE_MODEL, LIVE_SAMPLE_RATE, LiveEvent, LiveMode, LivePiece, LiveQuery,
-    Stitched, Stitcher, TranscriptHeader, deepgram_live_url, parse_live_message, render_md,
-    render_txt,
+    Stitched, Stitcher, deepgram_live_url, parse_live_message,
 };
 
 use crate::auth::Caller;
+use crate::pipeline::TranscriptFormat;
 use crate::server::{ApiError, ApiResult, AppState, require_local_owner};
 
 pub const FRAME_MS: u32 = 100;
@@ -52,6 +52,21 @@ const IDLE_CLOSE_AFTER: Duration = Duration::from_secs(10);
 /// After Stop, with every frame on disk, how long an unreachable Deepgram may hold up saving the meeting.
 /// Past this the meeting is saved and queued for batch transcription (which retries by itself).
 const STOP_OFFLINE_GIVE_UP: Duration = Duration::from_secs(30);
+/// An open meeting session that gets no audio from any client for this long is finished with what is on
+/// disk: the browser crashed or was closed and nobody came back, and the meeting still gets its
+/// recording and transcript. A full disk does not count (the extension keeps sending), nor does
+/// a daemon restart (the clock starts again when the session is reopened).
+const ABANDONED_AFTER: Duration = Duration::from_secs(300);
+
+/// [`ABANDONED_AFTER`], or `VXSCRIBE_LIVE_ABANDON_SECS` (tests use a few seconds).
+fn abandoned_after() -> Duration {
+    std::env::var("VXSCRIBE_LIVE_ABANDON_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(ABANDONED_AFTER)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -125,9 +140,24 @@ pub struct LiveSession {
     worker_started: AtomicBool,
     attached: AtomicUsize,
     attach_gen: watch::Sender<u64>,
+    /// When a client last sent audio (or the session was opened or reopened).
+    last_audio: Mutex<tokio::time::Instant>,
 }
 
 impl LiveSession {
+    fn touch(&self) {
+        if let Ok(mut t) = self.last_audio.lock() {
+            *t = tokio::time::Instant::now();
+        }
+    }
+
+    fn silent_for(&self) -> Duration {
+        self.last_audio
+            .lock()
+            .map(|t| t.elapsed())
+            .unwrap_or_default()
+    }
+
     fn meta(&self) -> LiveMeta {
         self.meta
             .lock()
@@ -384,6 +414,7 @@ async fn load_session(dir: PathBuf, meta: LiveMeta) -> VxResult<LiveSession> {
         worker_started: AtomicBool::new(false),
         attached: AtomicUsize::new(0),
         attach_gen: watch::channel(0).0,
+        last_audio: Mutex::new(tokio::time::Instant::now()),
     })
 }
 
@@ -416,6 +447,10 @@ fn ensure_worker(state: &Arc<AppState>, session: &Arc<LiveSession>) {
     if session.worker_started.swap(true, Ordering::SeqCst) {
         return;
     }
+    // Meetings only: dictation sessions belong to the dictation path and keep their own lifetime.
+    if session.mode == LiveMode::Meeting {
+        tokio::spawn(finish_if_abandoned(session.clone(), abandoned_after()));
+    }
     let (state, session) = (state.clone(), session.clone());
     tokio::spawn(async move {
         let transcribed = run_worker(&state, &session).await;
@@ -425,6 +460,30 @@ fn ensure_worker(state: &Arc<AppState>, session: &Arc<LiveSession>) {
             session.worker_started.store(false, Ordering::SeqCst);
         }
     });
+}
+
+/// Stop a session no client has sent audio to for `limit`; the worker then saves it as a meeting.
+async fn finish_if_abandoned(s: Arc<LiveSession>, limit: Duration) {
+    let every = (limit / 4).clamp(Duration::from_millis(250), Duration::from_secs(15));
+    loop {
+        tokio::time::sleep(every).await;
+        if s.meta().status != LiveStatus::Open || s.stop_tx.borrow().is_some() {
+            return;
+        }
+        if s.silent_for() < limit {
+            continue;
+        }
+        let frames = s.frames();
+        tracing::warn!(session = %s.id, frames, silent_sec = s.silent_for().as_secs(), "no audio from the extension; saving the session with what is on disk");
+        let _ = s.update_meta(|m| {
+            // It ended when the audio did, not when this noticed.
+            let recorded = chrono::Duration::milliseconds((frames * u64::from(FRAME_MS)) as i64);
+            m.ended_at.get_or_insert(m.started_at + recorded);
+        });
+        s.emit(json!({"type": "status", "abandoned": true, "message": "No audio arrived from the browser for a while; the recording so far is being saved."}));
+        s.request_stop(frames);
+        return;
+    }
 }
 
 fn deepgram_key(state: &AppState) -> Option<String> {
@@ -794,14 +853,6 @@ fn transcript_of(state: &AppState, s: &LiveSession) -> vx_core::Transcript {
     transcript
 }
 
-fn header_for(meta: &LiveMeta) -> TranscriptHeader<'_> {
-    TranscriptHeader {
-        title: &meta.title,
-        started_at: meta.started_at.with_timezone(&Local).fixed_offset(),
-        mode: meta.mode,
-    }
-}
-
 /// Encode the PCM to FLAC in the recordings folder and verify it decodes to the last frame.
 fn encode_flac(pcm: &Path, out: &Path, mode: LiveMode) -> VxResult<u64> {
     let channels = u16::from(mode.channels());
@@ -869,16 +920,6 @@ async fn finalize(state: &Arc<AppState>, s: &Arc<LiveSession>, transcribed: bool
     }
 
     let transcript = transcript_of(state, s);
-    let header = header_for(&meta);
-    std::fs::write(
-        s.dir.join("transcript.txt"),
-        render_txt(&transcript, &header),
-    )?;
-    std::fs::write(s.dir.join("transcript.md"), render_md(&transcript, &header))?;
-    std::fs::write(
-        s.dir.join("transcript.json"),
-        serde_json::to_vec_pretty(&transcript)?,
-    )?;
 
     let profile = state
         .config
@@ -903,11 +944,39 @@ async fn finalize(state: &Arc<AppState>, s: &Arc<LiveSession>, transcribed: bool
         meeting.audio_path = Some(audio_path);
         meeting.audio_format = Some(AudioFormat::Flac);
     }
+    for format in [TranscriptFormat::Text, TranscriptFormat::Markdown] {
+        std::fs::write(
+            s.dir.join(format!("transcript.{}", format.extension())),
+            crate::transcript_export::document(state, &meeting, &transcript, format),
+        )?;
+    }
+    std::fs::write(
+        s.dir.join("transcript.json"),
+        serde_json::to_vec_pretty(&transcript)?,
+    )?;
     if state.db.get_meeting(meeting_id)?.is_none() {
         if frames == 0 {
             meeting.status = MeetingStatus::NoSpeech;
             meeting.error_message = Some("Nothing was recorded.".into());
             state.db.upsert_meeting(&meeting)?;
+        } else if transcribed && s.mode == LiveMode::Meeting {
+            // The live transcript is kept and shown right away, then replaced by Deepgram's
+            // prerecorded transcription of the whole FLAC (two channels, one diarization over
+            // the whole meeting, so remote speaker labels stay the same across reconnects).
+            // If that fails, the meeting goes on with the live transcript.
+            meeting.transcript_json = Some(serde_json::to_string_pretty(&transcript)?);
+            meeting.status = MeetingStatus::Captured;
+            state.db.upsert_meeting(&meeting)?;
+            let payload = json!({
+                "layout": ChannelLayout::StereoMicLeftMonitorRight,
+                "refine_existing": true,
+            });
+            crate::pipeline::enqueue(
+                &state.db,
+                meeting_id,
+                JobKind::Transcribe,
+                payload.to_string(),
+            )?;
         } else if transcribed {
             meeting.transcript_json = Some(serde_json::to_string_pretty(&transcript)?);
             meeting.status = MeetingStatus::Summarizing;
@@ -1040,6 +1109,7 @@ async fn serve_extension(state: Arc<AppState>, mut socket: WebSocket) {
                     if data.len() < FRAME_HEADER {
                         continue;
                     }
+                    session.touch();
                     let seq = u64::from(u32::from_le_bytes([data[0], data[1], data[2], data[3]]));
                     match session.write_frame(seq, &data[FRAME_HEADER..]).await {
                         Ok(FrameOutcome::Written | FrameOutcome::Duplicate) => {}
@@ -1107,12 +1177,6 @@ async fn serve_extension(state: Arc<AppState>, mut socket: WebSocket) {
     session.attached.fetch_sub(1, Ordering::SeqCst);
 }
 
-#[derive(Deserialize)]
-pub struct FormatQuery {
-    #[serde(default)]
-    format: Option<String>,
-}
-
 pub async fn list_sessions_handler(
     State(state): State<Arc<AppState>>,
     Extension(caller): Extension<Caller>,
@@ -1144,69 +1208,49 @@ pub async fn get_session_handler(
     ))
 }
 
-/// `?format=txt` (default) or `md`: the transcript so far, as a download.
+/// `?format=txt` (default) or `md`: the transcript as a download. Once the session is a saved
+/// meeting, the meeting's transcript (the prerecorded one when it is done); before that, the
+/// live transcript so far.
 pub async fn transcript_handler(
     State(state): State<Arc<AppState>>,
     Extension(caller): Extension<Caller>,
     AxPath(id): AxPath<Uuid>,
-    Query(q): Query<FormatQuery>,
+    Query(q): Query<crate::transcript_export::FormatQuery>,
 ) -> ApiResult<Response> {
     require_local_owner(&caller)?;
+    let format = TranscriptFormat::parse(q.format.as_deref())?;
     let s = session_or_404(&state, id).await?;
     let meta = s.meta();
-    let transcript = transcript_of(&state, &s);
-    let header = header_for(&meta);
-    let (body, ext, mime) = match q.format.as_deref().unwrap_or("txt") {
-        "md" | "markdown" => (
-            render_md(&transcript, &header),
-            "md",
-            "text/markdown; charset=utf-8",
-        ),
-        "txt" | "text" => (
-            render_txt(&transcript, &header),
-            "txt",
-            "text/plain; charset=utf-8",
-        ),
-        other => {
-            return Err(ApiError::Vx(VxError::InvalidInput(format!(
-                "unknown format {other:?}: use txt or md"
-            ))));
+    let saved = match meta.meeting_id {
+        Some(mid) => state.db.get_meeting(mid)?,
+        None => None,
+    };
+    let body = match &saved {
+        Some(meeting) => crate::transcript_export::meeting_document(&state, meeting, format)?,
+        None => None,
+    };
+    let body = match body {
+        Some(body) => body,
+        None => {
+            let mut draft = crate::recording::new_meeting(
+                meta.id,
+                meta.title.clone(),
+                match s.mode {
+                    LiveMode::Meeting => "chrome-extension:meeting".into(),
+                    LiveMode::Dictation => "chrome-extension:dictation".into(),
+                },
+                vx_core::AccountProfile::Personal,
+                meta.started_at,
+            );
+            draft.duration_ms = Some(s.frames() * u64::from(FRAME_MS));
+            crate::transcript_export::document(&state, &draft, &transcript_of(&state, &s), format)
         }
     };
-    let stem: String = meta
-        .title
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || c == ' ' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect::<String>()
-        .trim()
-        .chars()
-        .take(80)
-        .collect();
-    let name = format!(
-        "{} {}.{ext}",
-        stem,
-        meta.started_at
-            .with_timezone(&Local)
-            .format("%Y-%m-%d %H%M")
-    );
-    Ok((
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, mime.to_owned()),
-            (
-                header::CONTENT_DISPOSITION,
-                format!("attachment; filename=\"{name}\""),
-            ),
-        ],
+    Ok(crate::transcript_export::download(
+        &crate::transcript_export::file_name(&meta.title, meta.started_at, format),
+        format,
         body,
-    )
-        .into_response())
+    ))
 }
 
 /// Finish a session with what is on disk (the extension lost the rest, or gave up on it).
@@ -1384,6 +1428,49 @@ mod tests {
         let (channels, frames) =
             vx_audio::verify_encoded_channels(&out, AudioFormat::Flac, None, None).unwrap();
         assert_eq!((channels, frames), (2, (73 * SAMPLES_PER_FRAME) as u64));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_session_no_client_sends_audio_to_is_stopped_with_what_is_on_disk() {
+        let root = std::env::temp_dir().join(format!("vx-live-{}", Uuid::new_v4()));
+        let hub = LiveHub::new(&root);
+        let s = hub
+            .open(&hello(Uuid::new_v4(), LiveMode::Meeting))
+            .await
+            .unwrap();
+        for seq in 0..30 {
+            s.write_frame(seq, &frame(LiveMode::Meeting, 1))
+                .await
+                .unwrap();
+        }
+        s.sync().await.unwrap();
+        let watch = tokio::spawn(finish_if_abandoned(s.clone(), Duration::from_millis(1500)));
+        // Audio keeps arriving: nothing happens.
+        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            s.touch();
+        }
+        assert!(
+            s.stop_tx.borrow().is_none(),
+            "a session that gets audio is left alone"
+        );
+        // The browser is gone: no audio at all.
+        tokio::time::timeout(Duration::from_secs(5), watch)
+            .await
+            .expect("the watchdog acts")
+            .unwrap();
+        assert_eq!(
+            *s.stop_tx.borrow(),
+            Some(30),
+            "stopped at the last frame on disk"
+        );
+        let meta = s.meta();
+        assert_eq!(
+            meta.ended_at.unwrap() - meta.started_at,
+            chrono::Duration::seconds(3),
+            "it ended when its audio did"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

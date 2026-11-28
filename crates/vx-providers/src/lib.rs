@@ -12,6 +12,7 @@ pub mod live;
 pub mod llm;
 pub mod notes;
 pub mod stt;
+pub mod transcript_doc;
 
 pub use catalog::ProviderCatalogManager;
 pub use common::NETWORK_REQUEST_FAILED;

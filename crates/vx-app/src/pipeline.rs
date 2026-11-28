@@ -13,6 +13,7 @@ use vx_core::{
     LlmProvider, MeetingRecord, MeetingStatus, PipelineJob, PublishBundle, SttProvider, SttRequest,
     Transcript, VxError, VxResult,
 };
+#[cfg(test)]
 use vx_providers::MeetingNotesGenerator;
 
 use crate::server::AppState;
@@ -22,6 +23,19 @@ const IDLE_POLL: Duration = Duration::from_secs(2);
 #[derive(Deserialize, Default)]
 struct TranscribePayload {
     layout: Option<ChannelLayout>,
+    /// The meeting already has a usable transcript (the extension's live one). This job replaces
+    /// it with the prerecorded transcription of the whole file (better words, one diarization
+    /// over the whole meeting, so speaker labels never change mid-meeting); if that cannot be
+    /// had, the meeting goes on with the transcript it has instead of failing.
+    #[serde(default)]
+    refine_existing: bool,
+}
+
+/// Whether a failed refining transcription should keep the existing transcript now. A network
+/// outage is retried instead (the job requeues without using an attempt), so the better
+/// transcript still comes once the network is back.
+fn keep_existing_after(err: &VxError) -> bool {
+    !matches!(err, VxError::Provider { detail, .. } if detail == vx_providers::NETWORK_REQUEST_FAILED)
 }
 
 #[derive(serde::Serialize, Deserialize, Default)]
@@ -274,17 +288,16 @@ impl Pipeline {
                 ));
             }
         };
-        let layout = serde_json::from_str::<TranscribePayload>(&job.payload_json)
-            .unwrap_or_default()
-            .layout
-            .unwrap_or(ChannelLayout::MonoExternal);
+        let payload =
+            serde_json::from_str::<TranscribePayload>(&job.payload_json).unwrap_or_default();
+        let layout = payload.layout.unwrap_or(ChannelLayout::MonoExternal);
         self.save(&mut meeting, MeetingStatus::Transcribing)?;
         let calendar_event = self.calendar_event(&meeting).await;
         if let Some(event) = &calendar_event {
             tracing::info!(meeting_id = %meeting.id, event_id = %event.external_id, "matched calendar event");
         }
         meeting.calendar_event_id = calendar_event.as_ref().map(|e| e.external_id.clone());
-        let mut transcript = self
+        let result = self
             .stt()
             .transcribe(SttRequest {
                 audio_path,
@@ -299,7 +312,21 @@ impl Pipeline {
                     .map(vx_providers::stt::keyterms_for_calendar)
                     .unwrap_or_default(),
             })
-            .await?;
+            .await;
+        let mut transcript = match result {
+            Ok(t) => t,
+            Err(err)
+                if payload.refine_existing
+                    && meeting.transcript_json.is_some()
+                    && keep_existing_after(&err) =>
+            {
+                tracing::warn!(meeting_id = %meeting.id, error = %err, "prerecorded transcription failed; keeping the live transcript");
+                self.save(&mut meeting, MeetingStatus::Summarizing)?;
+                let payload = serde_json::to_string(&SummarizePayload { calendar_event })?;
+                return enqueue(&self.state.db, meeting.id, JobKind::Summarize, payload);
+            }
+            Err(err) => return Err(err),
+        };
         let (window, jaccard) = {
             let config = self.state.config.read().unwrap();
             (config.bleed_window_sec, config.bleed_jaccard)
@@ -358,9 +385,13 @@ impl Pipeline {
                 .clone()
                 .unwrap_or_else(|| notes.folder_name.clone()),
             summary_md: notes.markdown_body.clone(),
-            transcript_md: MeetingNotesGenerator::render_transcript_markdown_with_notes(
+            transcript_md: transcript_markdown(
+                &meeting,
                 &transcript,
-                &notes,
+                &notes.title,
+                host_name.as_deref(),
+                &notes.speaker_map,
+                calendar_event.as_ref(),
             ),
             transcript_json,
             recording_path: meeting
@@ -441,6 +472,104 @@ impl Pipeline {
         meeting.drive_folder_url = Some(links.folder_url);
         meeting.error_message = None;
         self.save(&mut meeting, MeetingStatus::Completed)
+    }
+}
+
+/// The header a meeting's transcript gets, and its speaker names.
+pub fn transcript_markdown(
+    meeting: &MeetingRecord,
+    transcript: &Transcript,
+    title: &str,
+    host_name: Option<&str>,
+    speaker_map: &[vx_core::SpeakerMapping],
+    calendar_event: Option<&CalendarEvent>,
+) -> String {
+    render_meeting_transcript(
+        meeting,
+        transcript,
+        title,
+        host_name,
+        speaker_map,
+        calendar_event,
+        TranscriptFormat::Markdown,
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranscriptFormat {
+    Markdown,
+    Text,
+}
+
+impl TranscriptFormat {
+    /// `md` / `markdown` / `txt` / `text`; anything else is refused.
+    pub fn parse(value: Option<&str>) -> VxResult<Self> {
+        match value.unwrap_or("txt") {
+            "md" | "markdown" => Ok(Self::Markdown),
+            "txt" | "text" => Ok(Self::Text),
+            other => Err(VxError::InvalidInput(format!(
+                "unknown format {other:?}: use txt or md"
+            ))),
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Markdown => "md",
+            Self::Text => "txt",
+        }
+    }
+
+    pub fn mime(self) -> &'static str {
+        match self {
+            Self::Markdown => "text/markdown; charset=utf-8",
+            Self::Text => "text/plain; charset=utf-8",
+        }
+    }
+}
+
+/// A meeting's transcript as a document: title, date, duration, participants, then named,
+/// timestamped paragraphs (see `vx_providers::transcript_doc`).
+pub fn render_meeting_transcript(
+    meeting: &MeetingRecord,
+    transcript: &Transcript,
+    title: &str,
+    host_name: Option<&str>,
+    speaker_map: &[vx_core::SpeakerMapping],
+    calendar_event: Option<&CalendarEvent>,
+    format: TranscriptFormat,
+) -> String {
+    use vx_providers::transcript_doc::{DocHeader, render_markdown, render_text, source_label};
+    let names = speaker_map
+        .iter()
+        .map(|m| (m.raw_speaker_id.clone(), m.resolved_name.clone()))
+        .collect();
+    let invited: Vec<String> = calendar_event
+        .map(|e| {
+            e.attendees
+                .iter()
+                .map(|a| a.display_name.clone().unwrap_or_else(|| a.email.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let header = DocHeader {
+        title,
+        started_at: meeting
+            .started_at
+            .with_timezone(&chrono::Local)
+            .fixed_offset(),
+        duration_sec: meeting
+            .duration_ms
+            .map(|ms| ms as f64 / 1000.0)
+            .unwrap_or(transcript.duration_sec),
+        source: source_label(&meeting.source),
+        host_name,
+        names: &names,
+        invited: &invited,
+    };
+    match format {
+        TranscriptFormat::Markdown => render_markdown(transcript, &header),
+        TranscriptFormat::Text => render_text(transcript, &header),
     }
 }
 
@@ -682,6 +811,135 @@ mod tests {
             assert!(dir.join(f).is_file(), "missing {f}");
         }
         assert!(pipeline.meetings_root().join("INDEX.md").is_file());
+        let md = std::fs::read_to_string(dir.join("02_Transcript.md")).unwrap();
+        assert!(
+            md.starts_with("# Receptionist Launch\n\n- **Date:** "),
+            "{md}"
+        );
+        assert!(md.contains("\n- **Duration:** 1 s\n"), "{md}");
+        assert!(md.contains("\n- **Participants:** "), "{md}");
+        assert!(md.contains("\n## Transcript\n\n**[00:00] "), "{md}");
+        assert!(
+            md.contains("We launch the receptionist on Tuesday."),
+            "{md}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A meeting that already has its live transcript, with a refining Transcribe job queued (what
+    /// a finished extension meeting gets).
+    fn meeting_with_live_transcript(state: &AppState, root: &std::path::Path) -> Uuid {
+        let id = Uuid::new_v4();
+        let audio = root.join(format!("{id}.flac"));
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::write(&audio, b"audio").unwrap();
+        let mut m = crate::recording::new_meeting(
+            id,
+            "Standup".into(),
+            "chrome-extension:meeting".into(),
+            vx_core::AccountProfile::Personal,
+            Utc::now(),
+        );
+        m.status = MeetingStatus::Captured;
+        m.audio_path = Some(audio);
+        m.audio_format = Some(vx_core::AudioFormat::Flac);
+        let live = Transcript {
+            provider: ProviderVendor::Deepgram,
+            model_id: "nova-3".into(),
+            language: Some("en".into()),
+            duration_sec: 2.0,
+            segments: vec![TranscriptSegment {
+                index: 0,
+                start_sec: 0.0,
+                end_sec: 1.0,
+                channel: Some(0),
+                speaker_id: "Channel 0".into(),
+                speaker_name: None,
+                text: "Live words.".into(),
+                confidence: None,
+            }],
+            full_text: "Live words.".into(),
+            created_at: Utc::now(),
+        };
+        m.transcript_json = Some(serde_json::to_string(&live).unwrap());
+        state.db.upsert_meeting(&m).unwrap();
+        let payload = serde_json::json!({"layout": ChannelLayout::StereoMicLeftMonitorRight, "refine_existing": true});
+        enqueue(&state.db, id, JobKind::Transcribe, payload.to_string()).unwrap();
+        id
+    }
+
+    fn pipeline_with(state: &Arc<AppState>, stt: Arc<dyn SttProvider>) -> Pipeline {
+        Pipeline {
+            state: state.clone(),
+            stt: Some(stt),
+            llm: Some(Arc::new(FakeLlm)),
+            calendar: None,
+            drive: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_prerecorded_transcript_replaces_the_live_one() {
+        let (state, root) = test_support::test_state();
+        let id = meeting_with_live_transcript(&state, &root);
+        let pipeline = pipeline_with(&state, Arc::new(FakeStt));
+        assert!(pipeline.run_next().await.unwrap());
+        let m = state.db.get_meeting(id).unwrap().unwrap();
+        assert_eq!(m.status, MeetingStatus::Summarizing);
+        assert!(
+            m.transcript_json
+                .unwrap()
+                .contains("We launch the receptionist")
+        );
+        let job = state.db.claim_next_job().unwrap().unwrap();
+        assert_eq!(job.kind, JobKind::Summarize);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_empty_prerecorded_transcript_keeps_the_live_one_and_goes_on_to_notes() {
+        let stts: [Arc<dyn SttProvider>; 2] = [Arc::new(DownStt), Arc::new(SilentStt)];
+        for stt in stts {
+            let (state, root) = test_support::test_state();
+            let id = meeting_with_live_transcript(&state, &root);
+            let pipeline = pipeline_with(&state, stt);
+            assert!(pipeline.run_next().await.unwrap());
+            let m = state.db.get_meeting(id).unwrap().unwrap();
+            assert_eq!(
+                m.status,
+                MeetingStatus::Summarizing,
+                "{:?}",
+                m.error_message
+            );
+            assert!(m.transcript_json.unwrap().contains("Live words."));
+            let job = state.db.claim_next_job().unwrap().unwrap();
+            assert_eq!(
+                job.kind,
+                JobKind::Summarize,
+                "notes are next; no transcription retry"
+            );
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_the_prerecorded_transcription_waits_for_the_network_instead_of_settling() {
+        let (state, root) = test_support::test_state();
+        let id = meeting_with_live_transcript(&state, &root);
+        let pipeline = pipeline_with(
+            &state,
+            Arc::new(OfflineStt(std::sync::atomic::AtomicUsize::new(0), 1)),
+        );
+        assert!(pipeline.run_next().await.unwrap());
+        let m = state.db.get_meeting(id).unwrap().unwrap();
+        assert!(
+            m.transcript_json.unwrap().contains("Live words."),
+            "the live transcript stays readable"
+        );
+        assert_ne!(m.status, MeetingStatus::Summarizing);
+        let later = Utc::now() + chrono::Duration::minutes(5);
+        let retry = state.db.claim_next_job_at(later).unwrap().unwrap();
+        assert_eq!(retry.kind, JobKind::Transcribe);
         let _ = std::fs::remove_dir_all(root);
     }
 

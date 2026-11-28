@@ -253,6 +253,9 @@ const handlers = {
   'attach-tab': async ({ streamId, tab }) => {
     const reply = await toOffscreen({ type: 'attach-tab', streamId, tabId: tab?.id });
     if (!reply.ok) throw new Error(reply.error);
+    // The recording now follows this tab: closing it (not the old one) is what ends the meeting.
+    const active = await getLocal('activeSession');
+    if (active && tab?.id != null) await chrome.storage.local.set({ activeSession: { ...active, tabId: tab.id } });
     return reply;
   },
   log: ({ message, source }) => logError(message, source),
@@ -273,6 +276,21 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       sendResponse({ ok: false, error: err.message || String(err) });
     });
   return true;
+});
+
+// The meeting tab was closed: the meeting is over. Stop and save, so the recording and its
+// transcript are made and the microphone is released, instead of recording the mic on its own
+// until someone presses Stop. (A tab that only navigates keeps recording.)
+chrome.tabs.onRemoved.addListener(async (tabId) => {
+  try {
+    const active = await getLocal('activeSession');
+    if (!active || active.mode !== 'meeting' || active.tabId !== tabId) return;
+    if (active.state !== 'recording' && active.state !== 'interrupted') return;
+    if (active.state === 'interrupted') await resume({ capture: false, finish: true });
+    else await stop();
+  } catch (err) {
+    logError(`could not save the recording after its meeting tab closed: ${err.message || err}`);
+  }
 });
 
 chrome.runtime.onStartup.addListener(() => recoverInterrupted().catch((e) => logError(e)));
