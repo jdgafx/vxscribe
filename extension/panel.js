@@ -1,4 +1,4 @@
-import { send, api, downloadTranscript, el } from './lib/ui.js';
+import { send, api, exportSession, el } from './lib/ui.js';
 import { LiveTranscript, stamp } from './lib/transcript.js';
 
 const liveBox = document.getElementById('live');
@@ -56,9 +56,9 @@ async function loadHistory() {
             el(
               'td',
               { style: 'white-space:nowrap' },
-              el('button', { onclick: () => run(() => downloadTranscript(m.id, 'txt')) }, '.txt'),
+              el('button', { class: 'export-md', title: 'Save as Markdown and copy to the clipboard', onclick: () => run(() => exportSession(m.id, 'md')) }, 'Markdown'),
               ' ',
-              el('button', { onclick: () => run(() => downloadTranscript(m.id, 'md')) }, '.md'),
+              el('button', { class: 'export-txt', title: 'Save as text and copy to the clipboard', onclick: () => run(() => exportSession(m.id, 'txt')) }, 'Text'),
             ),
           ),
         ),
@@ -70,10 +70,13 @@ async function loadHistory() {
   }
 }
 
+const doneBox = document.getElementById('export-result');
+
 async function run(fn) {
   errorBox.textContent = '';
   try {
-    await fn();
+    const said = await fn();
+    if (typeof said === 'string') doneBox.textContent = said;
   } catch (err) {
     errorBox.textContent = err.message;
   }
@@ -94,8 +97,8 @@ chrome.runtime.onMessage.addListener((msg) => {
 liveBox.addEventListener('scroll', () => {
   follow = liveBox.scrollTop + liveBox.clientHeight >= liveBox.scrollHeight - 30;
 });
-document.getElementById('export-txt').addEventListener('click', () => run(async () => downloadTranscript(sessionId || (await send('state')).lastSession?.id, 'txt')));
-document.getElementById('export-md').addEventListener('click', () => run(async () => downloadTranscript(sessionId || (await send('state')).lastSession?.id, 'md')));
+document.getElementById('export-txt').addEventListener('click', () => run(async () => exportSession(sessionId || (await send('state')).lastSession?.id, 'txt')));
+document.getElementById('export-md').addEventListener('click', () => run(async () => exportSession(sessionId || (await send('state')).lastSession?.id, 'md')));
 
 run(loadState);
 run(loadHistory);

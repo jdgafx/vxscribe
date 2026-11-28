@@ -1,10 +1,11 @@
-import { send, downloadTranscript, micPermission, el, elapsed } from './lib/ui.js';
+import { send, exportSession, micPermission, el, elapsed } from './lib/ui.js';
 import { stamp } from './lib/transcript.js';
 
 const root = document.getElementById('app');
 let current = null;
 let levels = null;
 let problem = '';
+let notice = '';
 
 async function activeTab() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -19,8 +20,10 @@ async function needMic() {
 
 async function act(fn) {
   problem = '';
+  notice = '';
   try {
-    await fn();
+    const said = await fn();
+    if (typeof said === 'string') notice = said;
   } catch (err) {
     problem = err.message || String(err);
   }
@@ -103,18 +106,35 @@ function render() {
   } else {
     const state = active.state;
     const dg = live?.deepgram;
-    const statusText =
-      state === 'interrupted'
-        ? 'Interrupted (browser or extension restarted)'
-        : state === 'stopping' || live?.status === 'saving'
-          ? 'Saving…'
-          : `Recording ${active.mode === 'meeting' ? 'meeting' : 'dictation'} · ${elapsed(active.startedAt)}`;
-    const card = el(
-      'div',
-      { class: 'card stack' },
-      el('div', { class: 'status', id: 'status' }, el('span', { class: `dot ${state === 'recording' ? 'rec' : 'warn'}` }), statusText),
-      el('div', { class: 'small muted', id: 'title' }, active.title),
-    );
+    const lightOn = Boolean(s.light?.on);
+    const card = el('div', { class: 'card stack' });
+    if (lightOn) {
+      // The recording light: the same state as the red REC badge on the toolbar button.
+      card.append(
+        el('div', { class: 'recbar', id: 'rec-light', role: 'status' }, el('span', { class: 'recdot' }), `Recording · ${elapsed(active.startedAt)}`),
+      );
+    } else {
+      const statusText =
+        state === 'interrupted'
+          ? 'Not recording: interrupted (browser or extension restarted)'
+          : state === 'stopping' || live?.status === 'saving'
+            ? 'Stopped · saving…'
+            : !live
+              ? 'Not recording: the recorder closed. Stop & save keeps what was captured.'
+              : 'Starting…';
+      card.append(el('div', { class: 'status', id: 'status' }, el('span', { class: 'dot warn' }), statusText));
+    }
+    card.append(el('div', { class: 'small muted', id: 'title' }, `${active.mode === 'meeting' ? 'Meeting' : 'Dictation'}: ${active.title}`));
+    if (lightOn && active.mode === 'meeting') {
+      const captured = (s.capturedTabs || []).includes(active.tabId);
+      card.append(
+        el(
+          'div',
+          { class: 'small', id: 'tab-capture' },
+          captured ? 'Microphone + this meeting tab’s audio. Chrome also marks the tab as captured.' : 'Microphone only: the meeting tab is not being captured.',
+        ),
+      );
+    }
     if (live?.stats) {
       const unconfirmed = live.stats.unconfirmedFrames;
       card.append(
@@ -149,19 +169,30 @@ function render() {
       el(
         'div',
         { class: 'card stack' },
-        el('div', { class: 'small' }, el('b', {}, 'Saved: '), last.title, last.transcribed === false ? ' (transcribing in the daemon)' : ''),
+        el('div', { class: 'small' }, el('b', {}, 'Last recording: '), last.title, last.transcribed === false ? ' (still transcribing in VX Scribe)' : ''),
+        el('div', { class: 'small muted' }, 'Export the transcript (saves the file and copies it to the clipboard):'),
         el(
           'div',
           { class: 'row' },
-          el('button', { onclick: () => act(() => downloadTranscript(last.id, 'txt')) }, 'Export .txt'),
-          el('button', { onclick: () => act(() => downloadTranscript(last.id, 'md')) }, 'Export .md'),
-          el('button', { onclick: () => openPanel() }, 'History'),
+          el('button', { class: 'primary', id: 'export-md', title: 'Save as Markdown and copy to the clipboard', onclick: () => act(() => exportSession(last.id, 'md')) }, 'Markdown'),
+          el('button', { id: 'export-txt', title: 'Save as text and copy to the clipboard', onclick: () => act(() => exportSession(last.id, 'txt')) }, 'Text'),
+          el('button', { onclick: () => openPanel() }, 'All recordings'),
         ),
       ),
     );
   }
   if (s && !s.paired) kids.push(el('p', { class: 'small muted' }, 'Not paired yet; starting a recording pairs automatically, or see ', el('a', { href: 'options.html', target: '_blank' }, 'Options'), '.'));
+  if (notice) kids.push(el('p', { class: 'small ok', id: 'notice' }, notice));
   if (problem) kids.push(el('p', { class: 'error small', id: 'problem' }, problem));
+  kids.push(
+    el(
+      'p',
+      { class: 'small muted footer' },
+      el('a', { href: 'welcome.html', target: '_blank' }, 'Setup & mic test'),
+      ' · ',
+      el('a', { href: 'options.html', target: '_blank' }, 'Options'),
+    ),
+  );
   root.replaceChildren(...kids);
 }
 

@@ -563,6 +563,68 @@ pub async fn test_provider(
     Ok(Json(result))
 }
 
+#[derive(Deserialize)]
+pub struct VerifyKeyRequest {
+    vendor: ProviderVendor,
+    /// A key typed but not saved yet. Without one, the key this daemon already uses is checked.
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+/// Free key check (Deepgram `GET /v1/projects`: no audio, no credits) of the key typed in or,
+/// with none typed, of the key this daemon already finds (saved, environment or shell profile).
+/// A typed key that Deepgram accepts is saved to `secrets.json`. The answer never holds the key.
+pub async fn verify_key(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Json(req): Json<VerifyKeyRequest>,
+) -> ApiResult<Json<Value>> {
+    require_local_owner(&caller)?;
+    if req.vendor != ProviderVendor::Deepgram {
+        return Err(VxError::InvalidInput(
+            "only the Deepgram key has a free check; use Test for other providers".into(),
+        )
+        .into());
+    }
+    let typed = req.api_key.as_deref().map(clean_key).transpose()?;
+    let (key, source) = match typed.clone() {
+        Some(k) => (k, "typed"),
+        None => {
+            let secrets = SecretStore::load(&state.paths)?;
+            match secrets.resolve_provider_key(ProviderVendor::Deepgram) {
+                Some((k, _)) => (k, "found"),
+                None => {
+                    return Ok(Json(json!({
+                        "ok": false,
+                        "configured": false,
+                        "saved": false,
+                        "message": "No Deepgram API key is set up on this computer yet.",
+                    })));
+                }
+            }
+        }
+    };
+    let check = vx_providers::keycheck::check_deepgram_key(&key).await;
+    drop(key);
+    let saved = check.is_valid() && typed.is_some();
+    if saved && let Some(k) = typed {
+        let name = key_name(ProviderVendor::Deepgram)?;
+        update_secrets(&state, |s| s.set_api_key(name, k)).await?;
+        forget_tests(&state, ProviderVendor::Deepgram);
+        wake_waiting(&state);
+    }
+    tracing::info!(ok = check.is_valid(), source, saved, "Deepgram key check");
+    let secrets = SecretStore::load(&state.paths)?;
+    Ok(Json(json!({
+        "ok": check.is_valid(),
+        "configured": true,
+        "saved": saved,
+        "checked": source,
+        "message": check.message(),
+        "key": key_status(&secrets, ProviderVendor::Deepgram),
+    })))
+}
+
 fn current_model(state: &AppState, cap: ModelCapability, vendor: ProviderVendor) -> Option<String> {
     let c = state.config.read().ok()?;
     let (v, m) = match cap {

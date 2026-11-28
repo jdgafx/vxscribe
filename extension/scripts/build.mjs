@@ -17,7 +17,7 @@ need(manifest.action.default_popup, 'popup');
 need(manifest.side_panel.default_path, 'side panel');
 need(manifest.options_page, 'options page');
 for (const p of Object.values(manifest.icons)) need(p, 'icon');
-for (const f of ['offscreen.html', 'offscreen.js', 'capture-worklet.js', 'permission.html']) need(f, 'runtime');
+for (const f of ['offscreen.html', 'offscreen.js', 'capture-worklet.js', 'permission.html', 'welcome.html', 'welcome.js', 'icons/rec16.png', 'icons/rec32.png']) need(f, 'runtime');
 
 // Every relative import / src / href in the runtime files must exist.
 const runtime = ['.', 'lib'].flatMap((d) => readdirSync(join(root, d)).filter((f) => /\.(js|html)$/.test(f)).map((f) => join(d, f)));
