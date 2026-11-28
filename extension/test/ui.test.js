@@ -12,7 +12,7 @@ test('the light is on only while a recording holds the microphone', () => {
   assert.equal(on.text, 'REC');
   assert.equal(on.color, REC_COLOR);
   assert.deepEqual(on.icon, REC_ICON);
-  assert.match(on.title, /RECORDING \(meeting tab \+ microphone\)/);
+  assert.match(on.title, /RECORDING \(tab \+ microphone\)/);
   assert.match(lightFor(session('recording', 'dictation'), true).title, /RECORDING \(microphone\)/);
   // Stop pressed, recorder still releasing: still on until the release is confirmed.
   assert.equal(lightFor(session('stopping'), true).on, true);
