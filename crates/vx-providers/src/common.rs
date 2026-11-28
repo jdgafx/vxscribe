@@ -38,10 +38,13 @@ fn api_key_with(vendor: ProviderVendor, paths: Option<&XdgPaths>) -> VxResult<St
         })
 }
 
+/// Detail of a request that got no HTTP answer at all (offline, DNS, connection reset or timeout).
+pub const NETWORK_REQUEST_FAILED: &str = "network request failed";
+
 pub(crate) fn safe_request_error(vendor: ProviderVendor) -> VxError {
     VxError::Provider {
         provider: vendor.as_str().to_owned(),
-        detail: "network request failed".to_owned(),
+        detail: NETWORK_REQUEST_FAILED.to_owned(),
     }
 }
 

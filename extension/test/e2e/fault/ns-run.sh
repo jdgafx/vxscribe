@@ -45,7 +45,7 @@ case $S in
 esac
 
 unshare -rmn env SCENARIO="$S" WORK="$W" PORT=47852 VXSCRIBE_BIN="$BIN" FAULT_CMD="$FAULT" RESTORE_CMD="$RESTORE" \
-  FAULT_AT="${FAULT_AT:-120}" FAULT_FRAMES="${FAULT_FRAMES:-60}" PACE_MS="${PACE_MS:-50}" \
+  FAULT_AT="${FAULT_AT:-120}" FAULT_FRAMES="${FAULT_FRAMES:-60}" PACE_MS="${PACE_MS:-50}" OFFLINE_HOLD_S="${OFFLINE_HOLD_S:-0}" \
   bash -c "
     set -e
     ip link set lo up

@@ -153,6 +153,12 @@ impl Pipeline {
         let Some(job) = self.state.db.claim_next_job()? else {
             return Ok(false);
         };
+        self.run_job(job).await?;
+        Ok(true)
+    }
+
+    /// Run one claimed job and record how it ended (done, waiting, retry, failed).
+    async fn run_job(&self, job: PipelineJob) -> VxResult<()> {
         let result = match job.kind {
             JobKind::Transcribe => self.transcribe(&job).await,
             JobKind::Summarize => self.summarize(&job).await,
@@ -164,7 +170,7 @@ impl Pipeline {
         };
         let Err(err) = result else {
             self.state.db.complete_job(job.id, None, false)?;
-            return Ok(true);
+            return Ok(());
         };
         // A missing key or sign-in: park the job (no attempt used) until one is saved.
         if let VxError::MissingCredential { provider, detail } = &err {
@@ -183,7 +189,7 @@ impl Pipeline {
                 meeting.updated_at = Utc::now();
                 self.state.db.upsert_meeting(&meeting)?;
             }
-            return Ok(true);
+            return Ok(());
         }
         // No words heard: the meeting simply had no speech. Not a failure, nothing to retry.
         if matches!(&err, VxError::Refused(m) if m == vx_providers::stt::NO_SPEECH) {
@@ -195,7 +201,25 @@ impl Pipeline {
                 meeting.updated_at = Utc::now();
                 self.state.db.upsert_meeting(&meeting)?;
             }
-            return Ok(true);
+            return Ok(());
+        }
+        // No answer at all from the provider: the network is down, not the recording or the provider.
+        // Keep retrying without using up attempts, so a long outage ends transcribed, not Failed.
+        if let VxError::Provider { provider, detail } = &err
+            && detail == vx_providers::NETWORK_REQUEST_FAILED
+        {
+            let note = format!(
+                "Cannot reach {provider} ({detail}). The recording is saved; this retries every minute \
+                 and continues by itself once the network is back."
+            );
+            self.state.db.requeue_after_outage(job.id, &note)?;
+            tracing::warn!(job_id = %job.id, kind = job.kind.as_str(), %provider, "provider unreachable; job requeued without using an attempt");
+            if let Some(mut meeting) = self.meeting_opt(&job)? {
+                meeting.error_message = Some(note);
+                meeting.updated_at = Utc::now();
+                self.state.db.upsert_meeting(&meeting)?;
+            }
+            return Ok(());
         }
         let message = err.to_string();
         // Bad input never fixes itself; network and provider errors may.
@@ -219,7 +243,7 @@ impl Pipeline {
             meeting.updated_at = Utc::now();
             self.state.db.upsert_meeting(&meeting)?;
         }
-        Ok(true)
+        Ok(())
     }
 
     fn meeting_opt(&self, job: &PipelineJob) -> VxResult<Option<MeetingRecord>> {
@@ -763,6 +787,83 @@ mod tests {
             .unwrap()
             .expect("requeued");
         assert_eq!((retry.kind, retry.attempts), (JobKind::Transcribe, 2));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Cannot reach the provider at all (offline) for its first `down` calls, then transcribes.
+    struct OfflineStt(std::sync::atomic::AtomicUsize, usize);
+
+    #[async_trait]
+    impl SttProvider for OfflineStt {
+        fn vendor(&self) -> ProviderVendor {
+            ProviderVendor::Deepgram
+        }
+        fn default_model(&self) -> &str {
+            "fake"
+        }
+        async fn transcribe(&self, request: SttRequest) -> VxResult<Transcript> {
+            if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < self.1 {
+                return Err(VxError::Provider {
+                    provider: "deepgram".into(),
+                    detail: vx_providers::NETWORK_REQUEST_FAILED.into(),
+                });
+            }
+            FakeStt.transcribe(request).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_long_network_outage_never_fails_the_meeting_and_it_finishes_once_back() {
+        let (state, root) = test_support::test_state();
+        recording::start_recording(&state).await.unwrap();
+        let meeting = recording::stop_recording(&state).await.unwrap();
+        let pipeline = Pipeline {
+            state: state.clone(),
+            stt: Some(Arc::new(OfflineStt(Default::default(), 6))),
+            llm: Some(Arc::new(FakeLlm)),
+            calendar: None,
+            drive: None,
+        };
+        assert!(pipeline.run_next().await.unwrap());
+        assert!(!pipeline.run_next().await.unwrap(), "backoff not elapsed");
+        // Twice the attempt limit of unreachable calls, each once its backoff has passed.
+        let mut at = Utc::now();
+        for call in 1..6 {
+            at += chrono::Duration::minutes(2);
+            let job = state.db.claim_next_job_at(at).unwrap();
+            let job = job.unwrap_or_else(|| panic!("call {call}: the job was not requeued"));
+            assert_eq!(job.kind, JobKind::Transcribe);
+            pipeline.run_job(job).await.unwrap();
+            let m = state.db.get_meeting(meeting.id).unwrap().unwrap();
+            assert_ne!(
+                m.status,
+                MeetingStatus::Failed,
+                "call {call}: {:?}",
+                m.error_message
+            );
+            assert!(
+                m.error_message
+                    .unwrap_or_default()
+                    .contains("continues by itself")
+            );
+        }
+        // The network is back: the next try, a minute later, transcribes and the notes follow.
+        at += chrono::Duration::minutes(2);
+        let job = state
+            .db
+            .claim_next_job_at(at)
+            .unwrap()
+            .expect("still queued");
+        assert!(job.attempts <= job.max_attempts);
+        pipeline.run_job(job).await.unwrap();
+        let m = state.db.get_meeting(meeting.id).unwrap().unwrap();
+        assert!(
+            m.transcript_json.is_some(),
+            "{:?} {:?}",
+            m.status,
+            m.error_message
+        );
+        // A provider that answers with an error still fails after its attempts (provider_outage_is_retried_not_failed).
         let _ = std::fs::remove_dir_all(root);
     }
 

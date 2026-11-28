@@ -13,6 +13,7 @@ pub mod notes;
 pub mod stt;
 
 pub use catalog::ProviderCatalogManager;
+pub use common::NETWORK_REQUEST_FAILED;
 pub use llm::LlmRouter;
 pub use notes::MeetingNotesGenerator;
 pub use stt::SttRouter;

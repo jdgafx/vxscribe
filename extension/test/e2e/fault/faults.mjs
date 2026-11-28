@@ -102,8 +102,14 @@ async function main() {
     const waited = (Date.now() - stopAt) / 1000;
     check('Stop while Deepgram is unreachable still saves the meeting, queued for batch transcription', saved.transcribed === false && ['captured', 'transcribing'].includes(meeting.status),
       `saved ${waited.toFixed(1)} s after Stop; ${JSON.stringify(saved)} status=${meeting.status}`);
+    const hold = Number(process.env.OFFLINE_HOLD_S || 0); // how long the network stays down after the save
+    if (hold) {
+      await sleep(hold * 1000);
+      const m = await (await daemon.api(`/api/meetings/${session.id}`)).json();
+      console.log(`INFO after ${hold} s offline: status=${m.status} error=${m.error_message}`);
+    }
     sh(process.env.RESTORE_CMD);
-    const done = await waitFor(async () => { const m = await (await daemon.api(`/api/meetings/${session.id}`)).json(); return m.transcript_json || (m.status !== 'captured' && m.status !== 'transcribing' ? m : null) ? m : null; }, { timeout: 180000, every: 2000, what: 'batch transcript after the network came back' });
+    const done = await waitFor(async () => { const m = await (await daemon.api(`/api/meetings/${session.id}`)).json(); return m.transcript_json || (m.status !== 'captured' && m.status !== 'transcribing' ? m : null) ? m : null; }, { timeout: 420000, every: 2000, what: 'batch transcript after the network came back' });
     const t = typeof done.transcript_json === 'string' ? JSON.parse(done.transcript_json) : null;
     const low = (t?.segments || []).map((x) => x.text).join(' ').toLowerCase();
     check('once Deepgram is reachable the queued meeting is transcribed by itself', ['quarterly planning', 'denver', 'friday', 'finance department', 'tuesday'].every((k) => low.includes(k)), `status=${done.status} ${low.slice(0, 160)}`);

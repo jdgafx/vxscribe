@@ -396,6 +396,18 @@ impl Database {
         Ok(status)
     }
 
+    /// Queue a claimed job again after an outage (the provider could not be reached at all). Its
+    /// attempts stop one short of the limit, so it keeps retrying at that attempt's backoff (60 s with
+    /// the default 3) for as long as the outage lasts, and the meeting never fails because of it.
+    pub fn requeue_after_outage(&self, job_id: Uuid, note: &str) -> VxResult<()> {
+        self.lock_conn()?.execute(
+            "UPDATE jobs SET status = 'queued', attempts = MIN(attempts, MAX(max_attempts - 1, 0)), \
+             last_error = ?1, updated_at = ?2 WHERE id = ?3",
+            params![note, Utc::now().to_rfc3339(), job_id.to_string()],
+        )?;
+        Ok(())
+    }
+
     /// Park a claimed job until [`Self::release_waiting_jobs`]: a missing key or sign-in does
     /// not fix itself with time, so waiting must not use up attempts (the claim's is given back).
     pub fn hold_job(&self, job_id: Uuid, note: &str) -> VxResult<()> {
