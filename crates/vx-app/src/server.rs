@@ -1576,6 +1576,14 @@ pub(crate) mod tests {
             "{md}"
         );
         assert!(md.contains("**[00:01] Chris:** Hi all.\n\n**[00:04] Remote 1:** Hello Chris.\n\n**[00:07] Remote 2:** Morning."), "{md}");
+        // The meeting page (desktop and phone) gets the same names, never "Channel 0".
+        let (status, page) =
+            send(addr, "GET", &format!("/api/meetings/{}", m.id), LOCAL, b"").await;
+        assert_eq!(status, 200, "{page}");
+        assert!(
+            page.contains(r#""speaker_labels":{"Channel 0":"Chris","Channel 1 Speaker 0":"Remote 1","Channel 1 Speaker 1":"Remote 2"}"#),
+            "{page}"
+        );
         let (status, txt) = send(addr, "GET", &path, LOCAL, b"").await;
         assert_eq!(status, 200, "{txt}");
         assert!(txt.contains("content-type: text/plain"), "{txt}");
