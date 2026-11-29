@@ -36,7 +36,7 @@ import { createServer } from 'node:http';
 import https from 'node:https';
 import http from 'node:http';
 import net from 'node:net';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, existsSync, readdirSync, copyFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, existsSync, readdirSync, readlinkSync, statSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir, homedir } from 'node:os';
@@ -57,7 +57,7 @@ const PHONE_IP = '100.64.0.42';
 const bin = process.env.VXSCRIBE_BIN || join(repo, 'target/debug/vxscribe');
 const work = process.env.E2E_WORKDIR ? resolve(process.env.E2E_WORKDIR) : mkdtempSync(join(tmpdir(), 'vxscribe-live-ui-'));
 const SHOTS = resolve(process.env.E2E_SHOTS || join(repo, 'docs/live-ui'));
-const ALL = ['extension', 'native', 'think', 'phone'];
+const ALL = ['extension', 'extmodes', 'native', 'think', 'phone'];
 const SCENARIOS = (process.env.SCENARIOS || ALL.join(',')).split(',').map((s) => s.trim()).filter(Boolean);
 const LATENCY_BUDGET_MS = 1500;
 const results = [];
@@ -98,9 +98,9 @@ function tts(name, text, voice) {
   execFileSync('sox', [raw, '-r', '48000', '-c', '1', '-b', '16', out, 'norm', '-3', 'pad', '0.6', '1']);
   return out;
 }
-const PHONE_TEXT = 'Quick note from the train platform. The plumber comes on Wednesday at nine, and the library books are due back on the twelfth. Also, buy coffee filters.';
+const PHONE_TEXT = 'Quick note from the train platform. The plumber comes on Wednesday at nine, and the library books are due back on the twelfth. Also, buy coffee filters. Then call the bank about the new debit card, because the old one expires in January. And remember that the dentist moved the cleaning to Thursday afternoon at four.';
 const THINK_TEXT = 'Thinking out loud for a moment. The garden shed needs a new lock, and the tomato seedlings go outside after the last frost in April.';
-const phoneWav = tts('phone', PHONE_TEXT, 'en_US-amy-medium');
+const phoneWav = tts('phone-long', PHONE_TEXT, 'en_US-amy-medium');
 const thinkWav = tts('think-short', THINK_TEXT, 'en_US-ryan-high');
 
 /** Seconds of leading silence: the first 10 ms window above -30 dBFS (the mic fixture has a -38 dB noise floor). */
@@ -154,7 +154,16 @@ if (!existsSync(join(tlsDir, 'cert.pem'))) {
 }
 const spki = execFileSync('bash', ['-c', 'openssl x509 -in "$1" -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64', '_', join(tlsDir, 'cert.pem')]).toString().trim();
 const forwardHeaders = (h) => ({ ...h, 'x-forwarded-for': PHONE_IP, 'x-forwarded-proto': 'https', 'tailscale-user-login': 'phone@test' });
+// The phone's network can be cut (every open connection through the proxy dropped, new ones refused).
+let phoneOnline = true;
+const tunnels = new Set();
+function cutPhoneNetwork() {
+  phoneOnline = false;
+  for (const s of tunnels) s.destroy();
+  tunnels.clear();
+}
 const proxy = https.createServer({ key: readFileSync(join(tlsDir, 'key.pem')), cert: readFileSync(join(tlsDir, 'cert.pem')) }, (req, res) => {
+  if (!phoneOnline) return req.socket.destroy();
   const up = http.request({ host: '127.0.0.1', port: PORT, method: req.method, path: req.url, headers: forwardHeaders(req.headers) }, (r) => {
     res.writeHead(r.statusCode, r.headers);
     r.pipe(res);
@@ -163,6 +172,9 @@ const proxy = https.createServer({ key: readFileSync(join(tlsDir, 'key.pem')), c
   req.pipe(up);
 });
 proxy.on('upgrade', (req, socket, head) => {
+  if (!phoneOnline) return socket.destroy();
+  tunnels.add(socket);
+  socket.on('close', () => tunnels.delete(socket));
   const up = net.connect(PORT, '127.0.0.1', () => {
     const lines = [`${req.method} ${req.url} HTTP/1.1`, ...Object.entries(forwardHeaders(req.headers)).map(([k, v]) => `${k}: ${v}`), '', ''];
     up.write(lines.join('\r\n'));
@@ -431,6 +443,35 @@ const run = {
     return { ld, lp };
   },
 
+  async extmodes() {
+    ext = await launchExtension();
+    const pop = await extPage();
+    for (const [mode, label, file] of [['dictation', /^Speaker \d+$/, phoneWav], ['think', /^Chris$/, thinkWav]]) {
+      const reply = await pop.evaluate((m) => chrome.runtime.sendMessage({ type: 'start', mode: m, tab: { title: m === 'think' ? 'Think out loud' : 'Dictation', url: null } }), mode);
+      if (!reply?.ok) throw new Error(`extension ${mode} start failed: ${reply?.error}`);
+      const sid = reply.session.id;
+      const mic = play('vxmic', file);
+      const t0 = mic.startedAt + (file === phoneWav ? ONSET.phone : ONSET.think) * 1000;
+      const onDash = await sessionOn(dash, 'Chrome extension');
+      const onPhone = await sessionOn(phone, 'Chrome extension');
+      check(`extension ${mode}: live on the dashboard and the phone`, onDash === sid && onPhone === sid, sid);
+      await Promise.all([measure(dash, sid, t0, 'dashboard', `extension ${mode}`), measure(phone, sid, t0, 'phone', `extension ${mode}`)]);
+      await shotMidSentence(dash, sid, `ext-${mode}-dashboard`, 20000);
+      await Promise.race([mic.done, sleep(mode === 'dictation' ? 14000 : 30000)]);
+      mic.kill();
+      await sleep(1000);
+      await pop.evaluate(() => chrome.runtime.sendMessage({ type: 'stop' }));
+      for (const [page, ui] of [[dash, 'dashboard'], [phone, 'phone']]) {
+        await page.waitForSelector(`[data-session="${sid}"][data-state="ended"]`, { timeout: 60000 });
+        const card = await cardOf(page, sid);
+        check(`${ui}: extension ${mode} words are final after Stop`, card.lines.length > 0 && card.lines.every((l) => !l.interim), card.lines.map((l) => l.text).join(' | ').slice(0, 140));
+        checkLabels(card, label, `${ui} (extension ${mode})`);
+      }
+      await shotFinal(phone, sid, `ext-${mode}-phone`);
+    }
+    await ext.ctx.close();
+  },
+
   async native() {
     const count = (await api('/api/meetings')).length;
     await dash.click('#btn-record');
@@ -508,6 +549,16 @@ const run = {
     const [sp, sd] = await Promise.all([shotMidSentence(phone, sid, 'phone-own-phone', 20000), shotMidSentence(dash, sid, 'phone-own-dashboard', 20000)]);
     check('phone screenshot mid-sentence (its own words)', !!sp, sp?.file);
     check('dashboard screenshot mid-sentence (the phone\'s words)', !!sd, sd?.file);
+    // The phone loses the network for 4 s mid-sentence, then it is back.
+    await sleep(Math.max(0, mic.startedAt + 6000 - Date.now()));
+    cutPhoneNetwork();
+    const cutAt = Date.now();
+    await phone.waitForFunction(() => /paused/i.test(document.getElementById('here-live').textContent), null, { timeout: 5000 }).catch(() => {});
+    check('the phone says live words are paused while the network is down (the recording goes on)', /paused/i.test(await phone.textContent('#here-live')), await phone.textContent('#here-live'));
+    await sleep(4000);
+    phoneOnline = true;
+    await phone.waitForFunction(() => /Live words on/.test(document.getElementById('here-live').textContent), null, { timeout: 20000 });
+    check('back online, the phone streams live words again', true, `after ${Date.now() - cutAt} ms`);
     await mic.done;
     await sleep(1200);
     await phone.tap('#btn-here-stop');
@@ -517,6 +568,14 @@ const run = {
       check(`${ui}: the phone's words are final after Stop`, /plumber|library|coffee/i.test(card.lines.map((l) => l.text).join(' ')) && card.lines.every((l) => !l.interim), card.lines.map((l) => l.text).join(' | ').slice(0, 160));
       checkLabels(card, /^Speaker \d+$/, ui);
       checkNoRepeats(card, ui);
+      check(`${ui}: words spoken during and after the network cut are there`, /bank|debit|january/i.test(card.lines.map((l) => l.text).join(' ')) && /dentist|thursday/i.test(card.lines.map((l) => l.text).join(' ')), card.lines.map((l) => l.text).join(' | ').slice(-160));
+      const others = (await liveCards(page)).filter((c) => c.id !== sid && /Phone/.test(c.head));
+      check(`${ui}: the cut did not split the phone's words into a second session`, others.length === 0, others.map((c) => c.id).join(', '));
+    }
+    const finals = await daemonFinals(sid);
+    if (finals) {
+      const want = words([...finals].sort((a, b) => a.start - b.start).map((p) => p.text).join(' '));
+      check('the screens\' final words are exactly the daemon\'s after the reconnect', want.join(' ') === wordsOf(await cardOf(dash, sid)).join(' ') && want.join(' ') === wordsOf(await cardOf(phone, sid)).join(' '), `${want.length} words`);
     }
     await shotFinal(phone, sid, 'phone-own-phone');
     await shotFinal(dash, sid, 'phone-own-dashboard');
@@ -544,6 +603,16 @@ async function main() {
     await sleep(1500);
   }
   scenario = 'all';
+  // Finished sessions give their staged audio back: no deleted audio.pcm is still held open.
+  const fdDir = `/proc/${daemon.proc.pid}/fd`;
+  const held = readdirSync(fdDir).flatMap((fd) => {
+    try {
+      const target = readlinkSync(join(fdDir, fd));
+      return /audio\.pcm \(deleted\)$/.test(target) ? [statSync(join(fdDir, fd)).size] : [];
+    } catch { return []; }
+  });
+  const kept = held.reduce((a, b) => a + b, 0);
+  check('no deleted live audio is kept on disk by an open handle', kept === 0, `${held.length} deleted audio.pcm handle(s), ${kept} bytes`);
   check('no errors on the dashboard page', dash.errors.length === 0, dash.errors.join(' | '));
   check('no errors on the phone page', phone.errors.length === 0, phone.errors.join(' | '));
 }

@@ -303,6 +303,15 @@ impl LiveSession {
         Ok(audio.synced)
     }
 
+    /// Empty the staged audio through the handle the session keeps open, so its disk space comes back
+    /// when the file is deleted (an open handle would hold it until the daemon exits).
+    async fn release_audio(&self) {
+        let mut audio = self.audio.lock().await;
+        if let Err(err) = audio.file.set_len(0).await {
+            tracing::warn!(session = %self.id, error = %err, "could not empty the staged live audio");
+        }
+    }
+
     pub fn request_stop(&self, total_frames: u64) {
         self.stop_tx.send_replace(Some(total_frames));
     }
@@ -540,7 +549,7 @@ pub async fn recover(state: &Arc<AppState>) -> usize {
             Ok(Some(session)) if meta.mirror => {
                 // Live words of a recording another path saves: the recorder that fed it is gone with
                 // the old daemon (the desktop recorder recovers its own capture), so it is closed.
-                if let Err(err) = finalize_mirror(&session, false) {
+                if let Err(err) = finalize_mirror(&session, false).await {
                     tracing::warn!(error = %err, session = %meta.id, "could not close a live-words session");
                 }
             }
@@ -1069,7 +1078,7 @@ fn layout_of(mode: LiveMode) -> ChannelLayout {
 /// notes (and Drive) queued; or, if live transcription did not finish, batch transcription queued.
 async fn finalize(state: &Arc<AppState>, s: &Arc<LiveSession>, transcribed: bool) -> VxResult<()> {
     if s.meta().mirror {
-        return finalize_mirror(s, transcribed);
+        return finalize_mirror(s, transcribed).await;
     }
     s.sync().await?;
     s.update_meta(|m| {
@@ -1169,6 +1178,7 @@ async fn finalize(state: &Arc<AppState>, s: &Arc<LiveSession>, transcribed: bool
     })?;
     // The FLAC is verified and the meeting saved: the staged PCM is no longer the only copy.
     if frames > 0 {
+        s.release_audio().await;
         let _ = std::fs::remove_file(s.dir.join("audio.pcm"));
     }
     tracing::info!(session = %s.id, frames, transcribed, "live session saved as a meeting");
@@ -1179,7 +1189,7 @@ async fn finalize(state: &Arc<AppState>, s: &Arc<LiveSession>, transcribed: bool
 /// End a live-words session: its words were shown, the recording itself is saved by the path
 /// that made it (the desktop recorder's FLAC, the phone's upload). No meeting, no FLAC; the folder
 /// is deleted (it is in memory until the daemon restarts, so a late reconnect hears it ended).
-fn finalize_mirror(s: &LiveSession, transcribed: bool) -> VxResult<()> {
+async fn finalize_mirror(s: &LiveSession, transcribed: bool) -> VxResult<()> {
     if let Ok(mut interim) = s.interim.lock() {
         interim.clear();
     }
@@ -1187,6 +1197,7 @@ fn finalize_mirror(s: &LiveSession, transcribed: bool) -> VxResult<()> {
         m.status = LiveStatus::Finalized;
         m.ended_at.get_or_insert_with(Utc::now);
     })?;
+    s.release_audio().await;
     if let Err(err) = std::fs::remove_dir_all(&s.dir) {
         tracing::warn!(session = %s.id, error = %err, "could not delete a finished live-words folder");
     }
