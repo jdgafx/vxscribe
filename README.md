@@ -5,8 +5,9 @@ VX Scribe is a botless meeting scribe. It never joins your call. A small local p
 records the meeting tab and your microphone and streams them through the daemon to Deepgram
 for a live transcript.
 
-VX Scribe is not in the Chrome Web Store. The installer below builds it on your computer and
-then shows you how to load it into Chrome. Loading it takes two clicks.
+VX Scribe is not in the Chrome Web Store. The installer below builds it on your computer, lists
+your browser profiles, and walks you through loading it into the ones you pick. Loading it takes
+two clicks per profile.
 
 The install scripts are served from `https://raw.githubusercontent.com/jdgafx/vxscribe/main`. The installer clones
 `https://github.com/jdgafx/vxscribe.git` at `main` and builds it. To install from a fork, set
@@ -61,8 +62,8 @@ packages. It shows each step as it goes:
 | 4. Extension | `npm run build` in `extension/`, copied to the extension folder | same | same |
 | 5. Install | `~/.local/bin/vxscribe` (the old one is kept as `vxscribe.prev`) | `~/.local/bin/vxscribe` | `%LOCALAPPDATA%\VXScribe\bin\vxscribe.exe`, added to your PATH |
 | 6. Autostart | systemd user service `vxscribe.service`, or a login autostart entry if there is no systemd user session | launchd agent `com.vxscribe.daemon` | Task Scheduler task "VX Scribe" at sign-in, or a Startup folder shortcut if no task can be registered |
-| 7. Pairing | registers the Chrome native-messaging helper `com.vxscribe.daemon` for Chrome, Chromium and Brave | same | same, under `HKCU\Software\...\NativeMessagingHosts` |
-| 8. Chrome | the two-click step below | same | same |
+| 7. Pairing | registers the Chrome native-messaging helper `com.vxscribe.daemon` for Chrome, Chromium and Brave | same | same, under `HKCU\Software\...\NativeMessagingHosts`, for Chrome, Chromium, Brave and Edge |
+| 8. Browser profiles | lists every profile, registers the pairing helper in each picked profile's folder, then the two-click step below for each | same | same (the registry entry covers every folder) |
 
 Node is only needed to build the extension. If yours is older than 18, the installer downloads
 Node into its own folder and checks the download's SHA-256.
@@ -107,12 +108,35 @@ the environment only. To get the built-in Connect Google, bring your own OAuth c
 Google's documentation says a Desktop-app client secret is not treated as confidential, but it
 still does not belong in git: `.env`, `.env.*`, `*.env` and `secrets.json` are ignored.
 
-## Load the extension in Chrome (one time)
+## Load the extension in your browser profiles (one time each)
 
 Chrome only loads an extension that is not from the Chrome Web Store when you pick it yourself.
-That is Chrome's rule, and no script can do it for you. The installer's last step opens Chrome on
-`chrome://extensions`, opens the extension folder in your file manager and copies the folder
-path to your clipboard. Then:
+That is Chrome's rule, and no script can do it for you: Chrome 137 and newer ignore
+`--load-extension`, and an extension loaded through DevTools is gone at the next start.
+
+So the installer's last step lists every browser profile it finds:
+
+- Google Chrome stable, beta, dev and canary; Chromium, including snap and flatpak; Brave, Edge
+  and Vivaldi;
+- any folder a running browser was started with `--user-data-dir`, and folders such as
+  `~/.chrome-*`.
+
+For each profile it shows the browser, the profile's name, whether it is signed in, and whether
+VX Scribe is already loaded. Pick profiles by number (`1,3` or `2-5`), `all` or `none`.
+`--profiles` (`-Profiles` / `VX_PROFILES` on Windows) picks without asking. With `--yes`, or
+without a terminal, it picks all of them.
+
+For each profile you pick, it does this:
+
+- registers the pairing helper in that profile's folder;
+- opens `chrome://extensions` in that profile. If the browser is already running with a DevTools
+  port that belongs to this profile, the page opens there and Developer mode is turned on for you;
+- copies the folder path to your clipboard;
+- after you press Enter, reads the profile's settings (read-only) until VX Scribe shows up there.
+  If it doesn't, you can try again or type `s` to skip that profile.
+
+Without a terminal it opens nothing. Profiles still to do are listed in the installer's
+closing notes. In each profile:
 
 **1. Turn on Developer mode** with the switch at the top right.
 
@@ -130,6 +154,13 @@ path to your clipboard. Then:
 
 The folder stays the same across updates. After an update, click the extension's reload button
 on `chrome://extensions`.
+
+**Snap and flatpak browsers** cannot read `~/.local`. For them the installer copies the extension
+to a folder in the browser's own sandbox, and refreshes that copy on every run:
+`~/snap/chromium/common/vxscribe-extension`, or `~/.var/app/<app id>/vxscribe-extension` for
+flatpak. Load that folder instead. Pairing may not work in these browsers, because the sandbox may
+not let them start the `vxscribe` pairing helper. If the extension cannot pair, paste the owner
+token from `~/.config/universal-vxscribe/owner_token` into its Options page.
 
 Leave Developer mode on. With it off, Chrome's **Safety Check** lists VX Scribe as an extension
 that "may be unsafe" because "Chrome can't verify where this extension comes from". Chrome says
@@ -168,8 +199,9 @@ It removes:
 
 - the autostart (systemd service, launchd agent, or scheduled task and Startup shortcut);
 - the daemon and its `.prev` backup;
-- the Chrome pairing helper;
-- the app folder: extension, build source and install logs.
+- the Chrome pairing helper, including the copies in each profile folder it was registered in;
+- the app folder: extension, build source and install logs;
+- the extension copies for snap and flatpak browsers.
 
 It will not stop a recording that is in progress unless you pass `--force` / `-Force`. It does not
 remove Rust, Node or system packages. Last, remove VX Scribe from `chrome://extensions` yourself,
@@ -197,6 +229,7 @@ because Chrome does not let a script do that.
 | `--dry-run` | `-DryRun` / `VX_DRY_RUN=1` | print every step, change nothing |
 | `--os linux\|macos` | | with `--dry-run`: walk through the other system's steps |
 | `--no-browser` | `-NoBrowser` / `VX_NO_BROWSER=1` | don't open Chrome, the file manager or the pictures |
+| `--profiles all\|none\|<list>` | `-Profiles` / `VX_PROFILES` | browser profiles to load VX Scribe in, by their number in the printed list (`1,3`, `2-5`); default: ask, or all with `--yes` or no terminal |
 | `--restart-now` | `-RestartNow` / `VX_RESTART_NOW=1` | don't wait for a running recording to end. The daemon finishes an interrupted recording when it starts again. |
 | `--allow-no-google` | `-AllowNoGoogle` / `VX_ALLOW_NO_GOOGLE=1` | allow a build without the built-in Google sign-in app |
 | `--no-optional-packages` | | skip the audio development headers |
@@ -208,12 +241,12 @@ Environment variables for both installers:
 | `VX_REPO_URL` | git URL to build from |
 | `VX_REF` | branch or tag to build |
 | `VX_BUILD_ENV_FILE` | file with the two Google build lines |
-| `VX_CHROME_BIN` | Chrome binary to open `chrome://extensions` with |
-| `VX_CHROME_USER_DATA_DIR` | `install.sh` only. For a Chrome started with `--user-data-dir`: opens the page in that Chrome and registers the pairing helper there too. |
-| `VX_CHROME_CDP_PORT` | open the page in the Chrome on this DevTools port |
+| `VX_CHROME_BIN` | browser program for profiles in custom `--user-data-dir` folders (default: the first Google Chrome found) |
+| `VX_CHROME_USER_DATA_DIR` | a `--user-data-dir` folder to list even when the scan does not find it |
+| `VX_CHROME_CDP_PORT` | DevTools port of the browser running `VX_CHROME_USER_DATA_DIR`, for when its process cannot be read. A running browser's port is otherwise read from its command line. |
 | `VX_IMAGE_PROTOCOL` | `kitty`, `iterm`, `sixel`, `viewer` or `none` |
 | `VX_RECORDING_WAIT_MIN` | how long to wait for a running recording to end before giving up (default 180) |
-| `VX_INSTALL_NO_OPEN=1` | never open the image viewer or file manager (automatic when there is no terminal; use it for tests) |
+| `VX_INSTALL_NO_OPEN=1` | never open a window: no image viewer, file manager or browser window (automatic when there is no terminal; use it for tests) |
 
 ## Platform status
 
@@ -241,6 +274,16 @@ DevTools port open (Playwright must be resolvable by Node):
 node installer/tools/capture-screenshots.cjs <devtools-port> /tmp/vx-shots
 node installer/tools/annotate-screenshots.cjs /tmp/vx-shots installer/assets   # ImageMagick draws the arrows
 ```
+
+## Installer tests
+
+```sh
+bash installer/test/profiles.test.sh
+```
+
+This runs the profile scan and the profile step against real Chrome folders. Each folder is made
+by starting Chrome headless with `--user-data-dir`, under a temporary HOME. The test opens no
+window. It needs Google Chrome or Chromium (`VX_TEST_CHROME`), Node 22+ and cargo.
 
 For how the daemon and the extension work, see [ARCHITECTURE.md](ARCHITECTURE.md).
 

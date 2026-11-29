@@ -7,7 +7,8 @@
 # It installs what the build needs (Rust via rustup, Node, a C compiler, the audio libraries),
 # builds the vxscribe daemon and the Chrome extension, installs the daemon to ~/.local/bin,
 # starts it at login (systemd user service on Linux, launchd agent on macOS), registers the
-# Chrome pairing helper, and then walks you through loading the extension in Chrome.
+# Chrome pairing helper, lists every Chrome-family browser profile on the computer, and walks
+# you through loading the extension in the profiles you pick.
 # Run it again to update in place. Options: bash install.sh --help
 #
 # VX_INSTALL_BASE is where install.sh, uninstall.sh, install.ps1 and uninstall.ps1 are served from.
@@ -25,14 +26,16 @@ set -euo pipefail
 #   VX_BUILD_ENV_FILE        file with VXSCRIBE_GOOGLE_CLIENT_ID= / VXSCRIBE_GOOGLE_CLIENT_SECRET=
 #                            lines for a build with the built-in Google sign-in (only those two
 #                            lines are read; the file is never sourced)
-#   VX_CHROME_BIN            Chrome/Chromium/Brave binary to open chrome://extensions with
-#   VX_CHROME_USER_DATA_DIR  Chrome started with --user-data-dir: open the page in that Chrome
-#                            and register the pairing helper in it too
-#   VX_CHROME_CDP_PORT       open chrome://extensions in the Chrome listening on this DevTools port
+#   VX_CHROME_BIN            browser program for profiles in custom --user-data-dir folders
+#                            (default: the first Google Chrome found)
+#   VX_CHROME_USER_DATA_DIR  a --user-data-dir folder to list even when the scan doesn't find it
+#   VX_CHROME_CDP_PORT       DevTools port of the browser running VX_CHROME_USER_DATA_DIR, for
+#                            when its process can't be read (a running browser's port is found
+#                            from its command line otherwise)
 #   VX_IMAGE_PROTOCOL        kitty | iterm | sixel | viewer | none (default: detected)
 #   VX_RECORDING_WAIT_MIN    minutes to wait for a running recording to end (default 180)
-#   VX_INSTALL_NO_OPEN=1     never hand files or folders to the desktop (no image viewer, no file
-#                            manager); automatic when there is no terminal, and for tests
+#   VX_INSTALL_NO_OPEN=1     never open a window: no image viewer, no file manager, no browser
+#                            window; automatic when there is no terminal, and for tests
 # ----------------------------------------------------------------------------------------------
 
 NODE_VERSION="22.22.0"   # used only when no Node >= 18 is installed
@@ -49,6 +52,7 @@ SKIP_OPTIONAL_PKGS="${VX_SKIP_OPTIONAL_PACKAGES:-0}"
 FORCE_OS=""
 WAIT_MIN="${VX_RECORDING_WAIT_MIN:-180}"
 NO_OPEN="${VX_INSTALL_NO_OPEN:-0}"
+PROFILES_ARG=""
 
 OS=""
 TTY_OK=0
@@ -71,6 +75,9 @@ Options
   -y, --yes          no pauses (also automatic when there is no terminal)
   --dry-run          print what would be done; change nothing
   --os linux|macos   with --dry-run: walk through the other system's steps
+  --profiles all|none|<list>
+                     browser profiles to load VX Scribe in, by their number in the list the
+                     installer prints (like 1,3 or 2-5); without a terminal or with --yes: all
   --no-browser       don't open Chrome, the file manager or the image viewer
   --restart-now      don't wait for a running recording to end before restarting the daemon
                      (the daemon finishes an interrupted recording when it starts again)
@@ -749,46 +756,13 @@ register_native_host() {
   ok "Chrome pairing helper registered for Chrome, Chromium and Brave (extension $EXTENSION_ID)"
 }
 
-# -------------------------------------------------------------------------------------- Chrome
-find_chrome() {
-  if [ -n "${VX_CHROME_BIN:-}" ]; then echo "$VX_CHROME_BIN"; return 0; fi
-  local c
-  if [ "$OS" = macos ]; then
-    for c in "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
-             "$HOME/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
-             "/Applications/Chromium.app/Contents/MacOS/Chromium" \
-             "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"; do
-      [ -x "$c" ] && { echo "$c"; return 0; }
-    done
-  else
-    for c in google-chrome-stable google-chrome chromium chromium-browser brave-browser; do
-      have "$c" && { command -v "$c"; return 0; }
-    done
-  fi
-  return 1
-}
-
-open_chrome_extensions() {
-  local url="chrome://extensions/"
-  if [ -n "${VX_CHROME_CDP_PORT:-}" ]; then
-    if [ "$DRY_RUN" = 1 ]; then run curl -X PUT "http://127.0.0.1:$VX_CHROME_CDP_PORT/json/new?$url"; return 0; fi
-    if curl -fsS --max-time 5 -X PUT "http://127.0.0.1:$VX_CHROME_CDP_PORT/json/new?$url" >/dev/null 2>&1; then
-      ok "Opened $url in the Chrome on DevTools port $VX_CHROME_CDP_PORT"; return 0
-    fi
-    warn "No Chrome answered on DevTools port $VX_CHROME_CDP_PORT"
-  fi
-  local chrome args=()
-  if chrome=$(find_chrome); then
-    [ -n "${VX_CHROME_USER_DATA_DIR:-}" ] && args+=("--user-data-dir=$VX_CHROME_USER_DATA_DIR")
-    args+=("$url")
-    if [ "$DRY_RUN" = 1 ]; then run "$chrome" "${args[@]}"; return 0; fi
-    # An already running Chrome takes the address and opens it in a new tab.
-    nohup "$chrome" "${args[@]}" >/dev/null 2>&1 </dev/null &
-    ok "Opened $url in Chrome"
-    return 0
-  fi
-  warn "Chrome was not found. Open Chrome yourself and type chrome://extensions in the address bar."
-}
+# ---------------------------------------------------------------------------- browser profiles
+# Chrome loads an extension that is not from the Chrome Web Store only when the user clicks
+# Load unpacked on chrome://extensions (Chrome 137+ ignores --load-extension, and a DevTools load
+# is gone at the next start). So for each profile picked here the installer registers the
+# pairing helper, opens chrome://extensions in that profile (turning Developer mode on when the
+# browser already has a DevTools port), puts the folder path on the clipboard, and then reads
+# the profile's Preferences (read-only) until VX Scribe shows up there or the user skips it.
 
 copy_to_clipboard() {
   local text=$1
@@ -800,48 +774,231 @@ copy_to_clipboard() {
   return 1
 }
 
-open_folder() {
-  [ "$DRY_RUN" = 1 ] && { run open-file-manager "$1"; return 0; }
-  [ "$NO_OPEN" = 1 ] && return 1
-  if [ "$OS" = macos ]; then open "$1" >/dev/null 2>&1 && return 0
-  elif have xdg-open; then (xdg-open "$1" >/dev/null 2>&1 &); return 0; fi
-  return 1
+profiles_tool() { printf '%s\n' "$SRC/installer/tools/browser-profiles.mjs"; }
+
+# Browser windows are opened only with someone there to click: not with --no-browser, not with
+# VX_INSTALL_NO_OPEN=1, not unattended (which sets NO_OPEN), never in --dry-run.
+browser_windows_ok() { [ "$OPEN_BROWSER" = 1 ] && [ "$NO_OPEN" != 1 ] && [ "$DRY_RUN" = 0 ]; }
+
+# parse_profile_choice <answer> <count>: the picked row numbers, one per line.
+# "all" (or nothing), "none", or numbers and ranges: "1,3", "2-5", "1 4 6".
+parse_profile_choice() {
+  local answer total part a b i
+  answer=$(printf '%s' "$1" | tr '[:upper:],' '[:lower:] ')
+  total=$2
+  case "$answer" in
+    ""|all) [ "$total" -gt 0 ] && seq 1 "$total"; return 0 ;;
+    none|skip) return 0 ;;
+  esac
+  local picked=()
+  for part in $answer; do
+    case "$part" in *-*) a=${part%%-*}; b=${part#*-} ;; *) a=$part; b=$part ;; esac
+    case "$a" in ''|*[!0-9]*) return 1 ;; esac
+    case "$b" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$a" -ge 1 ] && [ "$a" -le "$b" ] && [ "$b" -le "$total" ] || return 1
+    for i in $(seq "$a" "$b"); do picked+=("$i"); done
+  done
+  [ ${#picked[@]} -gt 0 ] || return 1
+  printf '%s\n' "${picked[@]}" | sort -n -u
 }
 
-chrome_wizard() {
-  local assets="$SRC/installer/assets" paste_keys
-  if [ "$OS" = macos ]; then paste_keys="press Cmd+Shift+G, then Cmd+V, then Return"
-  else paste_keys="press Ctrl+L, then Ctrl+V, then Enter"; fi
+# Fields of one `browser-profiles.mjs list --tsv` row.
+row_fields() {
+  IFS=$'\t' read -r P_N P_BROWSER P_SANDBOX P_DIR P_PROFILE P_NAME P_ACCOUNT P_VX P_RUNNING P_PORT P_EXT P_VXDIR <<<"$1"
+}
 
-  say "Chrome only loads an extension you pick by hand. Two clicks, once:"
+print_profile_table() {
+  local row signed state
+  say "Browser profiles on this computer:"
   line ""
-  say "${C_BOLD}1. Turn on Developer mode${C_RESET} (the switch at the top right of chrome://extensions)"
+  for row in "${PROFILE_ROWS[@]}"; do
+    row_fields "$row"
+    signed=$P_ACCOUNT; [ "$signed" = - ] && signed="not signed in"
+    case "$P_VX" in
+      enabled) state="${C_GREEN}VX loaded${C_RESET}" ;;
+      enabled-other-folder) state="${C_GREEN}VX loaded${C_RESET} (from $P_VXDIR)" ;;
+      disabled*) state="${C_YELLOW}VX switched off${C_RESET}" ;;
+      session*) state="${C_YELLOW}VX for this session only${C_RESET}" ;;
+      *) state="VX not loaded" ;;
+    esac
+    [ "$P_RUNNING" = running ] && state="$state, running"
+    [ "$P_PORT" != - ] && state="$state (DevTools port $P_PORT)"
+    printf '  %3s. %s%s%s · %s [%s] · %s · %s\n' "$P_N" "$C_BOLD" "$P_BROWSER" "$C_RESET" "$P_NAME" "$P_PROFILE" "$signed" "$state"
+    printf '       %s%s%s\n' "$C_DIM" "$P_DIR" "$C_RESET"
+  done
+  line ""
+}
+
+choose_profiles() {
+  local total=$1 answer=$PROFILES_ARG reply
+  if [ -z "$answer" ]; then
+    if [ "$TTY_OK" = 1 ]; then
+      while :; do
+        printf '  %sLoad VX Scribe in which profiles?%s numbers (1,3 or 2-5), all, or none [all]: ' "$C_BOLD" "$C_RESET"
+        reply=""; IFS= read -r reply </dev/tty || reply=all
+        if PICKS=$(parse_profile_choice "$reply" "$total"); then return 0; fi
+        warn "Type numbers from 1 to $total (like 1,3 or 2-5), all, or none."
+      done
+    fi
+    answer=all
+  fi
+  PICKS=$(parse_profile_choice "$answer" "$total") || die "--profiles $answer: use all, none, or numbers from 1 to $total (like 1,3 or 2-5)"
+}
+
+copy_extension_into_sandbox() {
+  # A snap or flatpak browser cannot read ~/.local: it loads its own copy, refreshed on every run.
+  local target=$1
+  case " $SANDBOX_COPIES " in *" $target "*) return 0 ;; esac
+  SANDBOX_COPIES="$SANDBOX_COPIES $target"
+  if [ "$DRY_RUN" = 1 ]; then run cp -R "$EXT_DIR/." "$target/"; return 0; fi
+  mkdir -p "$target"
+  find "$target" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+  cp -R "$EXT_DIR/." "$target/"
+  [ -f "$target/manifest.json" ] || die "Could not copy the extension to $target"
+  ok "Copied the extension where the sandboxed browser can read it: $target"
+}
+
+register_host_in() {
+  local dir=$1
+  case " $HOST_DIRS_DONE " in *" $dir "*) return 0 ;; esac
+  HOST_DIRS_DONE="$HOST_DIRS_DONE $dir"
+  if [ "$DRY_RUN" = 1 ]; then run "$BIN" install-extension-host --dir "$dir/NativeMessagingHosts"; return 0; fi
+  "$BIN" install-extension-host --dir "$dir/NativeMessagingHosts" >/dev/null || die "vxscribe install-extension-host --dir $dir/NativeMessagingHosts failed"
+  record_file "$dir/NativeMessagingHosts/com.vxscribe.daemon.json"
+  ok "Pairing helper registered in $dir"
+}
+
+show_load_unpacked_pictures() {
+  [ "$PICTURES_SHOWN" = 1 ] && return 0
+  PICTURES_SHOWN=1
+  local assets="$SRC/installer/assets"
+  line ""
+  say "In each profile, on chrome://extensions:"
+  say "${C_BOLD}1. Developer mode on${C_RESET} (the switch at the top right; done for you when the browser has a DevTools port)"
   show_image "$assets/01-developer-mode.png"
   pause "Press Enter for the next picture"
-  line ""
-  say "${C_BOLD}2. Click Load unpacked${C_RESET} and choose this folder:"
+  say "${C_BOLD}2. Click Load unpacked${C_RESET} and choose the folder the wizard names (it is on your clipboard)"
   show_image "$assets/02-load-unpacked.png"
   line ""
-  say "    ${C_BOLD}$EXT_DIR${C_RESET}"
+}
+
+# Guide one profile until VX Scribe is loaded there, or the user skips it.
+setup_profile() {
+  local row=$1 tool label extdir rc reply msg paste_keys
+  tool=$(profiles_tool)
+  row_fields "$row"
+  label="$P_BROWSER · $P_NAME [$P_PROFILE]"
+  extdir=$P_EXT
+  if [ "$OS" = macos ]; then paste_keys="press Cmd+Shift+G, then Cmd+V, then Return"
+  else paste_keys="press Ctrl+L, then Ctrl+V, then Enter"; fi
   line ""
-  if [ "$OPEN_BROWSER" = 1 ]; then
-    if copy_to_clipboard "$EXT_DIR"; then
-      ok "The folder path is on your clipboard: in Chrome's folder picker $paste_keys"
-    else
-      say "In Chrome's folder picker, $paste_keys after copying the path above."
-    fi
-    pause "Press Enter to open chrome://extensions and the folder"
-    if open_folder "$EXT_DIR"; then ok "Asked your desktop to open the folder (if no window appears, it is $EXT_DIR)"
-    else warn "Could not open a file manager; the folder is $EXT_DIR"; fi
-    open_chrome_extensions
-  else
-    say "Open chrome://extensions in Chrome, then do the two steps above (--no-browser: nothing was opened)."
+  printf '  %s%s%s\n' "$C_BOLD" "$label" "$C_RESET"
+  printf '  %s%s%s\n' "$C_DIM" "$P_DIR" "$C_RESET"
+
+  register_host_in "$P_DIR"
+  if [ "$P_SANDBOX" != none ]; then
+    copy_extension_into_sandbox "$extdir"
+    warn "Pairing may not work in this $P_SANDBOX browser: its sandbox may not let it start the vxscribe pairing helper. If the extension cannot pair, paste the owner token from $VX_CONFIG_DIR/owner_token into its Options page."
+    note "$label: pairing may not work in a $P_SANDBOX browser (sandbox). Its extension copy is $extdir."
   fi
+
+  case "$P_VX" in
+    enabled)
+      ok "VX Scribe is already loaded here"
+      PROFILE_RESULTS="${PROFILE_RESULTS}  ✓ $label: already loaded"$'\n'; return 0 ;;
+    enabled-other-folder)
+      ok "VX Scribe is already loaded here (from $P_VXDIR)"
+      say "Updates go to $extdir: to get them, Remove VX Scribe on chrome://extensions and Load unpacked that folder."
+      PROFILE_RESULTS="${PROFILE_RESULTS}  ✓ $label: already loaded (from $P_VXDIR)"$'\n'; return 0 ;;
+  esac
+
+  show_load_unpacked_pictures
+  case "$P_VX" in
+    disabled*) say "VX Scribe is loaded here but switched off: switch it on in the list on chrome://extensions." ;;
+    session*) say "VX Scribe is loaded here for this browser session only (by DevTools). Click Load unpacked to keep it." ;;
+  esac
+  if browser_windows_ok; then
+    node "$tool" open --dir "$P_DIR" --profile "$P_PROFILE" 2>&1 | sed 's/^/    /' || true
+    if copy_to_clipboard "$extdir"; then ok "The folder path is on your clipboard"; fi
+  elif [ "$DRY_RUN" = 1 ]; then
+    node "$tool" open --dry-run --dir "$P_DIR" --profile "$P_PROFILE" 2>&1 | sed 's/^/    [dry-run] /' || true
+  else
+    say "Open chrome://extensions in this profile yourself (nothing was opened: --no-browser, VX_INSTALL_NO_OPEN=1 or no terminal)."
+  fi
+  say "Turn on Developer mode, click ${C_BOLD}Load unpacked${C_RESET}, and in the folder picker $paste_keys:"
+  say "    ${C_BOLD}$extdir${C_RESET}"
+
+  if [ "$DRY_RUN" = 1 ]; then
+    PROFILE_RESULTS="${PROFILE_RESULTS}  - $label: (dry-run)"$'\n'; return 0
+  fi
+  if [ "$TTY_OK" != 1 ]; then
+    rc=0; msg=$(node "$tool" check --dir "$P_DIR" --profile "$P_PROFILE" --ext "$extdir") || rc=$?
+    if [ "$rc" = 0 ]; then ok "$msg"; PROFILE_RESULTS="${PROFILE_RESULTS}  ✓ $label: loaded"$'\n'
+    else
+      info "$msg"
+      PROFILE_RESULTS="${PROFILE_RESULTS}  - $label: not loaded yet"$'\n'
+      note "$label ($P_DIR): not loaded yet. chrome://extensions › Developer mode › Load unpacked › $extdir"
+    fi
+    return 0
+  fi
+  while :; do
+    printf '\n  %sPress Enter when VX Scribe shows in the list%s (or type s and Enter to skip this profile): ' "$C_BOLD" "$C_RESET"
+    reply=""; IFS= read -r reply </dev/tty || reply=s
+    case "$reply" in
+      s|S|skip)
+        info "Skipped. Later: chrome://extensions in this profile › Developer mode › Load unpacked › $extdir"
+        PROFILE_RESULTS="${PROFILE_RESULTS}  - $label: skipped"$'\n'
+        note "$label ($P_DIR): skipped. chrome://extensions › Developer mode › Load unpacked › $extdir"
+        return 0 ;;
+    esac
+    say "Checking the profile (Chrome saves it within a few seconds) ..."
+    rc=0; msg=$(node "$tool" check --dir "$P_DIR" --profile "$P_PROFILE" --ext "$extdir" --wait 15) || rc=$?
+    if [ "$rc" = 0 ]; then
+      ok "$msg"
+      PROFILE_RESULTS="${PROFILE_RESULTS}  ✓ $label: loaded"$'\n'
+      return 0
+    fi
+    warn "$msg"
+    say "Make sure you are in the window for ${C_BOLD}$P_NAME${C_RESET}, then Load unpacked $extdir."
+  done
+}
+
+browser_profiles_step() {
+  local tool out l n total
+  tool=$(profiles_tool)
+  PROFILE_ROWS=(); PROFILE_RESULTS=""; HOST_DIRS_DONE=""; SANDBOX_COPIES=""; PICTURES_SHOWN=0; PICKS=""
+  if [ "$DRY_RUN" = 1 ] && { ! have node || [ -n "$FORCE_OS" ]; }; then
+    say "(dry-run) would list every Chrome, Chromium, Brave, Edge and Vivaldi profile here, register the"
+    say "pairing helper in the ones you pick, and walk you through Load unpacked in each."
+    return 0
+  fi
+  have node || die "Node is needed to list the browser profiles (it is installed in step 1; run the installer again)"
+  [ -f "$tool" ] || die "Missing $tool"
+  out=$(node "$tool" list --tsv --ext "$EXT_DIR" ${VX_CHROME_USER_DATA_DIR:+--dir "$VX_CHROME_USER_DATA_DIR"}) \
+    || die "Could not list the browser profiles ($tool)"
+  while IFS= read -r l; do [ -n "$l" ] && PROFILE_ROWS+=("$l"); done <<<"$out"
+  total=${#PROFILE_ROWS[@]}
+  if [ "$total" = 0 ]; then
+    warn "No Chrome, Chromium, Brave, Edge or Vivaldi profile was found on this computer."
+    say "Open your browser once, then run this installer again; or load $EXT_DIR yourself:"
+    say "chrome://extensions › Developer mode › Load unpacked."
+    note "No browser profile was found, so VX Scribe was not loaded in a browser."
+    return 0
+  fi
+  print_profile_table
+  choose_profiles "$total"
+  if [ -z "$PICKS" ]; then
+    info "No profile picked. Later: chrome://extensions › Developer mode › Load unpacked › $EXT_DIR"
+    return 0
+  fi
+  for n in $PICKS; do setup_profile "${PROFILE_ROWS[$((n - 1))]}"; done
   line ""
-  say "When VX Scribe shows in the list, pin it from the puzzle-piece menu and click it."
-  say "Leave Developer mode on. With it off, Chrome's Safety Check calls VX Scribe \"may be unsafe\""
-  say "(it says that of every extension not from the Chrome Web Store); keep it, do not click Remove."
-  pause "Press Enter when the extension is loaded (or to finish now and load it later)"
+  say "${C_BOLD}Profiles${C_RESET}"
+  printf '%s' "$PROFILE_RESULTS"
+  line ""
+  say "Pin VX Scribe from the puzzle-piece menu and click it. Leave Developer mode on: with it off,"
+  say "Chrome's Safety Check calls VX Scribe \"may be unsafe\" (it says that of every extension that"
+  say "is not from the Chrome Web Store); keep it, do not click Remove."
 }
 
 # -------------------------------------------------------------------------------- the wizard
@@ -856,14 +1013,16 @@ welcome() {
     2. the source code
     3. build the vxscribe daemon        4. build the Chrome extension
     5. install vxscribe to ~/.local/bin  6. start it now and at every login
-    7. pair Chrome with the daemon      8. load the extension in Chrome
+    7. pair Chrome with the daemon      8. load the extension in your browser profiles
 
   ${C_BOLD}Before you start, about Chrome:${C_RESET}
-  At the end, Chrome opens on its Extensions page (chrome://extensions). You will
-  turn on ${C_BOLD}Developer mode${C_RESET} and click ${C_BOLD}Load unpacked${C_RESET}. Chrome does not let any
-  script do this for you; that is Chrome's rule for extensions that are not from
-  the Chrome Web Store. The wizard shows you where to click and copies the folder
-  path for you.
+  At the end the installer lists every Chrome, Chromium, Brave, Edge and Vivaldi
+  profile on this computer, and you pick the ones to use VX Scribe in. For each
+  one it opens chrome://extensions in that profile, where you turn on ${C_BOLD}Developer
+  mode${C_RESET} and click ${C_BOLD}Load unpacked${C_RESET}; the folder path is on your clipboard. Chrome
+  does not let any script do this click for you (its rule for extensions that are
+  not from the Chrome Web Store). The installer then checks that the profile has
+  VX Scribe before it moves on, or you skip that profile.
 
   Your Deepgram API key is asked for later, by the extension's first-run screen,
   not by this installer.
@@ -925,6 +1084,8 @@ parse_args() {
       --os) shift; FORCE_OS=${1:-} ;;
       --os=*) FORCE_OS=${1#--os=} ;;
       --no-browser) OPEN_BROWSER=0 ;;
+      --profiles) shift; PROFILES_ARG=${1:-}; [ -n "$PROFILES_ARG" ] || die "--profiles needs all, none or a list like 1,3" ;;
+      --profiles=*) PROFILES_ARG=${1#--profiles=}; [ -n "$PROFILES_ARG" ] || die "--profiles needs all, none or a list like 1,3" ;;
       --restart-now) RESTART_NOW=1 ;;
       --allow-no-google) ALLOW_NO_GOOGLE=1 ;;
       --no-optional-packages) SKIP_OPTIONAL_PKGS=1 ;;
@@ -1028,12 +1189,14 @@ main() {
     mv -f "$MANIFEST.new" "$MANIFEST"
   fi
 
-  step "Load the extension in Chrome"
-  chrome_wizard
+  step "Load the extension in your browser profiles"
+  browser_profiles_step
 
   finish
   [ "$DRY_RUN" = 1 ] && rm -f "$LOG_FILE"
   return 0
 }
 
+# Sourced (by the installer tests): define the functions only.
+if (return 0 2>/dev/null); then return 0; fi
 main "$@"

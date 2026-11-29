@@ -8,16 +8,20 @@ VX Scribe installer for Windows 10 and 11: a step-by-step console wizard.
 It installs what the build needs with winget (Git, rustup, Node.js LTS, the Visual Studio C++
 Build Tools), builds the vxscribe daemon and the Chrome extension, installs the daemon to
 %LOCALAPPDATA%\VXScribe\bin, starts it at every sign-in (Task Scheduler, or the Startup folder
-when a task cannot be registered), registers the Chrome pairing helper, and then walks you
-through loading the extension in Chrome. Run it again to update in place.
+when a task cannot be registered), registers the Chrome pairing helper, lists every
+Chrome-family browser profile on the computer, and walks you through loading the extension in
+the profiles you pick. Run it again to update in place.
 
 Options (switches when run as a file; the VX_* environment variables also work under iex):
   -DryRun         VX_DRY_RUN=1        print what would be done; change nothing
   -Yes            VX_YES=1            no pauses
   -NoBrowser      VX_NO_BROWSER=1     don't open Chrome, Explorer or the pictures
+  -Profiles <p>   VX_PROFILES=<p>     browser profiles to load VX Scribe in: all, none, or their
+                                      numbers in the printed list (like 1,3 or 2-5); default all
+                                      when unattended or with -Yes
   -RestartNow     VX_RESTART_NOW=1    don't wait for a running recording to end
   -AllowNoGoogle  VX_ALLOW_NO_GOOGLE=1  allow a build without the built-in Google sign-in app
-Other settings: VX_REPO_URL, VX_REF, VX_BUILD_ENV_FILE, VX_CHROME_BIN, VX_CHROME_CDP_PORT,
+Other settings: VX_REPO_URL, VX_REF, VX_BUILD_ENV_FILE, VX_CHROME_BIN, VX_CHROME_USER_DATA_DIR, VX_CHROME_CDP_PORT,
 VX_RECORDING_WAIT_MIN, VX_INSTALL_NO_OPEN (see README.md).
 
 VX_INSTALL_BASE is where the four install scripts are served from. The default is
@@ -28,7 +32,8 @@ param(
     [switch]$Yes,
     [switch]$NoBrowser,
     [switch]$RestartNow,
-    [switch]$AllowNoGoogle
+    [switch]$AllowNoGoogle,
+    [string]$Profiles = ''
 )
 
 $VX_INSTALL_BASE = if ($env:VX_INSTALL_BASE) { $env:VX_INSTALL_BASE } else { 'https://raw.githubusercontent.com/jdgafx/vxscribe/main' }
@@ -45,7 +50,8 @@ function Install-VXScribe {
         [bool]$AssumeYes,
         [bool]$NoBrowser,
         [bool]$RestartNow,
-        [bool]$AllowNoGoogle
+        [bool]$AllowNoGoogle,
+        [string]$ProfilesArg
     )
     $ErrorActionPreference = 'Stop'
     Set-StrictMode -Version 2
@@ -58,7 +64,7 @@ function Install-VXScribe {
     $OnWindows = ($env:OS -eq 'Windows_NT')
     if (-not $OnWindows -and -not $DryRun) { throw 'install.ps1 is for Windows. On Linux and macOS use install.sh.' }
     $Interactive = (-not $AssumeYes) -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected
-    # VX_INSTALL_NO_OPEN=1 (automatic when unattended): never open pictures or Explorer windows.
+    # VX_INSTALL_NO_OPEN=1 (automatic when unattended): never open a window (pictures, Explorer, a browser).
     $NoOpen = (-not $Interactive) -or (@('1', 'true', 'yes') -contains "$env:VX_INSTALL_NO_OPEN".ToLower())
 
     # ------------------------------------------------------------------------------ paths
@@ -79,7 +85,8 @@ function Install-VXScribe {
     $HostRegistryKeys = @(
         'HKCU:\Software\Google\Chrome\NativeMessagingHosts',
         'HKCU:\Software\Chromium\NativeMessagingHosts',
-        'HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts'
+        'HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts',
+        'HKCU:\Software\Microsoft\Edge\NativeMessagingHosts'
     )
 
     # ------------------------------------------------------------------------- console UI
@@ -374,7 +381,7 @@ function Install-VXScribe {
             type            = 'stdio'
             allowed_origins = @("chrome-extension://$ExtensionId/")
         } | ConvertTo-Json
-        Invoke-Action "write $manifest and register it for Chrome, Chromium and Brave (HKCU)" {
+        Invoke-Action "write $manifest and register it for Chrome, Chromium, Brave and Edge (HKCU)" {
             New-Item -ItemType Directory -Force -Path $HostDir | Out-Null
             # No byte-order mark (Set-Content -Encoding UTF8 writes one on Windows PowerShell 5.1).
             [IO.File]::WriteAllText($manifest, $json, (New-Object System.Text.UTF8Encoding $false))
@@ -387,31 +394,6 @@ function Install-VXScribe {
         Write-Ok "Chrome pairing helper registered (extension $ExtensionId)"
     }
 
-    function Find-Chrome {
-        if ($env:VX_CHROME_BIN) { return $env:VX_CHROME_BIN }
-        foreach ($root in @('HKCU:', 'HKLM:')) {
-            $k = "$root\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe"
-            if (Test-Path $k) { $p = (Get-ItemProperty $k).'(default)'; if ($p -and (Test-Path $p)) { return $p } }
-        }
-        foreach ($p in @("$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe", "$LocalAppData\Google\Chrome\Application\chrome.exe")) {
-            if ($p -and (Test-Path $p)) { return $p }
-        }
-        return $null
-    }
-
-    function Open-ChromeExtensionPage {
-        $url = 'chrome://extensions/'
-        if ($env:VX_CHROME_CDP_PORT) {
-            if ($DryRun) { Write-Host "    [dry-run] PUT http://127.0.0.1:$($env:VX_CHROME_CDP_PORT)/json/new?$url" -ForegroundColor DarkGray; return }
-            try { Invoke-RestMethod -Method Put -Uri "http://127.0.0.1:$($env:VX_CHROME_CDP_PORT)/json/new?$url" -TimeoutSec 5 | Out-Null; Write-Ok "Opened $url in Chrome"; return }
-            catch { Write-Warn "No Chrome answered on DevTools port $($env:VX_CHROME_CDP_PORT)" }
-        }
-        $chrome = Find-Chrome
-        if (-not $chrome) { Write-Warn 'Chrome was not found. Open Chrome yourself and type chrome://extensions in the address bar.'; return }
-        Invoke-Action "`"$chrome`" $url" { Start-Process -FilePath $chrome -ArgumentList $url }
-        Write-Ok "Opened $url in Chrome"
-    }
-
     function Show-Picture([string]$path) {
         if (-not (Test-Path $path)) { Write-Warn "picture missing: $path"; return }
         if (-not $NoOpen -and -not $NoBrowser -and -not $DryRun) {
@@ -421,33 +403,154 @@ function Install-VXScribe {
         Write-Host "  Picture: $path"
     }
 
-    function Show-ChromeWizard([string]$src) {
+    # ------------------------------------------------------------------ browser profiles
+    # Chrome loads an extension that is not from the Chrome Web Store only when the user clicks
+    # Load unpacked on chrome://extensions. For each profile picked here the wizard opens that
+    # page in the profile (turning Developer mode on when the browser already has a DevTools
+    # port), puts the folder path on the clipboard, and reads the profile's Preferences
+    # (read-only) until VX Scribe shows up there or the user skips it. The pairing helper is in
+    # the registry for each browser, which covers every one of its folders.
+
+    # "all" (or nothing), "none", or numbers and ranges like "1,3" or "2-5".
+    function ConvertTo-ProfilePick([string]$answer, [int]$total) {
+        $a = ("$answer".Trim().ToLower()) -replace ',', ' '
+        if ($a -eq '' -or $a -eq 'all') { return @{ Ok = $true; Picks = @(if ($total -gt 0) { 1..$total }) } }
+        if ($a -eq 'none' -or $a -eq 'skip') { return @{ Ok = $true; Picks = @() } }
+        $picked = New-Object System.Collections.Generic.List[int]
+        foreach ($part in @($a -split '\s+' | Where-Object { $_ })) {
+            if ($part -match '^(\d+)-(\d+)$') { $lo = [int]$Matches[1]; $hi = [int]$Matches[2] }
+            elseif ($part -match '^\d+$') { $lo = [int]$part; $hi = $lo }
+            else { return @{ Ok = $false } }
+            if ($lo -lt 1 -or $hi -gt $total -or $lo -gt $hi) { return @{ Ok = $false } }
+            foreach ($i in $lo..$hi) { $picked.Add($i) }
+        }
+        if ($picked.Count -eq 0) { return @{ Ok = $false } }
+        return @{ Ok = $true; Picks = @($picked | Sort-Object -Unique) }
+    }
+
+    function Show-ProfileWizard([string]$src) {
+        $tool = Join-Path $src 'installer\tools\browser-profiles.mjs'
         $assets = Join-Path $src 'installer\assets'
-        Write-Host '  Chrome only loads an extension you pick by hand. Two clicks, once:'
+        if ($DryRun -and -not (Test-Command 'node')) {
+            Write-Host '  (dry-run) would list every Chrome, Chromium, Brave, Edge and Vivaldi profile here and'
+            Write-Host '  walk you through Load unpacked in the ones you pick.'
+            return
+        }
+        if (-not (Test-Path $tool)) { Stop-Install "Missing $tool" }
+        $listArgs = @($tool, 'list', '--tsv', '--ext', $ExtDir)
+        if ($env:VX_CHROME_USER_DATA_DIR) { $listArgs += @('--dir', $env:VX_CHROME_USER_DATA_DIR) }
+        $lines = @(& node @listArgs | Where-Object { $_ })
+        if ($LASTEXITCODE -ne 0) { Stop-Install "Could not list the browser profiles ($tool)" }
+        $rows = @(foreach ($l in $lines) {
+            $f = $l -split "`t"
+            [pscustomobject]@{ N = $f[0]; Browser = $f[1]; Dir = $f[3]; Profile = $f[4]; Name = $f[5]; Account = $f[6]; Vx = $f[7]; Running = $f[8]; Port = $f[9]; Ext = $f[10]; VxDir = $f[11] }
+        })
+        if ($rows.Count -eq 0) {
+            Write-Warn 'No Chrome, Chromium, Brave, Edge or Vivaldi profile was found on this computer.'
+            Write-Host "  Open your browser once, then run this installer again; or load $ExtDir yourself:"
+            Write-Host '  chrome://extensions > Developer mode > Load unpacked.'
+            Add-Note 'No browser profile was found, so VX Scribe was not loaded in a browser.'
+            return
+        }
+        Write-Host '  Browser profiles on this computer:'
         Write-Host ''
-        Write-Host '  1. Turn on Developer mode (the switch at the top right of chrome://extensions)' -ForegroundColor White
-        Show-Picture (Join-Path $assets '01-developer-mode.png')
-        Wait-Enter 'Press Enter for the next picture'
-        Write-Host ''
-        Write-Host '  2. Click Load unpacked and choose this folder:' -ForegroundColor White
-        Show-Picture (Join-Path $assets '02-load-unpacked.png')
-        Write-Host ''
-        Write-Host "      $ExtDir" -ForegroundColor White
-        Write-Host ''
-        if (-not $NoBrowser) {
-            Invoke-Action "Set-Clipboard '$ExtDir'" { Set-Clipboard -Value $ExtDir }
-            Write-Ok 'The folder path is on your clipboard: in the folder picker click the address bar, press Ctrl+V, then Enter'
-            Wait-Enter 'Press Enter to open chrome://extensions and the folder'
-            if (-not $NoOpen) { Invoke-Action "explorer.exe `"$ExtDir`"" { Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$ExtDir`"" } }
-            Open-ChromeExtensionPage
-        } else {
-            Write-Host '  Open chrome://extensions in Chrome, then do the two steps above.'
+        foreach ($r in $rows) {
+            $signed = if ($r.Account -eq '-') { 'not signed in' } else { $r.Account }
+            $state = switch -Wildcard ($r.Vx) { 'enabled-other-folder' { "VX loaded (from $($r.VxDir))" } 'enabled' { 'VX loaded' } 'disabled*' { 'VX switched off' } 'session*' { 'VX for this session only' } default { 'VX not loaded' } }
+            if ($r.Running -eq 'running') { $state += ', running' }
+            if ($r.Port -ne '-') { $state += " (DevTools port $($r.Port))" }
+            Write-Host ('  {0,3}. ' -f $r.N) -NoNewline
+            Write-Host $r.Browser -ForegroundColor White -NoNewline
+            Write-Host " - $($r.Name) [$($r.Profile)] - $signed - $state"
+            Write-Host "       $($r.Dir)" -ForegroundColor DarkGray
         }
         Write-Host ''
-        Write-Host '  When VX Scribe shows in the list, pin it from the puzzle-piece menu and click it.'
-        Write-Host '  Leave Developer mode on. With it off, Chrome''s Safety Check calls VX Scribe "may be unsafe"'
-        Write-Host '  (it says that of every extension not from the Chrome Web Store); keep it, do not click Remove.'
-        Wait-Enter 'Press Enter when the extension is loaded (or to finish now and load it later)'
+
+        $answer = $ProfilesArg
+        $choice = $null
+        if (-not $answer -and $Interactive) {
+            while ($true) {
+                $reply = Read-Host '  Load VX Scribe in which profiles? numbers (1,3 or 2-5), all, or none [all]'
+                $choice = ConvertTo-ProfilePick $reply $rows.Count
+                if ($choice.Ok) { break }
+                Write-Warn "Type numbers from 1 to $($rows.Count) (like 1,3 or 2-5), all, or none."
+            }
+        } else {
+            if (-not $answer) { $answer = 'all' }
+            $choice = ConvertTo-ProfilePick $answer $rows.Count
+            if (-not $choice.Ok) { Stop-Install "-Profiles $($answer): use all, none, or numbers from 1 to $($rows.Count) (like 1,3 or 2-5)" }
+        }
+        if ($choice.Picks.Count -eq 0) { Write-Info "No profile picked. Later: chrome://extensions > Developer mode > Load unpacked > $ExtDir"; return }
+
+        $results = New-Object System.Collections.Generic.List[string]
+        $picturesShown = $false
+        foreach ($n in $choice.Picks) {
+            $r = $rows[$n - 1]
+            $label = "$($r.Browser) - $($r.Name) [$($r.Profile)]"
+            Write-Host ''
+            Write-Host "  $label" -ForegroundColor White
+            Write-Host "  $($r.Dir)" -ForegroundColor DarkGray
+            if ($r.Vx -like 'enabled*') {
+                Write-Ok 'VX Scribe is already loaded here'
+                if ($r.Vx -eq 'enabled-other-folder') { Write-Host "  (from $($r.VxDir); updates go to $($r.Ext): Remove it on chrome://extensions and Load unpacked that folder to get them)" }
+                $results.Add("[ok] $($label): already loaded"); continue
+            }
+            if (-not $picturesShown) {
+                $picturesShown = $true
+                Write-Host '  In each profile, on chrome://extensions:'
+                Write-Host '  1. Developer mode on (the switch at the top right; done for you when the browser has a DevTools port)' -ForegroundColor White
+                Show-Picture (Join-Path $assets '01-developer-mode.png')
+                Wait-Enter 'Press Enter for the next picture'
+                Write-Host '  2. Click Load unpacked and choose the folder the wizard names (it is on your clipboard)' -ForegroundColor White
+                Show-Picture (Join-Path $assets '02-load-unpacked.png')
+                Write-Host ''
+            }
+            if ($r.Vx -like 'disabled*') { Write-Host '  VX Scribe is loaded here but switched off: switch it on in the list on chrome://extensions.' }
+            if (-not $NoBrowser -and -not $NoOpen -and -not $DryRun) {
+                & node $tool open --dir $r.Dir --profile $r.Profile | ForEach-Object { Write-Host "    $_" }
+                Set-Clipboard -Value $r.Ext
+                Write-Ok 'The folder path is on your clipboard'
+            } elseif ($DryRun) {
+                & node $tool open --dry-run --dir $r.Dir --profile $r.Profile | ForEach-Object { Write-Host "    [dry-run] $_" -ForegroundColor DarkGray }
+            } else {
+                Write-Host '  Open chrome://extensions in this profile yourself (nothing was opened: -NoBrowser, VX_INSTALL_NO_OPEN=1 or unattended).'
+            }
+            Write-Host '  Turn on Developer mode, click Load unpacked, and in the folder picker click the address bar,'
+            Write-Host '  press Ctrl+V, then Enter, then Select Folder:'
+            Write-Host "      $($r.Ext)" -ForegroundColor White
+            if ($DryRun) { $results.Add("[..] $($label): (dry-run)"); continue }
+            if (-not $Interactive) {
+                $msg = & node $tool check --dir $r.Dir --profile $r.Profile --ext $r.Ext
+                if ($LASTEXITCODE -eq 0) { Write-Ok "$msg"; $results.Add("[ok] $($label): loaded") }
+                else {
+                    Write-Info "$msg"
+                    $results.Add("[..] $($label): not loaded yet")
+                    Add-Note "$label ($($r.Dir)): not loaded yet. chrome://extensions > Developer mode > Load unpacked > $($r.Ext)"
+                }
+                continue
+            }
+            while ($true) {
+                $reply = Read-Host "`n  Press Enter when VX Scribe shows in the list (or type s and Enter to skip this profile)"
+                if ("$reply".Trim().ToLower() -in @('s', 'skip')) {
+                    Write-Info "Skipped. Later: chrome://extensions in this profile > Developer mode > Load unpacked > $($r.Ext)"
+                    $results.Add("[..] $($label): skipped")
+                    Add-Note "$label ($($r.Dir)): skipped. chrome://extensions > Developer mode > Load unpacked > $($r.Ext)"
+                    break
+                }
+                Write-Host '  Checking the profile (Chrome saves it within a few seconds) ...'
+                $msg = & node $tool check --dir $r.Dir --profile $r.Profile --ext $r.Ext --wait 15
+                if ($LASTEXITCODE -eq 0) { Write-Ok "$msg"; $results.Add("[ok] $($label): loaded"); break }
+                Write-Warn "$msg"
+                Write-Host "  Make sure you are in the window for $($r.Name), then Load unpacked $($r.Ext)."
+            }
+        }
+        Write-Host ''
+        Write-Host '  Profiles' -ForegroundColor White
+        foreach ($x in $results) { Write-Host "  $x" }
+        Write-Host ''
+        Write-Host '  Pin VX Scribe from the puzzle-piece menu and click it. Leave Developer mode on: with it off,'
+        Write-Host '  Chrome''s Safety Check calls VX Scribe "may be unsafe" (it says that of every extension that'
+        Write-Host '  is not from the Chrome Web Store); keep it, do not click Remove.'
     }
 
     # ======================================================================== the wizard
@@ -461,15 +564,18 @@ function Install-VXScribe {
     2. the source code
     3. build the vxscribe daemon          4. build the Chrome extension
     5. install vxscribe                   6. start it now and at every sign-in
-    7. pair Chrome with the daemon        8. load the extension in Chrome
+    7. pair Chrome with the daemon        8. load the extension in your browser profiles
 
 "@
     Write-Host '  Before you start, about Chrome:' -ForegroundColor White
     Write-Host @"
-  At the end, Chrome opens on its Extensions page (chrome://extensions). You will
-  turn on Developer mode and click Load unpacked. Chrome does not let any script
-  do this for you; that is Chrome's rule for extensions that are not from the
-  Chrome Web Store. The wizard shows you where to click and copies the folder path.
+  At the end the installer lists every Chrome, Chromium, Brave, Edge and Vivaldi
+  profile on this computer, and you pick the ones to use VX Scribe in. For each
+  one it opens chrome://extensions in that profile, where you turn on Developer
+  mode and click Load unpacked; the folder path is on your clipboard. Chrome does
+  not let any script do this click for you (its rule for extensions that are not
+  from the Chrome Web Store). The installer then checks that the profile has
+  VX Scribe before it moves on, or you skip that profile.
 
   Your Deepgram API key is asked for later, by the extension's first-run screen,
   not by this installer.
@@ -553,8 +659,8 @@ function Install-VXScribe {
     Write-Step 'Pair Chrome with the daemon'
     Register-NativeHost $wrappers.Host
 
-    Write-Step 'Load the extension in Chrome'
-    Show-ChromeWizard $src
+    Write-Step 'Load the extension in your browser profiles'
+    Show-ProfileWizard $src
 
     Write-Progress -Activity 'Installing VX Scribe' -Completed
     Write-Host ''
@@ -593,4 +699,5 @@ Install-VXScribe `
     -AssumeYes ($Yes -or (Test-EnvFlag 'VX_YES')) `
     -NoBrowser ($NoBrowser -or (Test-EnvFlag 'VX_NO_BROWSER')) `
     -RestartNow ($RestartNow -or (Test-EnvFlag 'VX_RESTART_NOW')) `
-    -AllowNoGoogle ($AllowNoGoogle -or (Test-EnvFlag 'VX_ALLOW_NO_GOOGLE'))
+    -AllowNoGoogle ($AllowNoGoogle -or (Test-EnvFlag 'VX_ALLOW_NO_GOOGLE')) `
+    -ProfilesArg $(if ($Profiles) { $Profiles } else { "$env:VX_PROFILES" })
