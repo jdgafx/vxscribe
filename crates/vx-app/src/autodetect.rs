@@ -29,7 +29,7 @@ pub struct AutoDetect {
 }
 
 impl AutoDetect {
-    pub async fn tick(&mut self, state: &AppState, detector: &dyn MeetingDetector) {
+    pub async fn tick(&mut self, state: &Arc<AppState>, detector: &dyn MeetingDetector) {
         let active = state.capturer.active_session().await;
         // A recording that ended without us (Stop pressed, tray, failure): leave this meeting be.
         if self.last_active.is_some() && active.is_none() {
@@ -145,7 +145,7 @@ mod tests {
         }
     }
 
-    async fn run(auto: &mut AutoDetect, state: &AppState, script: &Script, ticks: usize) {
+    async fn run(auto: &mut AutoDetect, state: &Arc<AppState>, script: &Script, ticks: usize) {
         for _ in 0..ticks {
             auto.tick(state, script).await;
         }

@@ -30,6 +30,11 @@
           <button type="button" id="btn-readiness-settings" class="btn">Open Settings</button>
         </div>
       </section>
+      <section class="card live-panel" id="live-panel" aria-labelledby="live-title" hidden>
+        <h2 id="live-title">Live transcript</h2>
+        <p id="live-status" class="muted" role="status"></p>
+        <div id="live-sessions"></div>
+      </section>
       <section class="card" id="recorder-panel">
         <h2>Passive Recorder</h2>
         <p class="muted">Zero-bot capture (L=Mic, R=Speaker Monitor). Compatible with audio-guard.</p>
@@ -187,6 +192,8 @@
     </dialog>
     <script src="/phone-store.js" defer></script>
     <script src="/recorder.js" defer></script>
+    <script src="/live-tap.js" defer></script>
+    <script src="/live.js" defer></script>
     <script src="/app.js" defer></script>
     <script src="/settings.js" defer></script>
   </body>

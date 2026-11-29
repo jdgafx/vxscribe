@@ -31,6 +31,36 @@ pub fn host_name(state: &AppState) -> Option<String> {
         .filter(|n| !n.trim().is_empty())
 }
 
+/// Raw speaker id -> the name the transcript document shows for it (empty without a transcript).
+pub fn speaker_labels(
+    state: &AppState,
+    meeting: &MeetingRecord,
+) -> std::collections::BTreeMap<String, String> {
+    use vx_providers::transcript_doc::{DEFAULT_HOST_NAME, is_think_out_loud, speaker_name};
+    let Some(transcript) = meeting
+        .transcript_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Transcript>(raw).ok())
+    else {
+        return Default::default();
+    };
+    let host = host_name(state);
+    let think = is_think_out_loud(&meeting.source);
+    let names = std::collections::HashMap::new();
+    let mut out = std::collections::BTreeMap::new();
+    for segment in &transcript.segments {
+        out.entry(segment.speaker_id.clone()).or_insert_with(|| {
+            if think {
+                // As in the document: one person thinking aloud, however diarization split the voice.
+                host.clone().unwrap_or_else(|| DEFAULT_HOST_NAME.to_owned())
+            } else {
+                speaker_name(segment, host.as_deref(), &names)
+            }
+        });
+    }
+    out
+}
+
 /// The meeting's saved transcript as a document, if it has one yet.
 pub fn meeting_document(
     state: &AppState,
