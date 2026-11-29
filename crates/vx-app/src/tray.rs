@@ -294,7 +294,7 @@ pub fn tray_mark(recording: bool, finishing_live: bool, meetings: &[MeetingRecor
         ) && !m
             .error_message
             .as_deref()
-            .is_some_and(|e| e.starts_with("Waiting for a"))
+            .is_some_and(|e| e.starts_with("Waiting for the "))
     });
     if busy || finishing_live {
         TrayMark::Processing
@@ -553,7 +553,7 @@ mod tests {
 
         // Waiting for a key: stuck, not working on it, so no processing mark.
         m.status = MeetingStatus::Summarizing;
-        m.error_message = Some("Waiting for a Anthropic key (API key is not configured).".into());
+        m.error_message = Some("Waiting for the Anthropic API key (API key is not configured).".into());
         state.db.upsert_meeting(&m).unwrap();
         sync(&mut tray).await;
         assert_eq!(tray.mark, TrayMark::Idle);
