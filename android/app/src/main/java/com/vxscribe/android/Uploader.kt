@@ -43,6 +43,7 @@ object Uploader {
         idempotencyKey: String,
         startMs: Long? = null,
         endMs: Long? = null,
+        think: Boolean = false,
     ): UploadResult {
         val multipart = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
@@ -58,6 +59,8 @@ object Uploader {
                     header("X-Recording-Start", startMs.toString())
                     header("X-Recording-End", endMs.toString())
                 }
+                // Think out loud: the desktop files it as a thought, not as an ordinary recording.
+                if (think) header("X-VX-Kind", "think")
             }
             .post(multipart)
             .build()
@@ -105,7 +108,7 @@ class PendingUploadWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, 
             val up = PendingRecordings.upload(file)
             val mime = if (file.extension == "ogg") "audio/ogg" else "audio/mp4"
             val body = file.asRequestBody(mime.toMediaTypeOrNull())
-            when (Uploader.upload(pairing, up.displayName, body, up.key, up.startMs, up.endMs)) {
+            when (Uploader.upload(pairing, up.displayName, body, up.key, up.startMs, up.endMs, up.think)) {
                 UploadResult.OK -> file.delete()
                 UploadResult.REJECTED -> file.renameTo(File(file.path + ".rejected"))
                 UploadResult.RETRY -> retry = true

@@ -14,8 +14,8 @@
     <!-- Cleartext is limited in practice to the Tailscale (WireGuard-encrypted) desktop address. -->
     <application
         android:allowBackup="false"
-        android:icon="@android:drawable/ic_btn_speak_now"
-        android:label="Universal VXScribe"
+        android:icon="@mipmap/ic_launcher"
+        android:label="VX Scribe"
         android:theme="@android:style/Theme.Material.NoActionBar"
         android:usesCleartextTraffic="true">
 

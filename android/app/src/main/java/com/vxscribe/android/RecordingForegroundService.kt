@@ -27,21 +27,33 @@ class RecordingForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) stopAndQueueUpload() else start()
+        if (intent?.action == ACTION_STOP) {
+            stopAndQueueUpload()
+        } else {
+            val kind = if (intent?.getStringExtra(EXTRA_KIND) == PendingRecordings.KIND_THINK) {
+                PendingRecordings.KIND_THINK
+            } else {
+                PendingRecordings.KIND_RECORD
+            }
+            start(kind)
+        }
         return START_NOT_STICKY
     }
 
-    private fun start() {
+    private fun start(requestedKind: String) {
+        // An already-running recording keeps its kind; a second start never converts it.
+        val kind = if (recorder != null) activeKind ?: requestedKind else requestedKind
         // startForeground must run on every startForegroundService call, even when already recording.
-        startForegroundCompat(buildNotification())
+        startForegroundCompat(buildNotification(kind))
         if (recorder != null) return
 
         val file = File(
             PendingUploadWorker.pendingDir(this),
-            PendingRecordings.partName(UUID.randomUUID(), System.currentTimeMillis()),
+            PendingRecordings.partName(UUID.randomUUID(), System.currentTimeMillis(), kind),
         )
         // Marked live before the file exists, so the upload worker never finalizes it mid-recording.
         activeOutput = file
+        activeKind = kind
         val r = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(this) else @Suppress("DEPRECATION") MediaRecorder()
         try {
             r.setAudioSource(MediaRecorder.AudioSource.MIC)
@@ -58,6 +70,7 @@ class RecordingForegroundService : Service() {
             r.release()
             file.delete()
             activeOutput = null
+            activeKind = null
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return
@@ -87,6 +100,7 @@ class RecordingForegroundService : Service() {
                 file.delete()
             }
             activeOutput = null
+            activeKind = null
         }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -105,7 +119,7 @@ class RecordingForegroundService : Service() {
         }
     }
 
-    private fun buildNotification(): Notification {
+    private fun buildNotification(kind: String): Notification {
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL_ID, "Recording", NotificationManager.IMPORTANCE_LOW),
         )
@@ -116,7 +130,9 @@ class RecordingForegroundService : Service() {
             PendingIntent.FLAG_IMMUTABLE,
         )
         return Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("VXScribe is recording")
+            .setContentTitle(
+                if (kind == PendingRecordings.KIND_THINK) "VX Scribe: thinking out loud" else "VX Scribe is recording",
+            )
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
             .addAction(Notification.Action.Builder(null, "Stop & upload", stop).build())
@@ -129,6 +145,12 @@ class RecordingForegroundService : Service() {
         var activeOutput: File? = null
             private set
 
+        /** "record" or "think" while recording in this process; null otherwise. */
+        @Volatile
+        var activeKind: String? = null
+            private set
+
+        const val EXTRA_KIND = "com.vxscribe.android.KIND"
         const val ACTION_STOP = "com.vxscribe.android.STOP_RECORDING"
         private const val CHANNEL_ID = "vx-recording"
         private const val NOTIFICATION_ID = 4701
