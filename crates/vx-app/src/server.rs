@@ -175,6 +175,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/models/refresh", post(refresh_models_handler))
         .route("/api/pairing/qr", post(create_pairing_qr_handler))
         .route("/api/devices", get(list_devices_handler))
+        .route("/api/devices/{id}", axum::routing::delete(revoke_device_handler))
         .route("/api/accounts", get(list_accounts_handler))
         .route(
             "/api/accounts/connect",
@@ -260,10 +261,18 @@ async fn health_handler(
         .unwrap_or(vx_core::ProviderVendor::Deepgram);
     let stt_ready = secrets.resolve_provider_key(stt_vendor).is_some();
 
+    // For the phone's read-only "On your computer" card: how many accounts upload to Drive.
+    let drive_accounts = state
+        .db
+        .list_accounts()
+        .map(|a| a.iter().filter(|a| a.drive_enabled).count())
+        .unwrap_or(0);
     Json(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
         "caller": match caller { Caller::LocalOwner => "local", Caller::Device(_) => "device" },
+        "device_name": match &caller { Caller::Device(d) => Some(d.device_name.clone()), Caller::LocalOwner => None },
+        "drive_accounts": drive_accounts,
         "recording_active": active_session.is_some(),
         "active_session_id": active_session,
         "deepgram_key_ready": deepgram_ready,
@@ -527,6 +536,29 @@ async fn create_pairing_qr_handler(
     Ok(Json(pairing::issue_device_pairing(
         &state.db, name, platform, &base_url,
     )?))
+}
+
+/// Unpair: the desktop revokes any paired phone (`/api/devices/<id>`); a phone forgets itself
+/// (`/api/devices/self`). The token stops working at once; pairing again issues a new one.
+async fn revoke_device_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> ApiResult<Response> {
+    let id = match (&caller, id.as_str()) {
+        (Caller::Device(d), "self") => d.id,
+        (Caller::Device(_), _) => {
+            return Err(ApiError::Forbidden(
+                "a phone can only unpair itself (/api/devices/self)",
+            ));
+        }
+        (Caller::LocalOwner, raw) => {
+            Uuid::parse_str(raw).map_err(|_| VxError::InvalidInput("bad device id".into()))?
+        }
+    };
+    let revoked = state.db.revoke_paired_device(id)?;
+    tracing::info!(device_id = %id, revoked, "paired device unpaired");
+    Ok(Json(json!({ "id": id, "revoked": revoked })).into_response())
 }
 
 async fn list_devices_handler(
@@ -1088,7 +1120,7 @@ pub(crate) mod tests {
 
         let (status, body) = send(addr, "GET", "/", REMOTE, b"").await;
         assert_eq!(status, 200);
-        assert!(body.contains("Universal VXScribe"));
+        assert!(body.contains("<title>VXScribe</title>"));
 
         let (status, body) = send(addr, "GET", "/api/health", LOCAL, b"").await;
         assert_eq!(status, 200);
@@ -1185,6 +1217,42 @@ pub(crate) mod tests {
             412
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_phone_can_unpair_itself_and_the_desktop_can_unpair_any_phone() {
+        let (addr, state, _root) = spawn_app().await;
+        let token_of = |b: &pairing::PairingBundle| {
+            let data = b.pairing_uri.strip_prefix("vxscribe://pair?data=").unwrap();
+            let p: serde_json::Value =
+                serde_json::from_slice(&URL_SAFE_NO_PAD.decode(data).unwrap()).unwrap();
+            p["token"].as_str().unwrap().to_owned()
+        };
+        let url = "https://desk.example-tailnet.ts.net:8443";
+        let a = pairing::issue_device_pairing(&state.db, "Phone A", "phone", url).unwrap();
+        let b = pairing::issue_device_pairing(&state.db, "Phone B", "phone", url).unwrap();
+        let auth = |t: &str| format!("{REMOTE}Authorization: Bearer {t}\r\n");
+        let (ta, tb) = (auth(&token_of(&a)), auth(&token_of(&b)));
+
+        let (status, body) = send(addr, "GET", "/api/health", &ta, b"").await;
+        assert_eq!(status, 200);
+        assert!(body.contains("\"device_name\":\"Phone A\""), "{body}");
+        assert!(body.contains("\"drive_accounts\":0"), "{body}");
+
+        // A phone cannot unpair another phone, only itself.
+        let other = format!("/api/devices/{}", b.device_id);
+        assert_eq!(send(addr, "DELETE", &other, &ta, b"").await.0, 403);
+        assert_eq!(send(addr, "GET", "/api/health", &tb, b"").await.0, 200);
+        let (status, body) = send(addr, "DELETE", "/api/devices/self", &ta, b"").await;
+        assert_eq!((status, body.contains("\"revoked\":true")), (200, true), "{body}");
+        assert_eq!(send(addr, "GET", "/api/health", &ta, b"").await.0, 401);
+
+        // The desktop unpairs any phone by id; the owner has no "self".
+        assert_eq!(send(addr, "DELETE", "/api/devices/self", LOCAL, b"").await.0, 400);
+        assert_eq!(send(addr, "DELETE", &other, LOCAL, b"").await.0, 200);
+        assert_eq!(send(addr, "GET", "/api/health", &tb, b"").await.0, 401);
+        let (_, list) = send(addr, "GET", "/api/devices", LOCAL, b"").await;
+        assert_eq!(list.matches("\"revoked_at\":\"").count(), 2, "{list}");
     }
 
     #[tokio::test]

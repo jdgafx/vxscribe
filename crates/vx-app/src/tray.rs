@@ -11,7 +11,10 @@ use crate::server::AppState;
 /// Pure-D-Bus KDE StatusNotifierItem tray icon (`ksni` over `zbus`, zero `libdbus-dev` needed).
 pub struct VxTray {
     pub ui_url: String,
+    /// The daemon's own recorder is capturing (the menu then offers Stop Recording).
     pub recording: bool,
+    /// Which mark the tray shows: idle, recording (also from the extension or a phone), processing.
+    pub mark: TrayMark,
     /// What the hover tooltip and the item's Title say; refreshed by the sync loop.
     pub status: TrayStatus,
     state: Arc<AppState>,
@@ -75,7 +78,17 @@ impl ksni::Tray for VxTray {
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        tray_icons(self.recording)
+        tray_icons(self.mark)
+    }
+
+    // Always Active: Plasma keeps an Active item in the panel's visible area (a Passive one goes
+    // under the arrow), unless the user moved it there in the system tray settings.
+    fn status(&self) -> ksni::Status {
+        ksni::Status::Active
+    }
+
+    fn category(&self) -> ksni::Category {
+        ksni::Category::ApplicationStatus
     }
 
     // Same text as the tooltip's title, for trays that show only the Title.
@@ -99,6 +112,14 @@ impl ksni::Tray for VxTray {
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::*;
         let mut items: Vec<ksni::MenuItem<Self>> = vec![
+            StandardItem {
+                label: "Open VX Scribe Dashboard".into(),
+                icon_name: "go-home".into(),
+                activate: Box::new(|tray: &mut Self| tray.open_dashboard()),
+                ..Default::default()
+            }
+            .into(),
+            MenuItem::Separator,
             StandardItem {
                 label: if self.recording {
                     "Stop Recording".into()
@@ -127,15 +148,10 @@ impl ksni::Tray for VxTray {
             );
         }
         items.extend([
-            StandardItem {
-                label: "Open VXScribe Dashboard".into(),
-                activate: Box::new(|tray: &mut Self| tray.open_dashboard()),
-                ..Default::default()
-            }
-            .into(),
             MenuItem::Separator,
             StandardItem {
                 label: "Quit".into(),
+                icon_name: "application-exit".into(),
                 activate: Box::new(|tray: &mut Self| {
                     let state = tray.state.clone();
                     tray.runtime.spawn(async move {
@@ -151,10 +167,22 @@ impl ksni::Tray for VxTray {
     }
 }
 
-/// VXScribe's mark at tray sizes, rendered from `assets/tray/vxscribe-{idle,recording}.svg` to
-/// raw RGBA (straight alpha); recording is a bright tile with tall bars, so the two states differ
-/// in brightness and shape, not only colour.
-pub fn tray_icons(recording: bool) -> Vec<ksni::Icon> {
+/// The tray's three marks (NewDawn.ai ND-DS colours, `assets/tray/vxscribe-<state>.svg`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrayMark {
+    /// Night tile, short ember voice bars.
+    #[default]
+    Idle,
+    /// The red mark: a red tile with tall voice bars.
+    Recording,
+    /// Night tile with a gold rim and three gold dots: transcribing, writing up or uploading.
+    Processing,
+}
+
+/// VX Scribe's mark at tray sizes, rendered by `scripts/render-icons.mjs` from
+/// `assets/tray/vxscribe-{idle,recording,processing}.svg` to raw RGBA (straight alpha). The marks
+/// differ in shape as well as colour: short bars, tall bars, dots.
+pub fn tray_icons(mark: TrayMark) -> Vec<ksni::Icon> {
     macro_rules! set {
         ($state:literal) => {
             [
@@ -185,10 +213,10 @@ pub fn tray_icons(recording: bool) -> Vec<ksni::Icon> {
             ]
         };
     }
-    let sizes = if recording {
-        set!("recording")
-    } else {
-        set!("idle")
+    let sizes = match mark {
+        TrayMark::Idle => set!("idle"),
+        TrayMark::Recording => set!("recording"),
+        TrayMark::Processing => set!("processing"),
     };
     sizes
         .into_iter()
@@ -206,15 +234,73 @@ pub fn tray_icons(recording: bool) -> Vec<ksni::Icon> {
         .collect()
 }
 
-/// Whether a capture is running, and the hover text for the app's state right now.
-async fn current_status(state: &AppState) -> (bool, TrayStatus) {
+/// What the tray shows now: whether the daemon's own recorder runs, the mark, the hover text.
+async fn current_status(state: &AppState) -> (bool, TrayMark, TrayStatus) {
     let recording = state.capturer.active_session().await.is_some();
+    let think = recording && recording::active_is_think(state).await;
     let auto = state.config.read().is_ok_and(|c| c.auto_detect_meetings);
     let meetings = state.db.list_meetings(20).unwrap_or_default();
-    (
-        recording,
-        tray_status(auto, recording, &meetings, Utc::now()),
-    )
+    let elsewhere: Vec<String> = state
+        .live
+        .recording_elsewhere()
+        .iter()
+        .map(|m| {
+            let what = match m.mode {
+                vx_providers::live::LiveMode::Meeting => "a tab and the microphone",
+                vx_providers::live::LiveMode::Dictation => "dictation",
+                vx_providers::live::LiveMode::Think => "Think out loud",
+            };
+            let client = m.client.as_deref().unwrap_or("Chrome extension");
+            format!("{what} ({client})")
+        })
+        .collect();
+    let finishing = state.live.finishing() > 0;
+    let mark = tray_mark(recording || !elsewhere.is_empty(), finishing, &meetings);
+    let mut status = tray_status(auto, recording, &meetings, Utc::now());
+    if think {
+        status.body = status.body.replace(
+            "Microphone and speaker sound are",
+            "Only the microphone is (Think out loud)",
+        );
+    }
+    if !elsewhere.is_empty() {
+        let list = elsewhere.join(", ");
+        if recording {
+            status.body = format!("{} Also recording: {list}.", status.body);
+        } else {
+            status = TrayStatus {
+                title: format!("VXScribe: recording {list}"),
+                body: format!("Stop it where it started. {}", status.body),
+            };
+        }
+    }
+    (recording, mark, status)
+}
+
+/// The mark: red while anything records, gold dots while a recording is being transcribed,
+/// written up or uploaded, idle otherwise.
+pub fn tray_mark(recording: bool, finishing_live: bool, meetings: &[MeetingRecord]) -> TrayMark {
+    if recording {
+        return TrayMark::Recording;
+    }
+    // A meeting waiting for a key is stuck, not being worked on: the tooltip says so instead.
+    let busy = meetings.iter().any(|m| {
+        matches!(
+            m.status,
+            MeetingStatus::Captured
+                | MeetingStatus::Transcribing
+                | MeetingStatus::Summarizing
+                | MeetingStatus::Publishing
+        ) && !m
+            .error_message
+            .as_deref()
+            .is_some_and(|e| e.starts_with("Waiting for the "))
+    });
+    if busy || finishing_live {
+        TrayMark::Processing
+    } else {
+        TrayMark::Idle
+    }
 }
 
 /// The tray's hover text: a one-line title and a short body, in plain words.
@@ -375,6 +461,7 @@ pub async fn spawn_kde_tray(ui_url: String, state: Arc<AppState>) -> VxResult<()
     let tray = VxTray {
         ui_url,
         recording: false,
+        mark: TrayMark::Idle,
         status: TrayStatus::default(),
         state: state.clone(),
         runtime: tokio::runtime::Handle::current(),
@@ -391,10 +478,11 @@ pub async fn spawn_kde_tray(ui_url: String, state: Arc<AppState>) -> VxResult<()
             tick.tick().await;
             let now = current_status(&state).await;
             if last.as_ref() != Some(&now) {
-                let (recording, status) = now.clone();
+                let (recording, mark, status) = now.clone();
                 if handle
                     .update(|t| {
                         t.recording = recording;
+                        t.mark = mark;
                         t.status = status;
                     })
                     .await
@@ -416,7 +504,10 @@ mod tests {
 
     /// What the 1 s sync loop in `spawn_kde_tray` sets.
     async fn sync(tray: &mut VxTray) {
-        tray.recording = tray.state.capturer.active_session().await.is_some();
+        let (recording, mark, status) = current_status(&tray.state).await;
+        tray.recording = recording;
+        tray.mark = mark;
+        tray.status = status;
     }
 
     #[test]
@@ -435,48 +526,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_tray_shows_the_recording_mark_while_recording_and_the_idle_mark_after() {
+    async fn the_tray_shows_the_red_mark_while_recording_then_processing_then_idle() {
         let (state, _root) = crate::test_support::test_state();
         let mut tray = VxTray {
             ui_url: String::new(),
             recording: false,
+            mark: TrayMark::Idle,
             status: TrayStatus::default(),
             state: state.clone(),
             runtime: tokio::runtime::Handle::current(),
         };
         let data = |icons: Vec<ksni::Icon>| icons.into_iter().map(|i| i.data).collect::<Vec<_>>();
         assert_eq!(tray.icon_name(), "", "no theme icon such as media-record");
-        assert_eq!(data(tray.icon_pixmap()), data(tray_icons(false)));
+        assert_eq!(data(tray.icon_pixmap()), data(tray_icons(TrayMark::Idle)));
+        assert_eq!(tray.status(), ksni::Status::Active, "Active keeps it out from under the arrow");
 
         let id = recording::start_recording(&state).await.unwrap();
         sync(&mut tray).await;
-        assert_eq!(data(tray.icon_pixmap()), data(tray_icons(true)));
+        assert_eq!(tray.mark, TrayMark::Recording);
+        assert_eq!(data(tray.icon_pixmap()), data(tray_icons(TrayMark::Recording)));
 
-        recording::stop_recording(&state).await.unwrap();
+        // Stopped: the recording waits to be transcribed, so the tray shows it is working on it.
+        let mut m = recording::stop_recording(&state).await.unwrap();
         sync(&mut tray).await;
-        assert_eq!(
-            data(tray.icon_pixmap()),
-            data(tray_icons(false)),
-            "after {id}"
-        );
+        assert_eq!(tray.mark, TrayMark::Processing, "after {id}");
+        assert_eq!(data(tray.icon_pixmap()), data(tray_icons(TrayMark::Processing)));
 
-        let (idle, rec) = (tray_icons(false), tray_icons(true));
+        // Waiting for a key: stuck, not working on it, so no processing mark.
+        m.status = MeetingStatus::Summarizing;
+        m.error_message = Some("Waiting for the Anthropic API key (API key is not configured).".into());
+        state.db.upsert_meeting(&m).unwrap();
+        sync(&mut tray).await;
+        assert_eq!(tray.mark, TrayMark::Idle);
+        assert!(tray.title().contains("needs attention"), "{}", tray.title());
+
+        m.status = MeetingStatus::Completed;
+        m.error_message = None;
+        state.db.upsert_meeting(&m).unwrap();
+        sync(&mut tray).await;
+        assert_eq!(tray.mark, TrayMark::Idle);
+        assert_eq!(data(tray.icon_pixmap()), data(tray_icons(TrayMark::Idle)));
+
+        let marks = [TrayMark::Idle, TrayMark::Recording, TrayMark::Processing].map(tray_icons);
         let sizes = |icons: &[ksni::Icon]| icons.iter().map(|i| i.width).collect::<Vec<_>>();
-        assert_eq!(sizes(&idle), [16, 22, 24, 32, 48, 64]);
-        assert_eq!(sizes(&rec), sizes(&idle));
-        for icon in idle.iter().chain(&rec) {
-            assert_eq!(icon.data.len(), (icon.width * icon.height * 4) as usize);
+        for icons in &marks {
+            assert_eq!(sizes(icons), [16, 22, 24, 32, 48, 64]);
+            for icon in icons {
+                assert_eq!(icon.data.len(), (icon.width * icon.height * 4) as usize);
+            }
         }
-        // Inside the 22 px tile (ARGB): idle is dark, recording bright, so it reads without colour.
-        let shade = |icon: &ksni::Icon| {
+        // Inside the 22 px tile (ARGB): idle and processing are the night tile, recording is red.
+        let rgb = |icon: &ksni::Icon| {
             let p = ((icon.height / 2) * icon.width + 3) as usize * 4;
-            icon.data[p + 1..p + 4]
-                .iter()
-                .map(|&c| u32::from(c))
-                .sum::<u32>()
+            [icon.data[p + 1], icon.data[p + 2], icon.data[p + 3]].map(u32::from)
         };
-        assert!(shade(&idle[1]) < 150, "idle tile should be dark");
-        assert!(shade(&rec[1]) > 400, "recording tile should be bright");
+        let [r, g, b] = rgb(&marks[1][1]);
+        assert!(r > 140 && g < 90 && b < 90, "recording tile should be red: {r},{g},{b}");
+        for dark in [&marks[0][1], &marks[2][1]] {
+            assert!(rgb(dark).iter().sum::<u32>() < 120, "idle/processing tile should be dark");
+        }
+        // The marks differ in shape, not only colour: no two are the same picture.
+        assert_ne!(data(marks[0].clone()), data(marks[2].clone()));
     }
 
     #[tokio::test]
@@ -485,11 +595,12 @@ mod tests {
         let mut tray = VxTray {
             ui_url: String::new(),
             recording: false,
+            mark: TrayMark::Idle,
             status: TrayStatus::default(),
             state: state.clone(),
             runtime: tokio::runtime::Handle::current(),
         };
-        let said = |tray: &mut VxTray, (recording, status): (bool, TrayStatus)| {
+        let said = |tray: &mut VxTray, (recording, _mark, status): (bool, TrayMark, TrayStatus)| {
             tray.recording = recording;
             tray.status = status;
             let tip = tray.tool_tip();

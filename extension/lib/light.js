@@ -2,8 +2,9 @@
 // the microphone is open for a recording, and off the moment Stop has released it (saving goes on
 // in the background with the light off).
 
-export const REC_COLOR = '#d93025';
-export const WARN_COLOR = '#b06000';
+// The NewDawn.ai (ND-DS) alert red and amber, as in ui/vx-theme.css.
+export const REC_COLOR = '#A33C2A';
+export const WARN_COLOR = '#B88A2A';
 export const IDLE_ICON = { 16: 'icons/icon16.png', 32: 'icons/icon32.png' };
 export const REC_ICON = { 16: 'icons/rec16.png', 32: 'icons/rec32.png' };
 

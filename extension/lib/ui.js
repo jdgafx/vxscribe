@@ -29,6 +29,15 @@ export async function api(path, init = {}) {
   return res;
 }
 
+/** The dashboard (library, meeting pages with write-ups, retry, delete, Drive, settings), opened
+ *  signed in: the owner token rides in the URL fragment, which the page keeps and strips at once. */
+export async function openDashboard(meetingId = null) {
+  const d = await daemon();
+  const hash = new URLSearchParams({ token: d.token });
+  if (meetingId) hash.set('meeting', meetingId);
+  await chrome.tabs.create({ url: `${d.url}/#${hash}` });
+}
+
 /** Save `text` as a file named `name` (the browser's normal download). */
 export function saveFile(name, text, mime = 'text/plain') {
   const url = URL.createObjectURL(new Blob([text], { type: mime }));

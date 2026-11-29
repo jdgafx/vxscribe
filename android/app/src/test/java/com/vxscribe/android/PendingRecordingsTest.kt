@@ -55,4 +55,37 @@ class PendingRecordingsTest {
         assertEquals(legacy.name, up.displayName)
         assertNull(up.startMs)
     }
+
+    @Test
+    fun aThinkPartNameRoundTrips() {
+        val id = UUID.randomUUID()
+        val start = 1_700_000_000_000
+        val name = PendingRecordings.partName(id, start, PendingRecordings.KIND_THINK)
+        assertEquals("think_${id}_$start.ogg.part", name)
+        val part = file(name)
+        val live = file(PendingRecordings.partName(UUID.randomUUID(), start))
+        assertEquals(listOf(part), PendingRecordings.orphans(listOf(part, live), active = live))
+        val final = PendingRecordings.finalFile(part)
+        assertEquals("think_${id}_$start.ogg", final.name)
+        assertTrue(PendingRecordings.isUploadable(final) && !PendingRecordings.isUploadable(part))
+
+        final.writeBytes(ByteArray(4))
+        val up = PendingRecordings.upload(final)
+        assertTrue(up.think)
+        assertEquals("rec:$id", up.key)
+        assertEquals(start, up.startMs)
+        assertTrue(up.displayName.matches(Regex("""Think out loud \d{4}-\d\d-\d\d \d\d-\d\d-\d\d\.ogg""")))
+    }
+
+    @Test
+    fun anOrdinaryRecordingIsNotThink() {
+        val id = UUID.randomUUID()
+        assertEquals("rec_${id}_5.ogg.part", PendingRecordings.partName(id, 5))
+        assertEquals(PendingRecordings.partName(id, 5), PendingRecordings.partName(id, 5, PendingRecordings.KIND_RECORD))
+        val up = PendingRecordings.upload(file("rec_${id}_1700000000000.m4a"))
+        assertTrue(!up.think)
+        assertEquals("rec:$id", up.key)
+        assertTrue(up.displayName.startsWith("Phone recording "))
+        assertTrue(!PendingRecordings.upload(file("Phone recording 2026-01-01 10-00-00.m4a")).think)
+    }
 }

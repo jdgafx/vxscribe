@@ -6,6 +6,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.graphics.Color
+import android.view.WindowInsets
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
@@ -35,6 +37,18 @@ class MainActivity : Activity() {
             }
         }
         webView.addJavascriptInterface(Bridge(), "VxAndroid")
+        // targetSdk 35 forces edge-to-edge: keep the page out from under the system bars.
+        window.decorView.setBackgroundColor(Color.parseColor("#0C0C0B"))
+        webView.setBackgroundColor(Color.parseColor("#0C0C0B"))
+        @Suppress("DEPRECATION")
+        window.statusBarColor = Color.parseColor("#0C0C0B")
+        if (Build.VERSION.SDK_INT >= 30) {
+            webView.setOnApplyWindowInsetsListener { v, insets ->
+                val b = insets.getInsets(WindowInsets.Type.systemBars())
+                v.setPadding(b.left, b.top, b.right, b.bottom)
+                insets
+            }
+        }
         setContentView(webView)
         handlePairingIntent(intent)
         load()
@@ -55,7 +69,8 @@ class MainActivity : Activity() {
         pairing = PairingStore.load(this)
         val p = pairing
         if (p == null) {
-            webView.loadData(UNPAIRED_HTML, "text/html", "utf-8")
+            // loadDataWithBaseURL: loadData would need the `#` in the colours URL-encoded.
+            webView.loadDataWithBaseURL(null, UNPAIRED_HTML, "text/html", "utf-8", null)
             return
         }
         requestRuntimePermissions()
@@ -83,12 +98,29 @@ class MainActivity : Activity() {
         fun token(): String = pairing?.token ?: ""
 
         @JavascriptInterface
-        fun startRecording() {
+        fun startRecording() = startKind(PendingRecordings.KIND_RECORD)
+
+        /** Think out loud: same service, but the upload is sent with `X-VX-Kind: think`. */
+        @JavascriptInterface
+        fun startThink() = startKind(PendingRecordings.KIND_THINK)
+
+        @JavascriptInterface
+        fun isRecording(): Boolean = RecordingForegroundService.activeOutput != null
+
+        /** "think", "record", or "" when not recording. */
+        @JavascriptInterface
+        fun recordingKind(): String =
+            if (RecordingForegroundService.activeOutput == null) "" else RecordingForegroundService.activeKind ?: ""
+
+        private fun startKind(kind: String) {
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                 runOnUiThread { requestRuntimePermissions() }
                 return
             }
-            startForegroundService(Intent(this@MainActivity, RecordingForegroundService::class.java))
+            startForegroundService(
+                Intent(this@MainActivity, RecordingForegroundService::class.java)
+                    .putExtra(RecordingForegroundService.EXTRA_KIND, kind),
+            )
         }
 
         @JavascriptInterface
@@ -101,9 +133,16 @@ class MainActivity : Activity() {
     }
 
     private companion object {
-        const val UNPAIRED_HTML = """<html><body style="font-family:sans-serif;background:#0b1120;color:#f3f4f6;padding:2rem">
-            <h2>Universal VXScribe</h2>
-            <p>Not paired yet. On the desktop dashboard click <b>Generate Pairing QR</b>,
-            then scan it with this phone's camera.</p></body></html>"""
+        const val UNPAIRED_HTML = """<!doctype html><html><head>
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <style>
+            body { margin: 0; padding: 1.5rem; background: #0C0C0B; color: #EDE7DB; font-family: sans-serif; line-height: 1.5; }
+            h1 { font-family: "JetBrains Mono", monospace; font-weight: 600; }
+            h1 { font-size: 1.4rem; color: #C96F3B; }
+            </style></head><body>
+            <h1>VX Scribe</h1>
+            <p>Not paired yet. On your computer open the VX Scribe dashboard, click
+            <b>Generate Pairing QR</b>, choose the Android app code, and scan it with this
+            phone's camera.</p></body></html>"""
     }
 }

@@ -3,16 +3,16 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <meta name="theme-color" content="#0f172a" />
+    <meta name="theme-color" content="#0C0C0B" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="/icon-192.png" />
     <link rel="stylesheet" href="/styles.css" />
-    <title>Universal VXScribe</title>
+    <title>VXScribe</title>
   </head>
   <body>
     <header class="topbar">
-      <h1>Universal VXScribe</h1>
+      <h1><span class="mark">VX</span> Scribe</h1>
       <nav class="topnav" id="owner-nav" aria-label="Main">
         <button type="button" class="btn ghost" id="nav-home" aria-current="page">Recorder</button>
         <button type="button" class="btn ghost" id="nav-settings">Settings</button>
@@ -36,8 +36,8 @@
         <div id="live-sessions"></div>
       </section>
       <section class="card" id="recorder-panel">
-        <h2>Passive Recorder</h2>
-        <p class="muted">Zero-bot capture (L=Mic, R=Speaker Monitor). Compatible with audio-guard.</p>
+        <h2>Record on this computer</h2>
+        <p class="muted">No bot joins anything: your microphone (L) and what your speakers play (R). Think out loud records the microphone alone. In Chrome, the VX Scribe button also records one tab with your mic, or dictation.</p>
         <div class="controls">
           <button id="btn-record" class="btn primary">Start Recording</button>
           <button id="btn-think" class="btn" title="Microphone only, as long as you like. Saved with the full transcript and an organized write-up: ideas, decisions, to-dos, coding tasks.">Think out loud</button>
@@ -47,31 +47,47 @@
           <label>L · Mic <progress id="meter-left" max="1" value="0"></progress></label>
           <label>R · Monitor <progress id="meter-right" max="1" value="0"></progress></label>
         </div>
+        <p id="desk-live" class="recbar" role="status" hidden></p>
         <p id="mic-warning" class="pill warn" role="alert" hidden>Your mic is picking up speech quietly. VXScribe boosts the mic channel in the saved recording; for the best transcript you can also raise the mic input level in your sound settings.</p>
         <p id="recorder-status" class="muted" role="status"></p>
       </section>
 
       <section class="card" id="here-panel" hidden>
-        <h2>Record Here</h2>
-        <p class="muted">Records with this device's microphone and keeps every second on it, so nothing is lost offline or if the app closes. Recordings upload to your VXScribe desktop when it can be reached, then get the transcript and summary (Think out loud: an organized write-up) in the library below and in Drive.</p>
+        <h2>Record on this phone</h2>
+        <p class="muted">Records this phone's microphone and keeps every second on it, so nothing is lost offline or if the app closes. Recordings upload to VX Scribe on your computer when it can be reached, then get the transcript and summary (Think out loud: an organized write-up) in the library below and in Drive.</p>
         <div class="controls">
-          <button id="btn-here-record" class="btn primary">Record</button>
+          <button id="btn-here-record" class="btn primary">Record phone mic</button>
           <button id="btn-here-think" class="btn">Think out loud</button>
           <button id="btn-here-stop" class="btn danger" hidden>Stop &amp; save</button>
         </div>
         <p id="here-live" class="recbar" role="status" hidden></p>
+        <div id="here-level" class="here-level" hidden><span class="muted small">Mic</span><div class="vx-meter"><i id="here-level-bar"></i></div></div>
         <p id="here-status" class="muted" role="status"></p>
+        <p class="muted small">A browser tab can only be recorded on the computer. On the phone: record the mic in the room, or share a call recording or voice memo into VX Scribe (Share › VX Scribe), or add a file under Meeting Library.</p>
         <h3 class="small-heading">On this device</h3>
         <ul id="here-list" class="list"></ul>
       </section>
 
       <section class="card" id="phone-panel" hidden>
-        <h2>Record on This Phone</h2>
-        <p class="muted">Screen-off foreground recording; uploads to the desktop when it stops. Call &amp; Voice Recorder files upload automatically.</p>
+        <h2>Record on this phone</h2>
+        <p class="muted">Keeps recording with the screen off, and uploads to your computer when you stop. New call and Voice Recorder recordings upload by themselves.</p>
         <div class="controls">
-          <button id="btn-phone-record" class="btn primary">Start Phone Recording</button>
-          <button id="btn-phone-stop" class="btn danger">Stop &amp; Upload</button>
+          <button id="btn-phone-record" class="btn primary">Record phone mic</button>
+          <button id="btn-phone-think" class="btn">Think out loud</button>
+          <button id="btn-phone-stop" class="btn danger">Stop &amp; upload</button>
         </div>
+        <p id="phone-live" class="recbar" role="status" hidden></p>
+      </section>
+
+      <section class="card" id="device-panel" hidden>
+        <h2>This phone</h2>
+        <p id="device-paired" class="muted"></p>
+        <dl id="device-desktop" class="facts"></dl>
+        <p class="muted small">Settings, AI keys, Google and Microsoft sign-in and pairing are on your computer, where the keys are kept; this phone never holds them.</p>
+        <div class="controls">
+          <button type="button" id="btn-unpair-self" class="btn ghost">Unpair this phone…</button>
+        </div>
+        <p id="device-status" class="muted" role="status"></p>
       </section>
 
       <section class="card" id="providers-panel">
@@ -92,14 +108,18 @@
       </section>
 
       <section class="card" id="pairing-panel">
-        <h2>Android Companion (QR Pair Once)</h2>
-        <p class="muted">Permanent 256-bit device token over Tailscale/LAN. Zero Play Store, zero re-sign-in.</p>
+        <h2>Your phone</h2>
+        <p class="muted">Pair once with a QR code: the phone gets its own key to this computer (over Tailscale) and never signs in to Google. Use the phone web app (install it from Chrome), or the Android app for recording with the screen off.</p>
         <div class="controls">
           <button id="btn-pair-qr" class="btn">Generate Pairing QR</button>
           <a class="btn" href="/download/vxscribe.apk">Download APK</a>
         </div>
-        <div id="qr-container" aria-live="polite"></div>
-        <p id="qr-link" class="muted small" hidden></p>
+        <div class="qr-pair" aria-live="polite">
+          <figure id="qr-web" class="qr-box" hidden><div id="qr-container"></div><figcaption id="qr-link" class="muted small"></figcaption></figure>
+          <figure id="qr-app" class="qr-box" hidden><div id="qr-app-container"></div><figcaption class="muted small">Android app (APK): install it first with Download APK, then scan this code with the phone camera.</figcaption></figure>
+        </div>
+        <h3 class="small-heading">Paired phones</h3>
+        <ul id="devices-list" class="list"></ul>
       </section>
 
       <section class="card" id="meetings-panel">
@@ -146,6 +166,7 @@
           <a id="meeting-drive" class="btn" target="_blank" rel="noopener" hidden>Open in Drive</a>
           <button type="button" id="meeting-export-md" class="btn" title="Save the transcript as Markdown">Transcript .md</button>
           <button type="button" id="meeting-export-txt" class="btn" title="Save the transcript as text">Transcript .txt</button>
+          <button type="button" id="meeting-copy" class="btn" title="Copy the transcript (Markdown) to the clipboard">Copy transcript</button>
           <button type="button" id="meeting-export-summary" class="btn" title="Save the summary / write-up as Markdown" hidden>Summary .md</button>
           <button type="button" id="meeting-retry" class="btn primary" hidden>Retry</button>
           <span id="meeting-retry-status" class="muted" role="status"></span>

@@ -65,10 +65,14 @@ async function main() {
   await page.click('#btn-think');
   await page.waitForFunction(() => /Thinking out loud/.test(document.getElementById('recorder-status').textContent), null, { timeout: 15000 });
   check('Think out loud starts with one click', true, await page.textContent('#recorder-status'));
+  await page.waitForFunction(() => /Thinking out loud · \d+:\d\d/.test(document.getElementById('desk-live').textContent) && !document.getElementById('desk-live').hidden, null, { timeout: 15000 });
+  check('the red recording light with its timer is on', true, await page.textContent('#desk-live'));
   await page.waitForFunction(() => document.getElementById('btn-stop').disabled === false && document.getElementById('btn-think').disabled, null, { timeout: 15000 });
   await Promise.all([play('vxmic', join(audioDir, 'think.wav'), SECONDS), (async () => { while (players.size) await play('vxtest', podcast, 12); })()]);
   await page.click('#btn-stop');
   await page.waitForFunction(() => /Saved:/.test(document.getElementById('recorder-status').textContent), null, { timeout: 30000 });
+  await page.waitForFunction(() => document.getElementById('desk-live').hidden, null, { timeout: 10000 });
+  check('the recording light goes off at Stop', true);
   const list = await (await daemon.api('/api/meetings')).json();
   const mine = list.find((m) => m.source === 'desktop:think');
   check('saved as a desktop Think out loud session', !!mine, mine?.id);

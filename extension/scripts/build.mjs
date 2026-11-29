@@ -17,6 +17,9 @@ need(manifest.action.default_popup, 'popup');
 need(manifest.side_panel.default_path, 'side panel');
 need(manifest.options_page, 'options page');
 for (const p of Object.values(manifest.icons)) need(p, 'icon');
+// The theme shared with the dashboard and the phone app; styles.css imports it as vx-theme.css.
+const theme = join(root, '..', 'ui', 'vx-theme.css');
+if (!existsSync(theme)) problems.push('../ui/vx-theme.css (the shared theme) is missing');
 for (const f of ['offscreen.html', 'offscreen.js', 'capture-worklet.js', 'permission.html', 'welcome.html', 'welcome.js', 'icons/rec16.png', 'icons/rec32.png']) need(f, 'runtime');
 
 // Every relative import / src / href in the runtime files must exist.
@@ -42,4 +45,5 @@ mkdirSync(dist);
 for (const entry of ['manifest.json', 'icons', 'lib', ...readdirSync(root).filter((f) => /\.(js|html|css)$/.test(f))]) {
   cpSync(join(root, entry), join(dist, entry), { recursive: true });
 }
+cpSync(theme, join(dist, 'vx-theme.css'));
 console.log(`built ${dist} (extension id ${id}, version ${manifest.version})`);
