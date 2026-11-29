@@ -1,0 +1,51 @@
+[
+  {
+    "scenario": "extension",
+    "ui": "phone",
+    "what": "extension tab+mic",
+    "first_word_ms": 502,
+    "first_interim_ms": 502
+  },
+  {
+    "scenario": "extension",
+    "ui": "dashboard",
+    "what": "extension tab+mic",
+    "first_word_ms": 504,
+    "first_interim_ms": 504
+  },
+  {
+    "scenario": "native",
+    "ui": "phone",
+    "what": "native recorder, speech at Record",
+    "first_word_ms": 1160,
+    "first_interim_ms": 1160
+  },
+  {
+    "scenario": "native",
+    "ui": "dashboard",
+    "what": "native recorder, speech at Record",
+    "first_word_ms": 1148,
+    "first_interim_ms": 1148
+  },
+  {
+    "scenario": "think",
+    "ui": "dashboard",
+    "what": "native Think out loud",
+    "first_word_ms": 785,
+    "first_interim_ms": 785
+  },
+  {
+    "scenario": "phone",
+    "ui": "dashboard",
+    "what": "phone microphone",
+    "first_word_ms": 320,
+    "first_interim_ms": 320
+  },
+  {
+    "scenario": "phone",
+    "ui": "phone",
+    "what": "phone microphone (own words)",
+    "first_word_ms": 320,
+    "first_interim_ms": 320
+  }
+]
