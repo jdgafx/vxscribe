@@ -187,6 +187,12 @@ main() {
     run rm -rf "$VX_CONFIG_DIR/native-host"
     ok "Removed the Chrome pairing helper ($VX_CONFIG_DIR/native-host)"
   fi
+  # The copies the installer made for snap and flatpak browsers (they cannot read ~/.local).
+  for d in "$HOME"/snap/*/common/vxscribe-extension "$HOME"/.var/app/*/vxscribe-extension; do
+    [ -f "$d/manifest.json" ] || continue
+    run rm -rf "$d"
+    ok "Removed the extension copy for a sandboxed browser ($d)"
+  done
   if [ -d "$APP_DIR" ]; then
     run rm -rf "$APP_DIR"
     ok "Removed the installed extension, build source and logs ($APP_DIR)"
