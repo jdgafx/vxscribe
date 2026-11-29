@@ -439,7 +439,13 @@ const STATUS_TEXT = {
 // field to MeetingRecord if that text ever changes.
 const halfDeleted = (m) => !!m.error_message?.startsWith("Delete did not finish");
 const localOnly = (m) => m.status === "completed" && !m.drive_folder_url && !halfDeleted(m);
+// A job parked until a key is saved (pipeline.rs: "Waiting for the <Provider> API key ...").
+const waitingForKey = (m) => m.status !== "completed" && m.status !== "failed"
+  && /^Waiting for the (.+?) API key/.exec(m.error_message || "")?.[1];
 const statusText = (m) => (halfDeleted(m) ? "Delete did not finish"
+  : waitingForKey(m) ? (m.status === "summarizing"
+    ? `Transcript ready · notes wait for the ${waitingForKey(m)} API key (Settings › Providers)`
+    : `Waiting for the ${waitingForKey(m)} API key (Settings › Providers)`)
   : localOnly(m) ? "Saved on this computer only, not uploaded" : STATUS_TEXT[m.status] || m.status);
 const clock = (sec) => {
   const s = Math.max(0, Math.round(sec || 0));

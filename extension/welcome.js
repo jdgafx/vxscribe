@@ -4,7 +4,7 @@
 // in the extension and never written to a log.
 
 import { send, daemon, el } from './lib/ui.js';
-import { deepgramKey, keyProblem, verifyHttpProblem, readVerify, micVerdict } from './lib/setup.js';
+import { deepgramKey, keyProblem, verifyHttpProblem, readVerify, micVerdict, notesNeed } from './lib/setup.js';
 import { stopStreams, closeContexts } from './lib/media.js';
 
 const $ = (id) => document.getElementById(id);
@@ -64,7 +64,12 @@ async function loadKey() {
     say('key-result', verifyHttpProblem(res.status), 'error');
     return;
   }
-  const key = deepgramKey(await res.json());
+  const settings = await res.json();
+  const notes = notesNeed(settings);
+  $('notes-status').hidden = !notes;
+  $('open-settings').hidden = !notes;
+  $('notes-status').textContent = notes || '';
+  const key = deepgramKey(settings);
   $('key-found').hidden = !key.configured;
   $('key-form').hidden = key.configured;
   if (key.configured) {
@@ -122,6 +127,12 @@ $('key-form').addEventListener('submit', async (e) => {
 });
 
 $('daemon-retry').addEventListener('click', () => connect());
+
+// The daemon's own settings page, signed in the way `vxscribe open` signs it in.
+$('open-settings').addEventListener('click', async () => {
+  const d = await daemon();
+  await chrome.tabs.create({ url: `${d.url}/#token=${encodeURIComponent(d.token)}` });
+});
 
 // 3. Microphone test ------------------------------------------------------------------------
 

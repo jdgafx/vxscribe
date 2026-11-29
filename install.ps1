@@ -445,6 +445,8 @@ function Install-VXScribe {
         }
         Write-Host ''
         Write-Host '  When VX Scribe shows in the list, pin it from the puzzle-piece menu and click it.'
+        Write-Host '  Leave Developer mode on. With it off, Chrome''s Safety Check calls VX Scribe "may be unsafe"'
+        Write-Host '  (it says that of every extension not from the Chrome Web Store); keep it, do not click Remove.'
         Wait-Enter 'Press Enter when the extension is loaded (or to finish now and load it later)'
     }
 

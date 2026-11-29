@@ -173,7 +173,16 @@ main() {
   fi
   remove_file "$BIN"
   remove_file "$BIN.prev"
-  while IFS= read -r f; do remove_file "$f"; done < <(native_host_manifests)
+  while IFS= read -r f; do
+    remove_file "$f"
+    # The pairing step makes NativeMessagingHosts (and the browser folder, for a browser that is
+    # not installed) for each browser: remove them again when nothing else is in them.
+    # rmdir only removes an empty folder, and the walk stops at the first one that is not.
+    if [ "$DRY_RUN" = 0 ]; then
+      d=$(dirname "$f")
+      for _ in 1 2 3; do rmdir "$d" 2>/dev/null || break; d=$(dirname "$d"); done
+    fi
+  done < <(native_host_manifests)
   if [ -d "$VX_CONFIG_DIR/native-host" ]; then
     run rm -rf "$VX_CONFIG_DIR/native-host"
     ok "Removed the Chrome pairing helper ($VX_CONFIG_DIR/native-host)"
