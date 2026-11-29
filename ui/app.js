@@ -17,6 +17,7 @@ if (fromHash) {
   history.replaceState(null, "", location.pathname + location.search + (rest ? `#${rest}` : ""));
 }
 const token = android?.token?.() || fromHash || tokenStore.get();
+window.vxToken = token; // recorder.js streams live words with it
 const $ = (id) => document.getElementById(id);
 
 function el(tag, props = {}, ...children) {
@@ -361,7 +362,7 @@ async function renderHere() {
   $("btn-here-stop").hidden = !active;
   const live = $("here-live");
   live.hidden = !active;
-  if (active) live.textContent = `${active.kind === "think" ? "Thinking out loud" : "Recording"} · ${clock(active.seconds)} · saved on this device as it goes`;
+  if (active) live.textContent = `${active.kind === "think" ? "Thinking out loud" : "Recording"} · ${clock(active.seconds)} · saved on this device as it goes${active.liveWords ? ` · ${active.liveWords}` : ""}`;
   if (!recorder.supported()) {
     $("here-status").textContent = window.isSecureContext
       ? "This browser cannot record audio."
@@ -445,7 +446,9 @@ const clock = (sec) => {
   const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = String(s % 60).padStart(2, "0");
   return h ? `${h}:${String(m).padStart(2, "0")}:${r}` : `${m}:${r}`;
 };
-const speakerOf = (seg) => seg.speaker_name || seg.speaker_id || "Unknown";
+// The daemon names each raw speaker id the way the transcript export does (speaker_labels).
+let speakerLabels = {};
+const speakerOf = (seg) => speakerLabels[seg.speaker_id] || seg.speaker_name || seg.speaker_id || "Unknown";
 
 // Markdown from the notes step, shown as headings, bullets and paragraphs via textContent only.
 function renderNotes(md) {
@@ -501,6 +504,7 @@ async function showMeeting(id) {
   document.title = `${m.title} · VXScribe`;
   let transcript = null;
   try { transcript = m.transcript_json ? JSON.parse(m.transcript_json) : null; } catch {}
+  speakerLabels = m.speaker_labels || {};
   const segments = transcript?.segments || [];
   const started = new Date(m.started_at);
   const duration = m.duration_ms ? m.duration_ms / 1000 : transcript?.duration_sec;
@@ -701,6 +705,8 @@ if ("serviceWorker" in navigator) {
 loadHealth();
 loadMeetings();
 route();
+// Live transcript of every recording running now (this computer, the extension, a phone).
+window.VxLive?.start(token);
 if (!android && !isDevice) {
   loadAccounts();
   setInterval(loadAccounts, 5000);

@@ -6,6 +6,9 @@
 //     (on reconnect, on app start, and every 30 s), with the same idempotency key every time, so
 //     a retry after a lost answer never makes a second meeting.
 //   - App closed, crashed or restarted mid-recording: what was recorded is kept and uploaded.
+//   - Live words: while the desktop can be reached, the microphone is also streamed to it in real
+//     time (live-tap.js), so this phone and the dashboard show the words as they are spoken. That
+//     stream never replaces or delays the recording kept here.
 (function (root) {
   const S = root.VxStore;
   const PREFERRED = ["audio/webm;codecs=opus", "audio/ogg;codecs=opus", "audio/mp4", "audio/webm"];
@@ -57,7 +60,7 @@
       bytes: 0,
       chunks: 0,
     });
-    live = { rec, recorder, stream, seq: 0, started: Date.now(), writes: Promise.resolve() };
+    live = { rec, recorder, stream, seq: 0, started: Date.now(), writes: Promise.resolve(), tap: null, liveWords: null };
     recorder.ondataavailable = (e) => {
       if (!e.data || !e.data.size || !live) return;
       const seq = live.seq++;
@@ -70,13 +73,27 @@
     stream.getAudioTracks().forEach((t) => (t.onended = () => live && stop()));
     recorder.start(1000);
     await keepAwake();
+    const mine = live;
+    root.VxLiveTap?.start({
+      stream, kind, title: rec.title, startedAt: rec.startedAt, token: root.vxToken,
+      onState: ({ live: on, note }) => {
+        if (live !== mine) return;
+        mine.liveWords = on ? "Live words on" : note;
+        emit();
+      },
+    }).then((tap) => {
+      if (live === mine) mine.tap = tap;
+      else tap?.stop();
+    });
     emit();
     return rec;
   }
 
   async function stop() {
     if (!live) return null;
-    const { rec, recorder, stream } = live;
+    const { rec, recorder, stream, tap } = live;
+    // Live words first (they need the microphone a moment longer for the last 100 ms), never waiting long.
+    if (tap) await Promise.race([tap.stop().catch(() => {}), new Promise((r) => setTimeout(r, 800))]);
     const stopped = new Promise((r) => { recorder.onstop = r; });
     try { if (recorder.state !== "inactive") recorder.stop(); } catch {}
     await Promise.race([stopped, new Promise((r) => setTimeout(r, 3000))]);
@@ -179,7 +196,7 @@
     download,
     list: () => S.listRecs(),
     remove: (id) => S.removeRec(id),
-    active: () => live && { ...live.rec, seconds: (Date.now() - live.started) / 1000, chunks: live.seq },
+    active: () => live && { ...live.rec, seconds: (Date.now() - live.started) / 1000, chunks: live.seq, liveWords: live.liveWords },
     supported: () => Boolean(root.isSecureContext && navigator.mediaDevices?.getUserMedia && root.MediaRecorder),
     onChange: (fn) => listeners.add(fn),
   };
