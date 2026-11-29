@@ -1,6 +1,6 @@
-bus: unix:path=/tmp/dbus-Ye7vMnXUwk,guid=5b9aaadd124064e4de5c24596b0b797c
+bus: unix:path=/tmp/dbus-nydoanHUon,guid=ff8a5296675c58a33420dacc6b0b7e39
 == watcher RegisteredStatusNotifierItems
-org.kde.StatusNotifierItem-3604031-1/StatusNotifierItem
+org.kde.StatusNotifierItem-3776368-1/StatusNotifierItem
 == idle
 Id: universal-vxscribe
 Status: Active
@@ -15,22 +15,22 @@ IconPixmap md5: 9518c7d8024485f05f26304d9f7d9afc  -
 "label" s "Quit"
 upload HTTP 200
 == t+1s
-Title: VXScribe: transcribing "Tray check memo" …
+Title: VXScribe: waiting to transcribe "Tray check memo" …
 IconPixmap md5: e210cb31682fdcdaf7867bc97ab80d6b  -
 == t+2s
 Title: VXScribe: transcribing "Tray check memo" …
 IconPixmap md5: e210cb31682fdcdaf7867bc97ab80d6b  -
 == t+3s
-Title: VXScribe: needs attention: Waiting for a Anthropic key (API key is not configured). Add it in Settings › Providers; this meeting continues by itself once it is saved.
-IconPixmap md5: 9518c7d8024485f05f26304d9f7d9afc  -
+Title: VXScribe: transcribing "Tray check memo" …
+IconPixmap md5: e210cb31682fdcdaf7867bc97ab80d6b  -
 == t+4s
-Title: VXScribe: needs attention: Waiting for a Anthropic key (API key is not configured). Add it in Settings › Providers; this meeting continues by itself once it is saved.
+Title: VXScribe: needs attention: Waiting for the Anthropic API key (API key is not configured). Add it in Settings › Providers; this meeting continues by itself once it is s…
 IconPixmap md5: 9518c7d8024485f05f26304d9f7d9afc  -
 == t+5s
-Title: VXScribe: needs attention: Waiting for a Anthropic key (API key is not configured). Add it in Settings › Providers; this meeting continues by itself once it is saved.
+Title: VXScribe: needs attention: Waiting for the Anthropic API key (API key is not configured). Add it in Settings › Providers; this meeting continues by itself once it is s…
 IconPixmap md5: 9518c7d8024485f05f26304d9f7d9afc  -
 == t+6s
-Title: VXScribe: needs attention: Waiting for a Anthropic key (API key is not configured). Add it in Settings › Providers; this meeting continues by itself once it is saved.
+Title: VXScribe: needs attention: Waiting for the Anthropic API key (API key is not configured). Add it in Settings › Providers; this meeting continues by itself once it is s…
 IconPixmap md5: 9518c7d8024485f05f26304d9f7d9afc  -
 == extension-style Think out loud session over /ws/live
 == live t+2s
@@ -42,13 +42,13 @@ IconPixmap md5: 5a33e4126ff4f6459510e11795f0b23b  -
 == live t+6s
 Title: VXScribe: recording Think out loud (Chrome extension)
 IconPixmap md5: 5a33e4126ff4f6459510e11795f0b23b  -
-daemon: {"finals":[],"key_configured":true,"meeting_id":null,"next_seq":0,"session_id":"a292fc5e-a14c-4625-a7fd-258995c7b729","s
-daemon: {"next_seq":1,"type":"ack"}
+daemon: {"finals":[],"key_configured":true,"meeting_id":null,"next_seq":0,"session_id":"a2111c93-8bee-478e-a868-50ac08ff9651","s
 daemon: {"client":"Chrome extension","final_seq":0,"finals":[],"interim":{},"meeting_id":null,"mirror":false,"mode":"think","sec
+daemon: {"next_seq":1,"type":"ack"}
 == after the pipeline
 Id: universal-vxscribe
 Status: Active
 Category: ApplicationStatus
-Title: VXScribe: needs attention: Waiting for a Anthropic key (API key is not configured). Add it in Settings › Providers; this meeting continues by itself once it is saved.
-ToolTip: [Variant: [Argument: (sa(iiay)ss) "", [icon], "VXScribe: needs attention: Waiting for a Anthropic key (API key is not configured). Add it in Settings › Providers; this meeting continues by itself once it is saved.", ""Tray check memo". Auto-detect off, records
+Title: VXScribe: needs attention: Waiting for the Anthropic API key (API key is not configured). Add it in Settings › Providers; this meeting continues by itself once it is s…
+ToolTip: [Variant: [Argument: (sa(iiay)ss) "", [icon], "VXScribe: needs attention: Waiting for the Anthropic API key (API key is not configured). Add it in Settings › Providers; this meeting continues by itself once it is s…", ""Tray check memo". Auto-detect off, recor
 IconPixmap md5: 9518c7d8024485f05f26304d9f7d9afc  -
