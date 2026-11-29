@@ -46,16 +46,23 @@ impl AudioCapturer for FakeCapturer {
                 [v, v / 2]
             })
             .collect();
+        // Microphone only ("Think out loud"): the left channel alone, as the real capturer does.
+        let (channels, layout, tone) = if config.mic_only {
+            let mono = tone.chunks(2).map(|f| f[0]).collect::<Vec<_>>();
+            (1, ChannelLayout::MonoSpeakerphone, mono)
+        } else {
+            (2, ChannelLayout::StereoMicLeftMonitorRight, tone)
+        };
         let byte_size =
-            vx_audio::encode_interleaved_i16(&audio_path, config.format, 16_000, 2, &tone)?;
+            vx_audio::encode_interleaved_i16(&audio_path, config.format, 16_000, channels, &tone)?;
         let now = Utc::now();
         Ok(CaptureArtifact {
             session_id,
             audio_path,
             format: config.format,
             sample_rate: config.sample_rate,
-            channels: 2,
-            layout: ChannelLayout::StereoMicLeftMonitorRight,
+            channels,
+            layout,
             duration_ms: 1000,
             byte_size,
             started_at: now,

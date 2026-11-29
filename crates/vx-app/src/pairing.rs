@@ -17,6 +17,11 @@ pub struct PairingBundle {
     pub device_id: Uuid,
     pub server_url: String,
     pub pairing_uri: String,
+    /// The phone web app's link, `https://<daemon>/#token=<token>`, when the daemon is reachable
+    /// over HTTPS (a browser only allows the microphone and an installable app there). The QR
+    /// encodes this link then: the phone camera opens it, and the app keeps the token.
+    #[serde(default)]
+    pub web_url: Option<String>,
     pub qr_svg: String,
 }
 
@@ -53,7 +58,10 @@ pub fn issue_device_pairing(
         URL_SAFE_NO_PAD.encode(payload.to_string().as_bytes())
     );
 
-    let code = QrCode::new(pairing_uri.as_bytes())
+    let web_url = server_url
+        .starts_with("https://")
+        .then(|| format!("{}/#token={token_b64}", server_url.trim_end_matches('/')));
+    let code = QrCode::new(web_url.as_deref().unwrap_or(&pairing_uri).as_bytes())
         .map_err(|e| VxError::InvalidInput(format!("QR generation failed: {e}")))?;
     let qr_svg = code
         .render::<svg::Color<'_>>()
@@ -65,6 +73,7 @@ pub fn issue_device_pairing(
         device_id: device.id,
         server_url: server_url.to_string(),
         pairing_uri,
+        web_url,
         qr_svg,
     })
 }
@@ -141,6 +150,20 @@ mod tests {
             .expect("token must verify");
         assert_eq!(device.id, bundle.device_id);
         assert!(verify_bearer_token(&db, "wrong-token").unwrap().is_none());
+        assert!(bundle.web_url.is_none(), "no web app link without HTTPS");
+    }
+
+    #[test]
+    fn an_https_daemon_pairs_the_phone_web_app_with_a_link() {
+        let db = Database::open_in_memory().unwrap();
+        let url = "https://desktop.example-tailnet.ts.net:8443";
+        let bundle = issue_device_pairing(&db, "Phone (web app)", "phone", url).unwrap();
+        let link = bundle.web_url.clone().unwrap();
+        let token = link.strip_prefix(&format!("{url}/#token=")).unwrap();
+        assert_eq!(
+            verify_bearer_token(&db, token).unwrap().unwrap().id,
+            bundle.device_id
+        );
     }
 
     #[test]

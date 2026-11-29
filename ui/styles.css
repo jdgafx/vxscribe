@@ -185,3 +185,16 @@ a {
 /* Something a recording made now still needs. */
 .card.attention { border-color: #b45309; grid-column: 1 / -1; }
 #meeting-error { display: block; border-radius: 8px; padding: 0.45rem 0.7rem; }
+
+/* Record Here (the phone web app, or any browser away from the desktop) */
+.recbar { display: flex; align-items: center; gap: 0.5rem; background: #3b0a0a; color: #fecaca; border-radius: 8px; padding: 0.5rem 0.75rem; font-weight: 600; }
+.recbar::before { content: ""; width: 0.7rem; height: 0.7rem; border-radius: 50%; background: #ef4444; animation: vx-pulse 1.2s ease-in-out infinite; }
+@keyframes vx-pulse { 50% { opacity: 0.3; } }
+.small-heading { font-size: 0.9rem; margin: 1rem 0 0.25rem; color: var(--muted); }
+#here-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; }
+#here-list .grow { flex: 1 1 12rem; overflow-wrap: anywhere; }
+#here-list .btn { padding: 0.3rem 0.6rem; font-size: 0.8rem; }
+.small { font-size: 0.8rem; overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  #here-panel .controls .btn { flex: 1 1 100%; min-height: 3rem; font-size: 1.05rem; }
+}

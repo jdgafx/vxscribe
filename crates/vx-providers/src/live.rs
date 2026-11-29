@@ -24,13 +24,16 @@ pub enum LiveMode {
     Meeting,
     /// One channel: the microphone only; diarization tells the voices in the room apart.
     Dictation,
+    /// One channel: the microphone only, a long solo session ("Think out loud"). Saved like a
+    /// meeting (prerecorded pass, autosave when abandoned) and written up instead of noted.
+    Think,
 }
 
 impl LiveMode {
     pub fn channels(self) -> u8 {
         match self {
             Self::Meeting => 2,
-            Self::Dictation => 1,
+            Self::Dictation | Self::Think => 1,
         }
     }
 }
@@ -326,7 +329,9 @@ impl Stitcher {
                     (LiveMode::Meeting, 0, _) => "Channel 0".to_owned(),
                     (LiveMode::Meeting, c, Some(n)) => format!("Channel {c} Speaker {n}"),
                     (LiveMode::Meeting, c, None) => format!("Channel {c}"),
-                    (LiveMode::Dictation, _, n) => format!("Speaker {}", n.unwrap_or(0)),
+                    (LiveMode::Dictation | LiveMode::Think, _, n) => {
+                        format!("Speaker {}", n.unwrap_or(0))
+                    }
                 },
                 speaker_name: None,
                 text: p.text.clone(),
@@ -481,6 +486,7 @@ fn source_line(mode: LiveMode) -> &'static str {
     match mode {
         LiveMode::Meeting => "meeting (microphone = Me, tab audio = remote speakers)",
         LiveMode::Dictation => "dictation (microphone)",
+        LiveMode::Think => "think out loud (microphone)",
     }
 }
 

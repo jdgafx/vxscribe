@@ -6,12 +6,13 @@
 //! - LLM: OpenRouter (with OpenAI, Anthropic, Gemini, and optional local CLI hook).
 
 pub mod catalog;
-pub mod keycheck;
 mod common;
+pub mod keycheck;
 pub mod live;
 pub mod llm;
 pub mod notes;
 pub mod stt;
+pub mod think;
 pub mod transcript_doc;
 
 pub use catalog::ProviderCatalogManager;

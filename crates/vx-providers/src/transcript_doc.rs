@@ -299,14 +299,35 @@ pub fn render_text(transcript: &Transcript, header: &DocHeader<'_>) -> String {
     out
 }
 
+/// `source` of a think-out-loud session recorded in the Chrome extension.
+pub const SOURCE_EXTENSION_THINK: &str = "chrome-extension:think";
+/// `source` of a think-out-loud session recorded by the daemon (tray or web UI, microphone only).
+pub const SOURCE_DESKTOP_THINK: &str = "desktop:think";
+/// `source` prefix of a think-out-loud recording uploaded from a phone or imported
+/// (`think:<platform>:<device>`, or `think:upload`).
+pub const SOURCE_THINK_PREFIX: &str = "think:";
+/// The type name a think-out-loud session is filed under.
+pub const THINK_OUT_LOUD: &str = "Think out loud";
+
+/// Whether a meeting's `source` is a think-out-loud session (any device).
+pub fn is_think_out_loud(source: &str) -> bool {
+    source == SOURCE_EXTENSION_THINK
+        || source == SOURCE_DESKTOP_THINK
+        || source.starts_with(SOURCE_THINK_PREFIX)
+}
+
 /// How a meeting's `source` field reads in a transcript header.
 pub fn source_label(source: &str) -> Option<&'static str> {
     Some(match source {
+        SOURCE_EXTENSION_THINK => "Think out loud (browser microphone)",
+        SOURCE_DESKTOP_THINK => "Think out loud (this computer's microphone)",
+        "think:upload" => "Think out loud (uploaded recording)",
+        s if s.starts_with(SOURCE_THINK_PREFIX) => "Think out loud (phone)",
         "chrome-extension:meeting" => "Browser meeting (your microphone + the meeting tab)",
         "chrome-extension:dictation" => "Dictation (microphone)",
         "desktop" => "Desktop recording (your microphone + this computer's audio)",
         "upload" => "Uploaded recording",
-        s if s.starts_with("android") => "Phone recording",
+        s if s.starts_with("android") || s.starts_with("phone:") => "Phone recording",
         _ => return None,
     })
 }

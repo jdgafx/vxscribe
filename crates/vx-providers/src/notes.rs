@@ -449,7 +449,7 @@ pub fn sanitize_folder_component(value: &str) -> String {
     }
 }
 
-fn safe_folder_name(date_time: &DateTime<Utc>, topic: &str) -> String {
+pub fn safe_folder_name(date_time: &DateTime<Utc>, topic: &str) -> String {
     let date_prefix = date_time.format("%Y-%m-%d_%H-%M").to_string();
     let topic = sanitize_folder_component(topic);
     let without_prefix = topic
