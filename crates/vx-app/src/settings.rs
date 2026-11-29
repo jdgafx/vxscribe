@@ -99,6 +99,22 @@ const fn p(
     }
 }
 
+/// The name people know a provider by ("OpenRouter"), from its id ("openrouter"); an unknown id
+/// is returned capitalized.
+pub fn vendor_label(id: &str) -> String {
+    PROVIDERS
+        .iter()
+        .find(|p| p.vendor.as_str() == id)
+        .map(|p| p.label.to_owned())
+        .unwrap_or_else(|| {
+            let mut name = id.to_owned();
+            if let Some(first) = name.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            name
+        })
+}
+
 /// Speech-to-text and notes providers only: the recorder has no text-to-speech.
 fn info(vendor: ProviderVendor) -> VxResult<&'static ProviderInfo> {
     PROVIDERS

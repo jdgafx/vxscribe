@@ -188,12 +188,9 @@ impl Pipeline {
         };
         // A missing key or sign-in: park the job (no attempt used) until one is saved.
         if let VxError::MissingCredential { provider, detail } = &err {
-            let mut name = provider.clone();
-            if let Some(first) = name.get_mut(..1) {
-                first.make_ascii_uppercase();
-            }
+            let name = crate::settings::vendor_label(provider);
             let note = format!(
-                "Waiting for a {name} key ({detail}). Add it in Settings › Providers; this \
+                "Waiting for the {name} API key ({detail}). Add it in Settings › Providers; this \
                  meeting continues by itself once it is saved."
             );
             self.state.db.hold_job(job.id, &note)?;
@@ -333,6 +330,18 @@ impl Pipeline {
             }
             Err(err) => return Err(err),
         };
+        // Refining the live transcript: keep any live line the prerecorded pass left out.
+        if payload.refine_existing
+            && let Some(live) = meeting
+                .transcript_json
+                .as_deref()
+                .and_then(|j| serde_json::from_str::<Transcript>(j).ok())
+        {
+            let added = vx_core::fill_from_live(&mut transcript, &live);
+            if added > 0 {
+                tracing::info!(meeting_id = %meeting.id, added, "kept live transcript lines the prerecorded pass left out");
+            }
+        }
         let (window, jaccard) = {
             let config = self.state.config.read().unwrap();
             (config.bleed_window_sec, config.bleed_jaccard)
@@ -604,7 +613,8 @@ pub fn think_prompt(paths: &vx_core::XdgPaths) -> String {
 fn no_notes_model(err: &VxError) -> Option<String> {
     match err {
         VxError::MissingCredential { provider, detail } => Some(format!(
-            "No write-up was made: no {provider} key is configured for the notes model ({detail})."
+            "No write-up was made: no {} API key is configured for the notes model ({detail}).",
+            crate::settings::vendor_label(provider)
         )),
         VxError::Config(detail) => Some(format!(
             "No write-up was made: the notes model is not available ({detail})."
@@ -898,7 +908,7 @@ mod tests {
         assert_ne!(m.status, MeetingStatus::Failed, "{:?}", m.error_message);
         let why = m.error_message.unwrap_or_default();
         assert!(
-            why.starts_with("Waiting for a Deepgram key") && why.contains("by itself"),
+            why.starts_with("Waiting for the Deepgram API key") && why.contains("by itself"),
             "{why}"
         );
         assert!(
@@ -1139,7 +1149,7 @@ mod tests {
         let summary = std::fs::read_to_string(dir.join("01_Summary_and_Notes.md")).unwrap();
         assert!(summary.contains("## No write-up"), "{summary}");
         assert!(
-            summary.contains("no openrouter key is configured"),
+            summary.contains("no OpenRouter API key is configured"),
             "{summary}"
         );
         assert!(dir.join("02_Transcript.md").is_file());
@@ -1275,11 +1285,11 @@ mod tests {
         assert!(pipeline.run_next().await.unwrap());
         let m = state.db.get_meeting(id).unwrap().unwrap();
         assert_eq!(m.status, MeetingStatus::Summarizing);
-        assert!(
-            m.transcript_json
-                .unwrap()
-                .contains("We launch the receptionist")
-        );
+        let t: Transcript = serde_json::from_str(&m.transcript_json.unwrap()).unwrap();
+        assert!(t.full_text.contains("We launch the receptionist"));
+        // The prerecorded pass has nothing on the mic channel there: the live mic line is kept.
+        let kept = t.segments.iter().find(|s| s.text == "Live words.");
+        assert_eq!(kept.map(|s| s.channel), Some(Some(0)), "{t:?}");
         let job = state.db.claim_next_job().unwrap().unwrap();
         assert_eq!(job.kind, JobKind::Summarize);
         let _ = std::fs::remove_dir_all(root);
