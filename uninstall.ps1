@@ -38,7 +38,8 @@ function Uninstall-VXScribe {
     $HostRegistryKeys = @(
         'HKCU:\Software\Google\Chrome\NativeMessagingHosts',
         'HKCU:\Software\Chromium\NativeMessagingHosts',
-        'HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts'
+        'HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts',
+        'HKCU:\Software\Microsoft\Edge\NativeMessagingHosts'
     )
 
     function Write-Ok([string]$m) { Write-Host '  [ok] ' -ForegroundColor Green -NoNewline; Write-Host $m }

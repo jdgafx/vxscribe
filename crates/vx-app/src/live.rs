@@ -51,6 +51,23 @@ const FRAME_HEADER: usize = 4;
 /// Faster than real time when catching up on a backlog (after a drop or daemon restart).
 const BACKLOG_FRAME_GAP: Duration = Duration::from_millis(25);
 const IDLE_CLOSE_AFTER: Duration = Duration::from_secs(10);
+
+/// Latency tracing of the live path, off unless `VX_LIVE_TRACE=1`: one `live_trace` log line per
+/// stage (frame received, written, sent to Deepgram; Deepgram result in; words out to a client)
+/// with the wall clock in epoch milliseconds, so a run can be lined up with the browser's clock.
+fn trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VX_LIVE_TRACE").is_ok_and(|v| v == "1"))
+}
+
+fn trace(mut fields: serde_json::Value) {
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or_default();
+    fields["t"] = json!(t);
+    tracing::info!(target: "live_trace", "{fields}");
+}
 /// After Stop, with every frame on disk, how long an unreachable Deepgram may hold up saving the meeting.
 /// Past this the meeting is saved and queued for batch transcription (which retries by itself).
 const STOP_OFFLINE_GIVE_UP: Duration = Duration::from_secs(30);
@@ -123,6 +140,8 @@ fn sec_to_frame(sec: f64) -> u64 {
 
 struct AudioFile {
     file: tokio::fs::File,
+    /// A second handle to the same file for the fsync, which then runs without the lock.
+    sync_fd: Arc<std::fs::File>,
     frames: u64,
     synced: u64,
 }
@@ -292,14 +311,23 @@ impl LiveSession {
         Ok(FrameOutcome::Written)
     }
 
-    /// Flush written frames to disk; returns how many frames are durable.
+    /// Flush written frames to disk; returns how many frames are durable. The fsync holds no lock
+    /// (it goes through a second handle), so frames keep being written while the disk catches up:
+    /// under I/O pressure an fsync can take a second or more, and the live words must not wait on it.
     pub async fn sync(&self) -> VxResult<u64> {
-        let mut audio = self.audio.lock().await;
-        if audio.synced < audio.frames {
+        let (target, fd) = {
+            let mut audio = self.audio.lock().await;
+            if audio.synced >= audio.frames {
+                return Ok(audio.synced);
+            }
             audio.file.flush().await?;
-            audio.file.sync_data().await?;
-            audio.synced = audio.frames;
-        }
+            (audio.frames, audio.sync_fd.clone())
+        };
+        tokio::task::spawn_blocking(move || fd.sync_data())
+            .await
+            .map_err(|e| VxError::Io(std::io::Error::other(e)))??;
+        let mut audio = self.audio.lock().await;
+        audio.synced = audio.synced.max(target);
         Ok(audio.synced)
     }
 
@@ -529,6 +557,7 @@ async fn load_session(
     }
     let mut file = file;
     file.seek(SeekFrom::End(0)).await?;
+    let sync_fd = Arc::new(file.try_clone().await?.into_std().await);
     let finals = read_finals(&dir);
     let final_seq = finals.len() as u64;
     let stitcher = Stitcher::restore(meta.mode.channels(), finals);
@@ -539,6 +568,7 @@ async fn load_session(
         meta: Mutex::new(meta),
         audio: tokio::sync::Mutex::new(AudioFile {
             file,
+            sync_fd,
             frames,
             synced: frames,
         }),
@@ -908,6 +938,7 @@ async fn stream_once(
                 if let Err(err) = sink.send(tungstenite::Message::Binary(frame.into())).await {
                     return Ok(ConnectionEnd::Dropped(format!("send failed: {err}")));
                 }
+                if trace_on() { trace(json!({"s": "dg_tx", "seq": pos, "from": start})); }
                 pos += 1;
                 last_sent = tokio::time::Instant::now();
             }
@@ -953,6 +984,12 @@ fn handle_deepgram_text(s: &LiveSession, finals: &mut std::fs::File, host: &str,
     };
     match event {
         LiveEvent::Results(result) => {
+            if trace_on() {
+                trace(
+                    json!({"s": "dg_rx", "start": result.start, "dur": result.duration, "final": result.is_final,
+                    "sf": result.speech_final, "w": result.words.iter().map(|w| json!([w.start, w.end, w.text])).collect::<Vec<_>>()}),
+                );
+            }
             if !result.words.is_empty() && !s.heard.swap(true, Ordering::SeqCst) {
                 // Audio on disk minus the end of the words heard: how far Deepgram's answer trails the audio.
                 let on_disk = frame_to_sec(s.frames());
@@ -1346,6 +1383,8 @@ async fn serve_extension(state: Arc<AppState>, mut socket: WebSocket, caller: Ca
 
     let mut acked = held;
     let mut tick = tokio::time::interval(Duration::from_millis(300));
+    // The fsync behind each ack runs beside this loop, so frames and words keep flowing during it.
+    let mut syncing: Option<tokio::task::JoinHandle<VxResult<u64>>> = None;
     loop {
         tokio::select! {
             incoming = socket.recv() => match incoming {
@@ -1355,8 +1394,11 @@ async fn serve_extension(state: Arc<AppState>, mut socket: WebSocket, caller: Ca
                     }
                     session.touch();
                     let seq = u64::from(u32::from_le_bytes([data[0], data[1], data[2], data[3]]));
+                    if trace_on() { trace(json!({"s": "rx", "seq": seq})); }
                     match session.write_frame(seq, &data[FRAME_HEADER..]).await {
-                        Ok(FrameOutcome::Written | FrameOutcome::Duplicate) => {}
+                        Ok(FrameOutcome::Written | FrameOutcome::Duplicate) => {
+                            if trace_on() { trace(json!({"s": "wr", "seq": seq})); }
+                        }
                         Ok(FrameOutcome::Gap { expected }) => {
                             if !send_json(&mut socket, json!({"type": "resend", "from": expected})).await { break; }
                         }
@@ -1389,13 +1431,22 @@ async fn serve_extension(state: Arc<AppState>, mut socket: WebSocket, caller: Ca
             event = events.recv() => match event {
                 Ok(text) => {
                     let finalized = text.contains(r#""type":"finalized""#);
+                    let words = trace_on() && text.contains(r#""type":"transcript""#);
                     if socket.send(Message::Text(text.into())).await.is_err() || finalized { break; }
+                    if words { trace(json!({"s": "fwd"})); }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => break,
             },
-            _ = tick.tick() => {
-                match session.sync().await {
+            _ = tick.tick(), if syncing.is_none() => {
+                let s = session.clone();
+                syncing = Some(tokio::spawn(async move { s.sync().await }));
+            }
+            joined = async { syncing.as_mut().expect("guarded").await }, if syncing.is_some() => {
+                syncing = None;
+                if trace_on() { trace(json!({"s": "sync"})); }
+                let synced = joined.unwrap_or_else(|e| Err(VxError::Io(std::io::Error::other(e))));
+                match synced {
                     Ok(durable) if durable > acked => {
                         acked = durable;
                         if !send_json(&mut socket, json!({"type": "ack", "next_seq": durable})).await { break; }
@@ -1570,7 +1621,9 @@ async fn serve_watcher(state: Arc<AppState>, mut socket: WebSocket) {
             },
             event = feed.recv() => match event {
                 Ok(text) => {
+                    let words = trace_on() && text.contains(r#""type":"transcript""#);
                     if socket.send(Message::Text(text.into())).await.is_err() { break; }
+                    if words { trace(json!({"s": "watch_fwd"})); }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     feed = feed.resubscribe();
@@ -1730,6 +1783,50 @@ mod tests {
 
     fn frame(mode: LiveMode, fill: u8) -> Vec<u8> {
         vec![fill; frame_bytes(mode)]
+    }
+
+    #[tokio::test]
+    async fn frames_keep_being_written_while_an_fsync_runs_and_only_synced_frames_count() {
+        let root = std::env::temp_dir().join(format!("vx-live-{}", Uuid::new_v4()));
+        let hub = LiveHub::new(&root);
+        let id = Uuid::new_v4();
+        let s = hub
+            .open(&hello(id, LiveMode::Dictation), owner())
+            .await
+            .unwrap();
+        for seq in 0..3 {
+            assert_eq!(
+                s.write_frame(seq, &frame(LiveMode::Dictation, 1))
+                    .await
+                    .unwrap(),
+                FrameOutcome::Written
+            );
+        }
+        // The fsync holds no lock: frames written meanwhile go in, and the sync reports only
+        // what it covered (at least the frames written before it started).
+        let syncing = {
+            let s = s.clone();
+            tokio::spawn(async move { s.sync().await })
+        };
+        for seq in 3..10 {
+            assert_eq!(
+                s.write_frame(seq, &frame(LiveMode::Dictation, 2))
+                    .await
+                    .unwrap(),
+                FrameOutcome::Written
+            );
+        }
+        let first = syncing.await.unwrap().unwrap();
+        assert!(
+            (3..=10).contains(&first),
+            "first sync covered {first} frames"
+        );
+        assert_eq!(s.sync().await.unwrap(), 10);
+        assert_eq!(s.sync().await.unwrap(), 10, "nothing new: same count");
+        let bytes =
+            std::fs::read(root.join("live").join(id.to_string()).join("audio.pcm")).unwrap();
+        assert_eq!(bytes.len(), 10 * frame_bytes(LiveMode::Dictation));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

@@ -9,6 +9,8 @@ const view = new LiveTranscript();
 let sessionId = null;
 let follow = true;
 
+const wordCount = (pieces) => pieces.reduce((n, p) => n + p.text.split(/\s+/).filter(Boolean).length, 0);
+
 function renderLive() {
   const paras = view.paragraphs();
   if (!paras.length) {
@@ -31,8 +33,10 @@ async function loadState() {
       sessionId = live.session.id;
       view.reset();
     }
-    // The recorder's copy is complete (finals since the start plus current interim words).
-    view.finals = (live.paragraphs || []).filter((p) => !p.interim).map((p) => ({ ...p }));
+    // The recorder's copy is complete (finals since the start plus current interim words), unless
+    // a final arrived here while this request was on its way: then the page's own copy is newer.
+    const finals = (live.paragraphs || []).filter((p) => !p.interim).map((p) => ({ ...p }));
+    if (wordCount(finals) >= wordCount(view.finals)) view.finals = finals;
     statusBox.textContent = `${{ meeting: 'Tab', think: 'Think out loud' }[live.session.mode] ?? 'Dictation'}: ${live.session.title} · ${live.status}${live.stats?.connected ? '' : ' · daemon unreachable, buffering locally'}`;
   } else {
     sessionId = null;
@@ -87,7 +91,14 @@ async function run(fn) {
 chrome.runtime.onMessage.addListener((msg) => {
   if (msg.type !== 'live-event') return;
   const e = msg.event;
-  if (e.type === 'transcript' && e.session_id === sessionId) {
+  if (e.type === 'transcript' && e.session_id) {
+    // Words of a recording this page has not picked up yet (it started after the last state poll):
+    // follow it now instead of dropping its words until the next poll; the poll fills in the rest.
+    if (e.session_id !== sessionId) {
+      sessionId = e.session_id;
+      view.reset();
+      run(loadState);
+    }
     view.apply(e);
     renderLive();
   }
