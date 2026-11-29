@@ -18,6 +18,15 @@ export function deepgramKey(settings) {
   return { configured: true, source: key.source, where };
 }
 
+/** What the notes model still lacks, from GET /api/settings → null when it is ready.
+ *  The daemon's readiness names it as "<Provider> API key, for the notes (Settings › Providers)". */
+export function notesNeed(settings) {
+  const miss = (settings?.readiness?.missing || []).find((m) => /for the notes/.test(m));
+  if (!miss) return null;
+  const provider = miss.split(' API key')[0].trim() || 'notes model';
+  return `Transcripts work now. Meeting notes and the Think out loud write-up also need a key for the notes model (${provider}). Add it in VX Scribe's settings (Settings › Providers); recordings made before then get their notes once it is saved.`;
+}
+
 function shortPath(p) {
   if (!p) return 'a shell profile';
   return String(p).replace(/^\/home\/[^/]+/, '~').replace(/^\/Users\/[^/]+/, '~');
