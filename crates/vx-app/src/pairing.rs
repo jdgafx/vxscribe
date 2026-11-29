@@ -23,6 +23,10 @@ pub struct PairingBundle {
     #[serde(default)]
     pub web_url: Option<String>,
     pub qr_svg: String,
+    /// When `qr_svg` holds the web app link: a second QR with `pairing_uri`, for the Android app
+    /// (its camera hand-off only opens `vxscribe://pair`). The same device token is in both.
+    #[serde(default)]
+    pub app_qr_svg: Option<String>,
 }
 
 pub fn issue_device_pairing(
@@ -61,13 +65,8 @@ pub fn issue_device_pairing(
     let web_url = server_url
         .starts_with("https://")
         .then(|| format!("{}/#token={token_b64}", server_url.trim_end_matches('/')));
-    let code = QrCode::new(web_url.as_deref().unwrap_or(&pairing_uri).as_bytes())
-        .map_err(|e| VxError::InvalidInput(format!("QR generation failed: {e}")))?;
-    let qr_svg = code
-        .render::<svg::Color<'_>>()
-        .min_dimensions(240, 240)
-        .quiet_zone(true)
-        .build();
+    let qr_svg = qr(web_url.as_deref().unwrap_or(&pairing_uri))?;
+    let app_qr_svg = web_url.is_some().then(|| qr(&pairing_uri)).transpose()?;
 
     Ok(PairingBundle {
         device_id: device.id,
@@ -75,7 +74,18 @@ pub fn issue_device_pairing(
         pairing_uri,
         web_url,
         qr_svg,
+        app_qr_svg,
     })
+}
+
+fn qr(text: &str) -> VxResult<String> {
+    let code = QrCode::new(text.as_bytes())
+        .map_err(|e| VxError::InvalidInput(format!("QR generation failed: {e}")))?;
+    Ok(code
+        .render::<svg::Color<'_>>()
+        .min_dimensions(240, 240)
+        .quiet_zone(true)
+        .build())
 }
 
 /// URL the phone will call back on. Fails closed instead of guessing: the bind address is
@@ -151,6 +161,7 @@ mod tests {
         assert_eq!(device.id, bundle.device_id);
         assert!(verify_bearer_token(&db, "wrong-token").unwrap().is_none());
         assert!(bundle.web_url.is_none(), "no web app link without HTTPS");
+        assert!(bundle.app_qr_svg.is_none(), "the one QR already is the app's");
     }
 
     #[test]
@@ -159,6 +170,10 @@ mod tests {
         let url = "https://desktop.example-tailnet.ts.net:8443";
         let bundle = issue_device_pairing(&db, "Phone (web app)", "phone", url).unwrap();
         let link = bundle.web_url.clone().unwrap();
+        assert!(
+            bundle.app_qr_svg.as_deref().is_some_and(|q| q.contains("<svg")),
+            "the Android app gets its own vxscribe://pair QR"
+        );
         let token = link.strip_prefix(&format!("{url}/#token=")).unwrap();
         assert_eq!(
             verify_bearer_token(&db, token).unwrap().unwrap().id,

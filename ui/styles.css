@@ -202,3 +202,13 @@ a {
 .live-line .who { color: var(--vx-link); }
 .live-line.interim { color: var(--vx-interim); font-style: italic; }
 @media (max-width: 640px) { .live-words { max-height: 50vh; } }
+
+/* Phone / computer parity: mic level, QR pair, paired phones */
+.here-level { display: flex; align-items: center; gap: 0.6rem; margin: 0.5rem 0; }
+.qr-pair { display: flex; flex-wrap: wrap; gap: 1rem; }
+.qr-box { margin: 0.5rem 0; max-width: 260px; }
+.qr-box svg { width: 100%; height: auto; display: block; border-radius: var(--vx-radius-card); }
+.qr-box figcaption { margin-top: 0.4rem; }
+#devices-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; }
+#devices-list .grow { flex: 1 1 12rem; overflow-wrap: anywhere; }
+.recbar { margin: 0.5rem 0; }

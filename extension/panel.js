@@ -1,4 +1,4 @@
-import { send, api, exportSession, el } from './lib/ui.js';
+import { send, api, exportSession, el, openDashboard } from './lib/ui.js';
 import { LiveTranscript, stamp } from './lib/transcript.js';
 
 const liveBox = document.getElementById('live');
@@ -59,6 +59,8 @@ async function loadHistory() {
               el('button', { class: 'export-md', title: 'Save as Markdown and copy to the clipboard', onclick: () => run(() => exportSession(m.id, 'md')) }, 'Markdown'),
               ' ',
               el('button', { class: 'export-txt', title: 'Save as text and copy to the clipboard', onclick: () => run(() => exportSession(m.id, 'txt')) }, 'Text'),
+              m.meeting_id ? ' ' : null,
+              m.meeting_id ? el('button', { class: 'open-meeting', title: 'The meeting page: transcript, write-up, retry, delete, Drive', onclick: () => run(() => openDashboard(m.meeting_id)) }, 'Open') : null,
             ),
           ),
         ),

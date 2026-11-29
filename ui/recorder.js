@@ -72,6 +72,7 @@
     // A track that ends by itself (mic taken by a call, permission revoked): save what we have.
     stream.getAudioTracks().forEach((t) => (t.onended = () => live && stop()));
     recorder.start(1000);
+    live.meter = levelMeter(stream);
     await keepAwake();
     const mine = live;
     root.VxLiveTap?.start({
@@ -89,8 +90,31 @@
     return rec;
   }
 
+  // The microphone level for the meter (0..1), from the same stream; closed with the recording.
+  function levelMeter(stream) {
+    try {
+      const ctx = new AudioContext();
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 1024;
+      ctx.createMediaStreamSource(stream).connect(analyser);
+      const buf = new Float32Array(analyser.fftSize);
+      return {
+        level() {
+          analyser.getFloatTimeDomainData(buf);
+          let sum = 0;
+          for (const v of buf) sum += v * v;
+          return Math.min(1, Math.sqrt(Math.sqrt(sum / buf.length)) * 1.6);
+        },
+        close: () => ctx.close().catch(() => {}),
+      };
+    } catch {
+      return null;
+    }
+  }
+
   async function stop() {
     if (!live) return null;
+    live.meter?.close();
     const { rec, recorder, stream, tap } = live;
     // Live words first (they need the microphone a moment longer for the last 100 ms), never waiting long.
     if (tap) await Promise.race([tap.stop().catch(() => {}), new Promise((r) => setTimeout(r, 800))]);
@@ -197,6 +221,7 @@
     list: () => S.listRecs(),
     remove: (id) => S.removeRec(id),
     active: () => live && { ...live.rec, seconds: (Date.now() - live.started) / 1000, chunks: live.seq, liveWords: live.liveWords },
+    level: () => (live?.meter ? live.meter.level() : 0),
     supported: () => Boolean(root.isSecureContext && navigator.mediaDevices?.getUserMedia && root.MediaRecorder),
     onChange: (fn) => listeners.add(fn),
   };

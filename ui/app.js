@@ -70,7 +70,11 @@ async function loadHealth() {
     const data = await api("/api/health");
     badge.textContent = (data.stt_key_ready ?? data.deepgram_key_ready) ? "Ready" : "Set up a speech-to-text key";
     setRecording(data.recording_active);
-    if (data.caller === "device") deviceMode();
+    showDeskLight(data.recording_active ? data.active_session_id : null);
+    if (data.caller === "device") {
+      deviceMode();
+      showDevice(data);
+    }
   } catch (err) {
     if (android || !onLoopback) badge.textContent = token
       ? (err.status ? `Desktop refused · ${err.message}` : "Offline · recordings wait on this device")
@@ -78,6 +82,39 @@ async function loadHealth() {
     else if (err.status === 401) badge.textContent = "Locked · open VXScribe from its tray icon or run `vxscribe open`";
     else badge.textContent = `Offline · ${err.message}`;
   }
+}
+
+// The recording light on the computer: the same red bar as on the phone and in the extension.
+let deskLight = null; // { id, started, think }
+async function showDeskLight(id) {
+  const bar = $("desk-live");
+  if (!id) {
+    deskLight = null;
+    bar.hidden = true;
+    return;
+  }
+  if (deskLight?.id !== id) {
+    deskLight = { id, started: Date.now(), think: false };
+    try {
+      const m = await api(`/api/meetings/${encodeURIComponent(id)}`);
+      deskLight = { id, started: new Date(m.started_at).getTime(), think: (m.source || "").includes("think") };
+    } catch {}
+  }
+  bar.hidden = false;
+  bar.textContent = `${deskLight.think ? "Thinking out loud" : "Recording"} · ${clock((Date.now() - deskLight.started) / 1000)}`;
+}
+setInterval(() => deskLight && showDeskLight(deskLight.id), 1000);
+
+// The phone's own card: what it is paired with, and what the computer has set up (read only).
+function showDevice(health) {
+  $("device-panel").hidden = false;
+  $("device-paired").textContent = `Paired with VX Scribe on ${location.host} as "${health.device_name || "this phone"}".`;
+  const rows = [
+    ["Speech to text", (health.stt_key_ready ?? health.deepgram_key_ready) ? `Ready (${health.stt_vendor || "deepgram"})` : "Not set up on the computer yet"],
+    ["Google Drive", health.drive_accounts ? `${health.drive_accounts} account${health.drive_accounts === 1 ? "" : "s"} upload meetings` : "No Drive account connected"],
+    ["VX Scribe", `Version ${health.version}`],
+  ];
+  $("device-desktop").replaceChildren(...rows.flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)]));
 }
 
 async function loadMeetings() {
@@ -154,17 +191,55 @@ $("btn-pair-qr").addEventListener("click", async () => {
   const box = $("qr-container");
   try {
     const data = await api("/api/pairing/qr", { method: "POST" });
-    // qr_svg is generated server-side by the qrcode crate from our own pairing URI.
+    // qr_svg / app_qr_svg are generated server-side by the qrcode crate from our own pairing URIs.
     box.innerHTML = data.qr_svg;
-    const link = $("qr-link");
-    link.hidden = !data.web_url;
-    link.textContent = data.web_url
-      ? "Scan with the phone camera: it opens VXScribe in Chrome, signed in as this phone. Then use Chrome's menu › Install app (or Add to Home screen)."
-      : "";
+    $("qr-web").hidden = false;
+    $("qr-link").textContent = data.web_url
+      ? "Phone web app: scan with the phone camera. It opens VX Scribe in Chrome, paired as this phone, no sign-in. Then Chrome's menu › Install app (or Add to Home screen)."
+      : "Android app (APK): install it with Download APK, then scan this code with the phone camera.";
+    $("qr-app").hidden = !data.app_qr_svg;
+    if (data.app_qr_svg) $("qr-app-container").innerHTML = data.app_qr_svg;
+    loadDevices();
   } catch (err) {
+    $("qr-web").hidden = false;
     box.textContent = err.message;
   }
 });
+
+// Paired phones, each with Unpair (its key stops working at once).
+async function loadDevices() {
+  const list = $("devices-list");
+  let items;
+  try {
+    items = (await api("/api/devices")).filter((d) => !d.revoked_at);
+  } catch (err) {
+    return list.replaceChildren(row(err.message, "muted"));
+  }
+  const sig = JSON.stringify(items.map((d) => [d.id, d.last_seen_at]));
+  if (list.dataset.sig === sig) return;
+  list.dataset.sig = sig;
+  const when = (t) => (t ? new Date(t).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "never");
+  list.replaceChildren(...(items.length
+    ? items.map((d) => el("li", { class: "device" },
+        el("span", { class: "grow" }, el("strong", {}, d.device_name), " ",
+          el("span", { class: "muted small" }, `paired ${when(d.created_at)} · last seen ${when(d.last_seen_at)}`)),
+        el("button", { type: "button", class: "btn ghost", onclick: async (e) => {
+          const btn = e.currentTarget;
+          if (!btn.dataset.armed) {
+            btn.dataset.armed = "1";
+            btn.textContent = "Click again to unpair";
+            return;
+          }
+          try {
+            await api(`/api/devices/${encodeURIComponent(d.id)}`, { method: "DELETE" });
+            delete list.dataset.sig;
+            loadDevices();
+          } catch (err) {
+            btn.textContent = err.message;
+          }
+        } }, "Unpair")))
+    : [row("No phone paired yet.", "muted")]));
+}
 
 const KIND_TEXT = { google_personal: "Google", google_workspace: "Google Workspace", microsoft365: "Microsoft" };
 
@@ -331,7 +406,20 @@ if (android) {
   $("owner-nav").hidden = true;
   $("phone-panel").hidden = false;
   $("btn-phone-record").addEventListener("click", () => android.startRecording());
+  // Older APKs have no Think out loud on the native recorder.
+  $("btn-phone-think").hidden = typeof android.startThink !== "function";
+  $("btn-phone-think").addEventListener("click", () => android.startThink());
   $("btn-phone-stop").addEventListener("click", () => android.stopRecording());
+  const started = { kind: "", at: 0 };
+  const phoneLight = () => {
+    const kind = typeof android.recordingKind === "function" ? android.recordingKind() : "";
+    if (kind !== started.kind) Object.assign(started, { kind, at: Date.now() });
+    const bar = $("phone-live");
+    bar.hidden = !kind;
+    if (kind) bar.textContent = `${kind === "think" ? "Thinking out loud" : "Recording"} · ${clock((Date.now() - started.at) / 1000)} · screen-off OK`;
+  };
+  phoneLight();
+  setInterval(phoneLight, 1000);
 }
 
 // ---------- Record here (phone web app / any browser away from the desktop) ----------
@@ -351,6 +439,24 @@ function deviceMode() {
   renderHere();
 }
 
+$("btn-unpair-self").addEventListener("click", async (event) => {
+  const btn = event.currentTarget;
+  if (!btn.dataset.armed) {
+    btn.dataset.armed = "1";
+    btn.textContent = "Tap again to unpair: recordings still waiting here stay on the phone";
+    return;
+  }
+  try {
+    await api("/api/devices/self", { method: "DELETE" });
+    tokenStore.set("");
+    try { localStorage.removeItem(OWNER_KEY); } catch {}
+    $("device-status").textContent = "Unpaired. Scan a new pairing QR from your computer to pair again.";
+    btn.hidden = true;
+  } catch (err) {
+    $("device-status").textContent = err.message;
+  }
+});
+
 const STATE_TEXT = { recording: "Recording", queued: "Waiting to upload", done: "Uploaded", failed: "Not uploaded" };
 const sizeText = (b) => (b > 1e6 ? `${(b / 1e6).toFixed(1)} MB` : `${Math.round((b || 0) / 1e3)} kB`);
 
@@ -362,6 +468,7 @@ async function renderHere() {
   $("btn-here-stop").hidden = !active;
   const live = $("here-live");
   live.hidden = !active;
+  $("here-level").hidden = !active;
   if (active) live.textContent = `${active.kind === "think" ? "Thinking out loud" : "Recording"} · ${clock(active.seconds)} · saved on this device as it goes${active.liveWords ? ` · ${active.liveWords}` : ""}`;
   if (!recorder.supported()) {
     $("here-status").textContent = window.isSecureContext
@@ -415,6 +522,9 @@ if (recorder) {
   });
   recorder.onChange(() => { renderHere(); loadMeetings(); });
   setInterval(() => recorder.active() && renderHere(), 1000);
+  setInterval(() => {
+    if (recorder.active()) $("here-level-bar").style.width = `${Math.round(recorder.level() * 100)}%`;
+  }, 100);
   const shared = new URLSearchParams(location.search).get("shared");
   if (shared) {
     $("here-status").textContent = `${shared} shared file${shared === "1" ? "" : "s"} added; uploading when the desktop can be reached.`;
@@ -525,9 +635,10 @@ async function showMeeting(id) {
   const problem = offline ? offlineNote(offline) : m.error_message;
   $("meeting-error").hidden = !problem;
   $("meeting-error").textContent = problem || "";
-  for (const f of ["md", "txt"]) {
-    $(`meeting-export-${f}`).dataset.id = m.id;
-    $(`meeting-export-${f}`).hidden = !m.transcript_json;
+  for (const f of ["md", "txt", "copy"]) {
+    const id = f === "copy" ? "meeting-copy" : `meeting-export-${f}`;
+    $(id).dataset.id = m.id;
+    $(id).hidden = !m.transcript_json;
   }
   $("meeting-export-summary").hidden = !m.summary_md;
   $("meeting-export-summary").dataset.id = m.id;
@@ -535,7 +646,7 @@ async function showMeeting(id) {
   drive.hidden = !m.drive_folder_url?.startsWith("https://");
   if (!drive.hidden) drive.href = m.drive_folder_url;
   const noWriteUp = m.status === "completed" && (m.summary_md || "").includes("## No write-up");
-  $("meeting-retry").hidden = android || halfDeleted(m) || !(m.status === "failed" || localOnly(m) || noWriteUp);
+  $("meeting-retry").hidden = halfDeleted(m) || !(m.status === "failed" || localOnly(m) || noWriteUp);
   $("meeting-retry").textContent = noWriteUp ? "Write it up now" : localOnly(m) ? "Upload to Drive" : "Retry";
   $("meeting-retry").dataset.id = m.id;
   // The 5 s refresh re-renders this page; an open confirmation for the same meeting stays open.
@@ -543,7 +654,7 @@ async function showMeeting(id) {
   if (del.dataset.id !== m.id) closeDeleteConfirm();
   del.dataset.id = m.id;
   del.dataset.title = m.title;
-  del.hidden = android || m.status === "recording";
+  del.hidden = m.status === "recording";
 
   const counts = new Map();
   for (const seg of segments) {
@@ -601,7 +712,7 @@ function saveFile(name, text, type) {
 }
 const fileStem = (m) => `${(m.title || "Recording").replace(/[\\/:*?"<>|]+/g, "-").slice(0, 80)} ${new Date(m.started_at).toISOString().slice(0, 10)}`;
 
-async function exportTranscript(id, format) {
+async function exportTranscript(id, format, { copy = false } = {}) {
   const status = $("meeting-retry-status");
   const key = `/api/meetings/${encodeURIComponent(id)}/transcript?format=${format}`;
   const { data: m } = await apiCached(`/api/meetings/${encodeURIComponent(id)}`);
@@ -616,10 +727,20 @@ async function exportTranscript(id, format) {
     if (!hit) return (status.textContent = `Export failed: ${err.message}`);
     text = hit.value;
   }
+  if (copy) {
+    try {
+      await navigator.clipboard.writeText(text);
+      status.textContent = "Transcript copied to the clipboard.";
+    } catch (err) {
+      status.textContent = `Copy failed (${err.message}); use Transcript .md instead.`;
+    }
+    return;
+  }
   saveFile(`${fileStem(m)}.${format}`, text, format === "md" ? "text/markdown" : "text/plain");
   status.textContent = `Saved ${fileStem(m)}.${format}`;
 }
 $("meeting-export-md").addEventListener("click", (e) => exportTranscript(e.currentTarget.dataset.id, "md"));
+$("meeting-copy").addEventListener("click", (e) => exportTranscript(e.currentTarget.dataset.id, "md", { copy: true }));
 $("meeting-export-txt").addEventListener("click", (e) => exportTranscript(e.currentTarget.dataset.id, "txt"));
 $("meeting-export-summary").addEventListener("click", async (e) => {
   const { data: m } = await apiCached(`/api/meetings/${encodeURIComponent(e.currentTarget.dataset.id)}`);
@@ -688,7 +809,7 @@ function route() {
   const id = new URLSearchParams(location.hash.slice(1)).get("meeting");
   if (id) return showMeeting(id);
   clearTimeout(meetingTimer);
-  document.title = "Universal VXScribe";
+  document.title = "VX Scribe";
   if (!$("view-meeting").hidden) {
     closeDeleteConfirm();
     $("view-meeting").hidden = true;
@@ -710,6 +831,8 @@ window.VxLive?.start(token);
 if (!android && !isDevice) {
   loadAccounts();
   setInterval(loadAccounts, 5000);
+  loadDevices();
+  setInterval(loadDevices, 15000);
 }
 // Import a file: the same upload (and pipeline) the phone uses. FormData sets its own
 // multipart Content-Type, so none is set here.
