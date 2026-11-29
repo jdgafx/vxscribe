@@ -24,7 +24,8 @@ Rules:
 - Quote {host} word for word (in "double quotes") where the exact wording matters: a name for
   something, a strong opinion, a specific requirement, a phrase they repeated on purpose.
 - decisions: only things {host} actually settled ("I'm going to…", "let's go with…", "decided").
-  Ideas still being weighed are key ideas or open questions, not decisions.
+  One bullet per decision: when {host} restates or adds details to the same decision later, fold
+  them into that one bullet. Ideas still being weighed are key ideas or open questions.
 - todos: concrete things {host} said they need or want to do (not coding work), each one short and
   actionable, starting with a verb.
 - coding_tasks: software work {host} mentioned (build, fix, refactor, ship, test, set up). Put the
