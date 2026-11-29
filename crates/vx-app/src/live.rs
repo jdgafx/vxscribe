@@ -140,6 +140,8 @@ fn sec_to_frame(sec: f64) -> u64 {
 
 struct AudioFile {
     file: tokio::fs::File,
+    /// A second handle to the same file for the fsync, which then runs without the lock.
+    sync_fd: Arc<std::fs::File>,
     frames: u64,
     synced: u64,
 }
@@ -309,14 +311,23 @@ impl LiveSession {
         Ok(FrameOutcome::Written)
     }
 
-    /// Flush written frames to disk; returns how many frames are durable.
+    /// Flush written frames to disk; returns how many frames are durable. The fsync holds no lock
+    /// (it goes through a second handle), so frames keep being written while the disk catches up:
+    /// under I/O pressure an fsync can take a second or more, and the live words must not wait on it.
     pub async fn sync(&self) -> VxResult<u64> {
-        let mut audio = self.audio.lock().await;
-        if audio.synced < audio.frames {
+        let (target, fd) = {
+            let mut audio = self.audio.lock().await;
+            if audio.synced >= audio.frames {
+                return Ok(audio.synced);
+            }
             audio.file.flush().await?;
-            audio.file.sync_data().await?;
-            audio.synced = audio.frames;
-        }
+            (audio.frames, audio.sync_fd.clone())
+        };
+        tokio::task::spawn_blocking(move || fd.sync_data())
+            .await
+            .map_err(|e| VxError::Io(std::io::Error::other(e)))??;
+        let mut audio = self.audio.lock().await;
+        audio.synced = audio.synced.max(target);
         Ok(audio.synced)
     }
 
@@ -526,6 +537,7 @@ async fn load_session(
     }
     let mut file = file;
     file.seek(SeekFrom::End(0)).await?;
+    let sync_fd = Arc::new(file.try_clone().await?.into_std().await);
     let finals = read_finals(&dir);
     let final_seq = finals.len() as u64;
     let stitcher = Stitcher::restore(meta.mode.channels(), finals);
@@ -536,6 +548,7 @@ async fn load_session(
         meta: Mutex::new(meta),
         audio: tokio::sync::Mutex::new(AudioFile {
             file,
+            sync_fd,
             frames,
             synced: frames,
         }),
@@ -1350,6 +1363,8 @@ async fn serve_extension(state: Arc<AppState>, mut socket: WebSocket, caller: Ca
 
     let mut acked = held;
     let mut tick = tokio::time::interval(Duration::from_millis(300));
+    // The fsync behind each ack runs beside this loop, so frames and words keep flowing during it.
+    let mut syncing: Option<tokio::task::JoinHandle<VxResult<u64>>> = None;
     loop {
         tokio::select! {
             incoming = socket.recv() => match incoming {
@@ -1403,9 +1418,14 @@ async fn serve_extension(state: Arc<AppState>, mut socket: WebSocket, caller: Ca
                 Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => break,
             },
-            _ = tick.tick() => {
-                let synced = session.sync().await;
+            _ = tick.tick(), if syncing.is_none() => {
+                let s = session.clone();
+                syncing = Some(tokio::spawn(async move { s.sync().await }));
+            }
+            joined = async { syncing.as_mut().expect("guarded").await }, if syncing.is_some() => {
+                syncing = None;
                 if trace_on() { trace(json!({"s": "sync"})); }
+                let synced = joined.unwrap_or_else(|e| Err(VxError::Io(std::io::Error::other(e))));
                 match synced {
                     Ok(durable) if durable > acked => {
                         acked = durable;
@@ -1743,6 +1763,50 @@ mod tests {
 
     fn frame(mode: LiveMode, fill: u8) -> Vec<u8> {
         vec![fill; frame_bytes(mode)]
+    }
+
+    #[tokio::test]
+    async fn frames_keep_being_written_while_an_fsync_runs_and_only_synced_frames_count() {
+        let root = std::env::temp_dir().join(format!("vx-live-{}", Uuid::new_v4()));
+        let hub = LiveHub::new(&root);
+        let id = Uuid::new_v4();
+        let s = hub
+            .open(&hello(id, LiveMode::Dictation), owner())
+            .await
+            .unwrap();
+        for seq in 0..3 {
+            assert_eq!(
+                s.write_frame(seq, &frame(LiveMode::Dictation, 1))
+                    .await
+                    .unwrap(),
+                FrameOutcome::Written
+            );
+        }
+        // The fsync holds no lock: frames written meanwhile go in, and the sync reports only
+        // what it covered (at least the frames written before it started).
+        let syncing = {
+            let s = s.clone();
+            tokio::spawn(async move { s.sync().await })
+        };
+        for seq in 3..10 {
+            assert_eq!(
+                s.write_frame(seq, &frame(LiveMode::Dictation, 2))
+                    .await
+                    .unwrap(),
+                FrameOutcome::Written
+            );
+        }
+        let first = syncing.await.unwrap().unwrap();
+        assert!(
+            (3..=10).contains(&first),
+            "first sync covered {first} frames"
+        );
+        assert_eq!(s.sync().await.unwrap(), 10);
+        assert_eq!(s.sync().await.unwrap(), 10, "nothing new: same count");
+        let bytes =
+            std::fs::read(root.join("live").join(id.to_string()).join("audio.pcm")).unwrap();
+        assert_eq!(bytes.len(), 10 * frame_bytes(LiveMode::Dictation));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
