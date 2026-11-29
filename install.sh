@@ -224,7 +224,7 @@ show_image() {
       if [ "$TTY_OK" = 1 ] && [ "$DRY_RUN" = 0 ] && [ "$NO_OPEN" != 1 ]; then
         if [ "$OS" = macos ]; then open "$file" >/dev/null 2>&1 || true
         else (xdg-open "$file" >/dev/null 2>&1 &) ; fi
-        say "${C_DIM}(opened in your image viewer)${C_RESET}"
+        say "${C_DIM}(asked your desktop to show it in an image viewer)${C_RESET}"
       fi ;;
   esac
   say "Picture: $file"
@@ -453,9 +453,12 @@ ensure_rust() {
     if [ "$DRY_RUN" = 1 ]; then
       run sh -c "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"
     else
-      local tmp; tmp=$(mktemp)
+      # rustup runs its installer from TMPDIR, and some systems mount /tmp noexec: use our own.
+      local tmpdir="$APP_DIR/tmp" tmp
+      mkdir -p "$tmpdir"
+      tmp=$(mktemp "$tmpdir/rustup.XXXXXX")
       curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o "$tmp" || die "Could not download rustup from https://sh.rustup.rs"
-      run_logged "Installing Rust" sh "$tmp" -y --profile minimal
+      run_logged "Installing Rust" env TMPDIR="$tmpdir" sh "$tmp" -y --profile minimal
       rm -f "$tmp"
     fi
     # shellcheck disable=SC1091
@@ -828,7 +831,7 @@ chrome_wizard() {
       say "In Chrome's folder picker, $paste_keys after copying the path above."
     fi
     pause "Press Enter to open chrome://extensions and the folder"
-    if open_folder "$EXT_DIR"; then ok "Opened the folder in your file manager"
+    if open_folder "$EXT_DIR"; then ok "Asked your desktop to open the folder (if no window appears, it is $EXT_DIR)"
     else warn "Could not open a file manager; the folder is $EXT_DIR"; fi
     open_chrome_extensions
   else
@@ -836,6 +839,8 @@ chrome_wizard() {
   fi
   line ""
   say "When VX Scribe shows in the list, pin it from the puzzle-piece menu and click it."
+  say "Chrome may also list it under Safety Check as \"may be unsafe\": Chrome says that of every"
+  say "extension not from the Chrome Web Store. Keep it (do not click Remove), and leave Developer mode on."
   pause "Press Enter when the extension is loaded (or to finish now and load it later)"
 }
 
@@ -870,7 +875,9 @@ EOF
 }
 
 finish() {
-  local health deepgram
+  local health deepgram open_cmd
+  open_cmd="vxscribe open"
+  case ":$PATH:" in *":$BIN_DIR:"*) ;; *) open_cmd="$BIN open" ;; esac
   line ""
   rule
   printf '%s  VX Scribe is installed%s   %s%s%s\n' "$C_BOLD$C_GREEN" "$C_RESET" "$C_DIM" "$(progress_bar "$TOTAL_STEPS")" "$C_RESET"
@@ -883,7 +890,7 @@ finish() {
   cat <<EOF
 
   Daemon       $BIN  (running, starts at login)
-  Dashboard    http://127.0.0.1:$(daemon_port)   (or run: vxscribe open)
+  Dashboard    run: $open_cmd   (opens http://127.0.0.1:$(daemon_port) signed in)
   Extension    $EXT_DIR
   Recordings   $VX_DATA_DIR/recordings
   Meetings     $VX_DATA_DIR/meetings  (transcripts and notes)
@@ -893,8 +900,14 @@ finish() {
   ${C_BOLD}Next:${C_RESET} click the VX Scribe icon in Chrome. Its first-run screen asks for
   your Deepgram API key; this installer does not ask for it. $deepgram
 
-  Update: run this installer again.   Uninstall: bash uninstall.sh
-  (uninstall keeps your recordings unless you pass --purge)
+  Transcripts need only the Deepgram key. Meeting notes and the Think out loud
+  write-up also need a notes model key (OpenRouter by default): add it in the
+  dashboard, Settings › Providers. Until then each recording keeps its
+  transcript and waits for the notes, which are made once the key is saved.
+
+  Update: run this installer again.
+  Uninstall (keeps your recordings; add  -s -- --purge  to delete them too):
+    curl -fsSL $VX_INSTALL_BASE/uninstall.sh | bash
 EOF
   if [ -n "$SUMMARY_NOTES" ]; then
     line ""

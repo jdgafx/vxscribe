@@ -21,6 +21,13 @@ also set `VX_REPO_URL` to the git URL).
 curl -fsSL https://raw.githubusercontent.com/jdgafx/vxscribe/main/install.sh | bash
 ```
 
+A fresh Ubuntu or Debian may not have `curl` (the line above then only prints
+`curl: command not found`). Install it first with `sudo apt install curl`, or use `wget`:
+
+```sh
+wget -qO- https://raw.githubusercontent.com/jdgafx/vxscribe/main/install.sh | bash
+```
+
 ### Windows 10 and 11 (PowerShell)
 
 ```powershell
@@ -123,6 +130,10 @@ path to your clipboard. Then:
 
 The folder stays the same across updates. After an update, click the extension's reload button
 on `chrome://extensions`.
+
+Chrome may then show VX Scribe under **Safety Check** as an extension that "may be unsafe" and
+that "Chrome can't verify where this extension comes from". Chrome says that of every extension
+that is not from the Chrome Web Store. Keep it: do not click Remove, and leave Developer mode on.
 
 In a terminal that can show pictures (kitty, Ghostty, iTerm2, WezTerm, Konsole, foot), the
 wizard shows the two screenshots inline. In any other terminal, including inside tmux, it opens
