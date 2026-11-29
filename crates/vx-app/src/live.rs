@@ -163,6 +163,8 @@ pub struct LiveSession {
     /// How many finals the session has (the number of the last one); a viewer that has a snapshot
     /// drops finals at or below its number, so a line is never shown twice.
     final_seq: AtomicU64,
+    /// Set once the first words came back (logged once, for latency diagnosis).
+    heard: AtomicBool,
 }
 
 impl LiveSession {
@@ -392,7 +394,9 @@ impl LiveHub {
             return Ok(None);
         };
         let meta: LiveMeta = serde_json::from_slice(&raw)?;
-        Ok(Some(self.insert(load_session(dir, meta, self.feed.clone()).await?)))
+        Ok(Some(
+            self.insert(load_session(dir, meta, self.feed.clone()).await?),
+        ))
     }
 
     fn insert(&self, session: LiveSession) -> Arc<LiveSession> {
@@ -520,6 +524,7 @@ async fn load_session(
         hub_tx,
         interim: Mutex::new(HashMap::new()),
         final_seq: AtomicU64::new(final_seq),
+        heard: AtomicBool::new(false),
     })
 }
 
@@ -919,6 +924,12 @@ fn handle_deepgram_text(s: &LiveSession, finals: &mut std::fs::File, host: &str,
     };
     match event {
         LiveEvent::Results(result) => {
+            if !result.words.is_empty() && !s.heard.swap(true, Ordering::SeqCst) {
+                // Audio on disk minus the end of the words heard: how far Deepgram's answer trails the audio.
+                let on_disk = frame_to_sec(s.frames());
+                let heard_to = result.words.last().map(|w| w.end).unwrap_or_default();
+                tracing::info!(session = %s.id, on_disk_sec = on_disk, words_to_sec = heard_to, final_ = result.is_final, "first live words");
+            }
             // Applied, numbered and cached under the stitcher lock, so a viewer's snapshot (taken
             // under the same lock) and the events after it never overlap or leave a gap.
             let Ok(mut st) = s.stitcher.lock() else {
@@ -941,10 +952,8 @@ fn handle_deepgram_text(s: &LiveSession, finals: &mut std::fs::File, host: &str,
                     s.emit(json!({"type": "transcript", "final": true, "seq": seq, "channel": committed.channel, "committed_until": committed.committed_until, "pieces": pieces}));
                 }
                 Some(Stitched::Interim { channel, pieces }) => {
-                    let pieces: Vec<_> = pieces
-                        .iter()
-                        .map(|p| piece_json(s.mode, p, host))
-                        .collect();
+                    let pieces: Vec<_> =
+                        pieces.iter().map(|p| piece_json(s.mode, p, host)).collect();
                     if let Ok(mut interim) = s.interim.lock() {
                         interim.insert(channel, pieces.clone());
                     }
@@ -1235,7 +1244,14 @@ async fn serve_extension(state: Arc<AppState>, mut socket: WebSocket, caller: Ca
     let opener = match &caller {
         Caller::LocalOwner => Opener {
             origin: None,
-            client: Some(if hello.mirror { "Live words" } else { "Chrome extension" }.into()),
+            client: Some(
+                if hello.mirror {
+                    "Live words"
+                } else {
+                    "Chrome extension"
+                }
+                .into(),
+            ),
         },
         Caller::Device(device) if hello.mirror => Opener {
             origin: Some(format!("device:{}", device.id)),
@@ -1293,6 +1309,7 @@ async fn serve_extension(state: Arc<AppState>, mut socket: WebSocket, caller: Ca
     let generation = *session.attach_gen.borrow();
     let mut gen_rx = session.attach_gen.subscribe();
     session.attached.fetch_add(1, Ordering::SeqCst);
+    tracing::info!(session = %session.id, held, mirror = meta.mirror, "live client attached");
     ensure_worker(&state, &session);
     session.emit(session.summary(&host));
 
@@ -1558,7 +1575,11 @@ async fn follow_native_capture(
     think: bool,
     title: String,
 ) -> VxResult<()> {
-    let mode = if think { LiveMode::Think } else { LiveMode::Meeting };
+    let mode = if think {
+        LiveMode::Think
+    } else {
+        LiveMode::Meeting
+    };
     let hello = Hello {
         session_id: Uuid::new_v4(),
         mode,
@@ -1625,10 +1646,15 @@ async fn feed_native(
             pending.extend_from_slice(&chunk[..n]);
         }
         let whole = pending.len() / STEREO_FRAME * STEREO_FRAME;
-        for frame in pending[..whole].chunks_exact(STEREO_FRAME) {
+        for frame in pending[..whole].as_chunks::<STEREO_FRAME>().0 {
             let pcm: Vec<u8> = if think {
                 // The microphone only, as the saved Think out loud recording.
-                frame.chunks_exact(4).flat_map(|s| [s[0], s[1]]).collect()
+                frame
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|s| [s[0], s[1]])
+                    .collect()
             } else {
                 frame.to_vec()
             };
@@ -1649,7 +1675,7 @@ async fn feed_native(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vx_core::{AudioCapturer, CaptureConfig};
+    use vx_core::CaptureConfig;
 
     fn hello(id: Uuid, mode: LiveMode) -> Hello {
         Hello {
@@ -1680,7 +1706,10 @@ mod tests {
         let root = std::env::temp_dir().join(format!("vx-live-{}", Uuid::new_v4()));
         let hub = LiveHub::new(&root);
         let id = Uuid::new_v4();
-        let s = hub.open(&hello(id, LiveMode::Meeting), owner()).await.unwrap();
+        let s = hub
+            .open(&hello(id, LiveMode::Meeting), owner())
+            .await
+            .unwrap();
         assert_eq!(s.meta().title, "Standup", "control characters are dropped");
         assert_eq!(frame_bytes(LiveMode::Meeting), 6400);
 
@@ -1720,9 +1749,16 @@ mod tests {
         assert!(bytes[..6400].iter().all(|b| *b == 1) && bytes[6400..].iter().all(|b| *b == 2));
 
         // Opening the same id again (extension reconnect) continues where the disk is.
-        let again = hub.open(&hello(id, LiveMode::Meeting), owner()).await.unwrap();
+        let again = hub
+            .open(&hello(id, LiveMode::Meeting), owner())
+            .await
+            .unwrap();
         assert_eq!(again.frames(), 2);
-        assert!(hub.open(&hello(id, LiveMode::Dictation), owner()).await.is_err());
+        assert!(
+            hub.open(&hello(id, LiveMode::Dictation), owner())
+                .await
+                .is_err()
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1732,7 +1768,10 @@ mod tests {
         let id = Uuid::new_v4();
         {
             let hub = LiveHub::new(&root);
-            let s = hub.open(&hello(id, LiveMode::Dictation), owner()).await.unwrap();
+            let s = hub
+                .open(&hello(id, LiveMode::Dictation), owner())
+                .await
+                .unwrap();
             for seq in 0..3 {
                 s.write_frame(seq, &frame(LiveMode::Dictation, seq as u8))
                     .await
@@ -1859,7 +1898,11 @@ mod tests {
     async fn a_think_session_is_saved_mono_and_queued_for_the_prerecorded_pass() {
         let (state, root) = crate::test_support::test_state();
         let id = Uuid::new_v4();
-        let s = state.live.open(&hello(id, LiveMode::Think), owner()).await.unwrap();
+        let s = state
+            .live
+            .open(&hello(id, LiveMode::Think), owner())
+            .await
+            .unwrap();
         assert_eq!(frame_bytes(LiveMode::Think), 3200, "one channel");
         for seq in 0..10 {
             s.write_frame(seq, &frame(LiveMode::Think, 0))
@@ -1938,23 +1981,50 @@ mod tests {
             .unwrap();
         s.stitcher.lock().unwrap().begin_connection(0.0);
         let mut finals = tempfile_in(&root);
-        handle_deepgram_text(&s, &mut finals, "Chris", &dg_result(0, 0.0, false, &[("Good", 0.1, 0)]));
+        handle_deepgram_text(
+            &s,
+            &mut finals,
+            "Chris",
+            &dg_result(0, 0.0, false, &[("Good", 0.1, 0)]),
+        );
         // A viewer that opens mid-sentence sees the interim words.
         let snap = s.summary("Chris");
         assert_eq!(snap["final_seq"], 0);
         assert_eq!(snap["interim"]["0"][0]["text"], "Good");
         assert_eq!(snap["interim"]["0"][0]["label"], "Chris");
-        handle_deepgram_text(&s, &mut finals, "Chris", &dg_result(0, 0.0, true, &[("Good", 0.1, 0), ("morning.", 0.5, 0)]));
-        handle_deepgram_text(&s, &mut finals, "Chris", &dg_result(1, 0.0, true, &[("Hello.", 0.2, 1)]));
+        handle_deepgram_text(
+            &s,
+            &mut finals,
+            "Chris",
+            &dg_result(0, 0.0, true, &[("Good", 0.1, 0), ("morning.", 0.5, 0)]),
+        );
+        handle_deepgram_text(
+            &s,
+            &mut finals,
+            "Chris",
+            &dg_result(1, 0.0, true, &[("Hello.", 0.2, 1)]),
+        );
         let snap = s.summary("Chris");
         assert_eq!(snap["final_seq"], 2);
-        assert!(snap["interim"].as_object().unwrap().is_empty(), "a final clears its channel's interim");
-        let labels: Vec<_> = snap["finals"].as_array().unwrap().iter().map(|p| p["label"].as_str().unwrap().to_owned()).collect();
+        assert!(
+            snap["interim"].as_object().unwrap().is_empty(),
+            "a final clears its channel's interim"
+        );
+        let labels: Vec<_> = snap["finals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["label"].as_str().unwrap().to_owned())
+            .collect();
         assert_eq!(labels, ["Chris", "Remote 2"]);
         let mut seen = Vec::new();
         while let Ok(text) = feed.try_recv() {
             let v: serde_json::Value = serde_json::from_str(&text).unwrap();
-            assert_eq!(v["session_id"], json!(s.id), "every feed event names its session");
+            assert_eq!(
+                v["session_id"],
+                json!(s.id),
+                "every feed event names its session"
+            );
             if v["type"] == "transcript" {
                 seen.push((v["final"].as_bool().unwrap(), v["seq"].as_u64().unwrap()));
             }
@@ -1979,26 +2049,50 @@ mod tests {
             client: Some("Pixel".into()),
         };
         let s = state.live.open(&h, phone()).await.unwrap();
-        assert!(state.live.open(&h, owner()).await.is_err(), "the owner's extension cannot take a phone's session");
+        assert!(
+            state.live.open(&h, owner()).await.is_err(),
+            "the owner's extension cannot take a phone's session"
+        );
         let other = Opener {
             origin: Some("device:2".into()),
             client: None,
         };
-        assert!(state.live.open(&h, other).await.is_err(), "nor can another phone");
+        assert!(
+            state.live.open(&h, other).await.is_err(),
+            "nor can another phone"
+        );
         let mut plain = hello(id, LiveMode::Dictation);
         plain.mirror = false;
-        assert!(state.live.open(&plain, phone()).await.is_err(), "a live-words session stays one");
+        assert!(
+            state.live.open(&plain, phone()).await.is_err(),
+            "a live-words session stays one"
+        );
         for seq in 0..5 {
-            s.write_frame(seq, &frame(LiveMode::Dictation, 1)).await.unwrap();
+            s.write_frame(seq, &frame(LiveMode::Dictation, 1))
+                .await
+                .unwrap();
         }
         let mut feed = state.live.subscribe();
         finalize(&state, &s, true).await.unwrap();
-        assert!(state.db.get_meeting(id).unwrap().is_none(), "no meeting of its own");
-        assert!(!state.paths.recordings_dir.join(format!("{id}.flac")).exists(), "no FLAC");
+        assert!(
+            state.db.get_meeting(id).unwrap().is_none(),
+            "no meeting of its own"
+        );
+        assert!(
+            !state
+                .paths
+                .recordings_dir
+                .join(format!("{id}.flac"))
+                .exists(),
+            "no FLAC"
+        );
         assert!(!s.dir.exists(), "its folder is gone");
         assert_eq!(s.meta().status, LiveStatus::Finalized);
         let ended: serde_json::Value = serde_json::from_str(&feed.try_recv().unwrap()).unwrap();
-        assert_eq!((ended["type"].as_str(), ended["mirror"].as_bool()), (Some("finalized"), Some(true)));
+        assert_eq!(
+            (ended["type"].as_str(), ended["mirror"].as_bool()),
+            (Some("finalized"), Some(true))
+        );
         assert!(state.live.list().iter().all(|m| m.id != id));
         let _ = std::fs::remove_dir_all(root);
     }
@@ -2023,15 +2117,28 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let mode = if think { LiveMode::Think } else { LiveMode::Meeting };
+            let mode = if think {
+                LiveMode::Think
+            } else {
+                LiveMode::Meeting
+            };
             let mut h = hello(Uuid::new_v4(), mode);
             h.mirror = true;
             let s = state
                 .live
-                .open(&h, Opener { origin: Some("desktop".into()), client: None })
+                .open(
+                    &h,
+                    Opener {
+                        origin: Some("desktop".into()),
+                        client: None,
+                    },
+                )
                 .await
                 .unwrap();
-            let raw = state.paths.recordings_dir.join(format!(".{capture_id}.pcm.partial"));
+            let raw = state
+                .paths
+                .recordings_dir
+                .join(format!(".{capture_id}.pcm.partial"));
             // 2.5 frames of stereo: left = 100, right = -7.
             let stereo: Vec<u8> = (0..SAMPLES_PER_FRAME * 5 / 2)
                 .flat_map(|_| [100i16.to_le_bytes(), (-7i16).to_le_bytes()].concat())
@@ -2052,16 +2159,29 @@ mod tests {
             let mut f = std::fs::OpenOptions::new().append(true).open(&raw).unwrap();
             std::io::Write::write_all(&mut f, &stereo[..SAMPLES_PER_FRAME * 2]).unwrap();
             let _ = state.capturer.stop(capture_id).await;
-            tokio::time::timeout(Duration::from_secs(5), feeder).await.unwrap().unwrap().unwrap();
+            tokio::time::timeout(Duration::from_secs(5), feeder)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
             assert_eq!(s.frames(), 3, "every whole frame, including the last ticks");
             s.sync().await.unwrap();
             let pcm = std::fs::read(s.dir.join("audio.pcm")).unwrap();
-            let samples: Vec<i16> = pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+            let samples: Vec<i16> = pcm
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| i16::from_le_bytes(*b))
+                .collect();
             if think {
                 assert_eq!(samples.len(), 3 * SAMPLES_PER_FRAME, "the microphone only");
                 assert!(samples.iter().all(|v| *v == 100));
             } else {
-                assert_eq!(samples.len(), 3 * SAMPLES_PER_FRAME * 2, "microphone and speakers");
+                assert_eq!(
+                    samples.len(),
+                    3 * SAMPLES_PER_FRAME * 2,
+                    "microphone and speakers"
+                );
                 assert_eq!(&samples[..4], &[100, -7, 100, -7]);
             }
         }
