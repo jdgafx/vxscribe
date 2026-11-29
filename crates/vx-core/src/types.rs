@@ -17,6 +17,10 @@ pub enum AudioFormat {
     /// AAC in an MP4 container, as recorded by Android `MediaRecorder` (upload-only: sent to
     /// STT as-is, never produced by our encoders).
     M4a,
+    /// Opus in WebM, as recorded by a browser's `MediaRecorder` (the phone web app; upload-only:
+    /// sent to STT as-is, never produced by our encoders).
+    #[serde(rename = "webm")]
+    WebM,
 }
 
 impl AudioFormat {
@@ -26,6 +30,7 @@ impl AudioFormat {
             Self::Wav => "wav",
             Self::OggOpus => "ogg",
             Self::M4a => "m4a",
+            Self::WebM => "webm",
         }
     }
 
@@ -35,6 +40,7 @@ impl AudioFormat {
             Self::Wav => "audio/wav",
             Self::OggOpus => "audio/ogg",
             Self::M4a => "audio/mp4",
+            Self::WebM => "audio/webm",
         }
     }
 }
@@ -89,6 +95,10 @@ pub struct CaptureConfig {
     pub monitor_source_override: Option<String>,
     /// Enable automatic speakerphone bleed / mono auto-detection.
     pub auto_detect_speakerphone: bool,
+    /// Keep only the microphone ("Think out loud"): the file is mono, the speaker monitor is
+    /// dropped at encode so music or a video playing is never transcribed.
+    #[serde(default)]
+    pub mic_only: bool,
 }
 
 /// Completed local audio capture artifact returned when recording stops.

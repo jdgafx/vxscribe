@@ -153,7 +153,7 @@ async function start({ mode, streamId, tab }) {
   const session = {
     id: crypto.randomUUID(),
     mode,
-    title: tab?.title || (mode === 'meeting' ? 'Browser tab' : 'Dictation'),
+    title: tab?.title || ({ meeting: 'Browser tab', think: 'Think out loud' }[mode] ?? 'Dictation'),
     url: tab?.url || null,
     tabId: tab?.id ?? null,
     startedAt: new Date().toISOString(),

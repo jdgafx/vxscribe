@@ -4,19 +4,19 @@
 // stripped from the address bar.
 const android = window.VxAndroid;
 const OWNER_KEY = "vx-owner-token";
-const store = {
+const tokenStore = {
   get: () => { try { return localStorage.getItem(OWNER_KEY); } catch { return null; } },
   set: (v) => { try { localStorage.setItem(OWNER_KEY, v); } catch {} },
 };
 const hashParams = new URLSearchParams(location.hash.slice(1));
 const fromHash = hashParams.get("token");
 if (fromHash) {
-  store.set(fromHash);
+  tokenStore.set(fromHash);
   hashParams.delete("token");
   const rest = hashParams.toString();
   history.replaceState(null, "", location.pathname + location.search + (rest ? `#${rest}` : ""));
 }
-const token = android?.token?.() || fromHash || store.get();
+const token = android?.token?.() || fromHash || tokenStore.get();
 const $ = (id) => document.getElementById(id);
 
 function el(tag, props = {}, ...children) {
@@ -39,9 +39,27 @@ async function api(path, options = {}) {
   if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { status: res.status });
   return data;
 }
+window.vxApi = api;
+
+// Away from the desktop (a phone, or any browser on another computer): the library and the
+// meetings last seen are kept on the device, so they can be read with the desktop unreachable.
+const store = window.VxStore;
+async function apiCached(path) {
+  try {
+    const data = await api(path);
+    store?.cachePut(path, data).catch(() => {});
+    return { data, offline: null };
+  } catch (err) {
+    const hit = err.status ? null : await store?.cacheGet(path).catch(() => null);
+    if (!hit) throw err;
+    return { data: hit.value, offline: hit.at };
+  }
+}
+const offlineNote = (at) => `Offline: showing the copy saved on this device at ${new Date(at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}.`;
 
 function setRecording(active) {
   $("btn-record").disabled = active;
+  $("btn-think").disabled = active;
   $("btn-stop").disabled = !active;
 }
 
@@ -51,8 +69,11 @@ async function loadHealth() {
     const data = await api("/api/health");
     badge.textContent = (data.stt_key_ready ?? data.deepgram_key_ready) ? "Ready" : "Set up a speech-to-text key";
     setRecording(data.recording_active);
+    if (data.caller === "device") deviceMode();
   } catch (err) {
-    if (android || !onLoopback) badge.textContent = token ? `Offline · ${err.message}` : "Not paired · scan the desktop QR in the app";
+    if (android || !onLoopback) badge.textContent = token
+      ? (err.status ? `Desktop refused · ${err.message}` : "Offline · recordings wait on this device")
+      : "Not paired · scan the pairing QR from the desktop";
     else if (err.status === 401) badge.textContent = "Locked · open VXScribe from its tray icon or run `vxscribe open`";
     else badge.textContent = `Offline · ${err.message}`;
   }
@@ -61,7 +82,10 @@ async function loadHealth() {
 async function loadMeetings() {
   const list = $("meetings-list");
   try {
-    const items = await api("/api/meetings");
+    const { data: items, offline } = await apiCached("/api/meetings");
+    const status = $("library-status");
+    if (offline) status.textContent = offlineNote(offline);
+    else if (status.textContent.startsWith("Offline:")) status.textContent = "";
     // textContent only: titles come from filenames, calendars and LLMs (untrusted).
     list.replaceChildren(
       ...(items.length
@@ -89,13 +113,15 @@ async function loadMeetings() {
   }
 }
 
-async function recordAction(path) {
+async function recordAction(path, init = {}) {
   const status = $("recorder-status");
   status.textContent = "…";
   $("mic-warning").hidden = true;
   try {
-    const data = await api(path, { method: "POST" });
-    status.textContent = data.session_id ? `Recording ${data.session_id}` : `Saved: ${data.title}`;
+    const data = await api(path, { method: "POST", ...init });
+    status.textContent = data.session_id
+      ? `${data.kind === "think" ? "Thinking out loud (microphone only)" : "Recording"} · ${data.session_id}`
+      : `Saved: ${data.title}. ${(data.source || "").includes("think") ? "The write-up follows the transcript." : ""}`;
   } catch (err) {
     status.textContent = err.message;
   }
@@ -118,6 +144,9 @@ function connectMeters() {
 }
 
 $("btn-record").addEventListener("click", () => recordAction("/api/record/start"));
+// Think out loud on the desktop: the microphone only (no speaker audio), written up when it stops.
+$("btn-think").addEventListener("click", () =>
+  recordAction("/api/record/start", { headers: { "content-type": "application/json" }, body: JSON.stringify({ kind: "think" }) }));
 $("btn-stop").addEventListener("click", () => recordAction("/api/record/stop"));
 
 $("btn-pair-qr").addEventListener("click", async () => {
@@ -126,6 +155,11 @@ $("btn-pair-qr").addEventListener("click", async () => {
     const data = await api("/api/pairing/qr", { method: "POST" });
     // qr_svg is generated server-side by the qrcode crate from our own pairing URI.
     box.innerHTML = data.qr_svg;
+    const link = $("qr-link");
+    link.hidden = !data.web_url;
+    link.textContent = data.web_url
+      ? "Scan with the phone camera: it opens VXScribe in Chrome, signed in as this phone. Then use Chrome's menu › Install app (or Add to Home screen)."
+      : "";
   } catch (err) {
     box.textContent = err.message;
   }
@@ -299,6 +333,99 @@ if (android) {
   $("btn-phone-stop").addEventListener("click", () => android.stopRecording());
 }
 
+// ---------- Record here (phone web app / any browser away from the desktop) ----------
+
+const recorder = window.VxRecorder;
+let isDevice = false;
+// A paired phone (or another computer) gets the same library, meeting pages and exports, and
+// records with its own microphone. Settings, sign-ins and pairing stay on the desktop, where
+// the keys and Google tokens live.
+function deviceMode() {
+  if (isDevice || android) return;
+  isDevice = true;
+  try { localStorage.setItem("vx-device-mode", "1"); } catch {}
+  for (const id of ["pairing-panel", "accounts-panel", "providers-panel", "recorder-panel", "readiness-panel"]) $(id).hidden = true;
+  $("owner-nav").hidden = true;
+  $("here-panel").hidden = false;
+  renderHere();
+}
+
+const STATE_TEXT = { recording: "Recording", queued: "Waiting to upload", done: "Uploaded", failed: "Not uploaded" };
+const sizeText = (b) => (b > 1e6 ? `${(b / 1e6).toFixed(1)} MB` : `${Math.round((b || 0) / 1e3)} kB`);
+
+async function renderHere() {
+  if (!recorder || $("here-panel").hidden) return;
+  const active = recorder.active();
+  $("btn-here-record").hidden = !!active;
+  $("btn-here-think").hidden = !!active;
+  $("btn-here-stop").hidden = !active;
+  const live = $("here-live");
+  live.hidden = !active;
+  if (active) live.textContent = `${active.kind === "think" ? "Thinking out loud" : "Recording"} · ${clock(active.seconds)} · saved on this device as it goes`;
+  if (!recorder.supported()) {
+    $("here-status").textContent = window.isSecureContext
+      ? "This browser cannot record audio."
+      : "Recording needs this app's https:// address (browsers allow the microphone only there).";
+  }
+  const recs = await recorder.list().catch(() => []);
+  $("here-list").replaceChildren(...(recs.length
+    ? recs.slice(0, 30).map((r) => {
+        const li = document.createElement("li");
+        li.dataset.state = r.state;
+        li.dataset.id = r.id;
+        const text = el("span", { class: "grow" });
+        const name = r.state === "done" && r.meetingId ? el("a", { href: `#meeting=${encodeURIComponent(r.meetingId)}`, class: "meeting-link" }, r.title) : el("strong", {}, r.title);
+        text.append(name, ` · ${r.kind === "think" ? "Think out loud · " : r.shared ? "Shared · " : ""}${STATE_TEXT[r.state] || r.state}${r.state !== "done" ? ` · ${sizeText(r.bytes)}` : ""}`);
+        if (r.note) text.append(el("br"), el("span", { class: "muted small" }, r.note));
+        if (r.error && r.state !== "done") text.append(el("br"), el("span", { class: "muted small" }, r.error));
+        li.append(text);
+        if (r.state === "queued" || r.state === "failed") {
+          li.append(el("button", { class: "btn", type: "button", onclick: () => recorder.retry(r.id).then(renderHere) }, "Upload now"));
+          li.append(el("button", { class: "btn", type: "button", onclick: () => recorder.download(r.id) }, "Save file"));
+        }
+        if (r.state === "done" || r.state === "failed") {
+          li.append(el("button", { class: "btn ghost", type: "button", onclick: () => recorder.remove(r.id).then(renderHere) }, "Remove"));
+        }
+        return li;
+      })
+    : [row("Nothing recorded on this device yet.", "muted")]));
+}
+
+async function startHere(kind) {
+  $("here-status").textContent = "";
+  try {
+    await recorder.start(kind);
+  } catch (err) {
+    $("here-status").textContent = err.name === "NotAllowedError"
+      ? "The microphone is blocked for this app. Allow it in the browser's site settings (the lock icon), then try again."
+      : err.message;
+  }
+  renderHere();
+}
+
+if (recorder) {
+  $("btn-here-record").addEventListener("click", () => startHere("record"));
+  $("btn-here-think").addEventListener("click", () => startHere("think"));
+  $("btn-here-stop").addEventListener("click", async () => {
+    $("here-status").textContent = "Saving…";
+    const rec = await recorder.stop().catch((err) => ($("here-status").textContent = err.message, null));
+    if (rec) $("here-status").textContent = `Saved on this device: ${rec.title}. It uploads to the desktop when it can be reached.`;
+    renderHere();
+  });
+  recorder.onChange(() => { renderHere(); loadMeetings(); });
+  setInterval(() => recorder.active() && renderHere(), 1000);
+  const shared = new URLSearchParams(location.search).get("shared");
+  if (shared) {
+    $("here-status").textContent = `${shared} shared file${shared === "1" ? "" : "s"} added; uploading when the desktop can be reached.`;
+    history.replaceState(null, "", location.pathname + location.hash);
+  }
+}
+// Away from the desktop (or remembered from last time, for opening offline): device mode now.
+if (!android && (!onLoopback || (() => { try { return localStorage.getItem("vx-device-mode") === "1"; } catch { return false; } })())) {
+  deviceMode();
+}
+if (recorder && !android) recorder.recover().then(() => recorder.sync());
+
 // ---------- Meeting page (#meeting=<id>) ----------
 
 const STATUS_TEXT = {
@@ -333,14 +460,16 @@ function renderNotes(md) {
     if (bullet) {
       if (!list) out.push((list = document.createElement("ul")));
       const li = document.createElement("li");
-      li.textContent = bullet[1].replace(/\*\*/g, "");
+      // "- [ ] task" (to-dos, coding tasks) reads as a checkbox.
+      li.textContent = bullet[1].replace(/^\[ \]\s*/, "☐ ").replace(/^\[x\]\s*/i, "☑ ").replace(/\*\*/g, "");
       list.append(li);
       continue;
     }
     list = null;
     if (!line) continue;
     const node = document.createElement(heading ? (heading[1].length <= 2 ? "h3" : "h4") : "p");
-    node.textContent = (heading ? heading[2] : line).replace(/\*\*/g, "");
+    if (line === "---") continue;
+    node.textContent = (heading ? heading[2] : line.replace(/^>\s*/, "")).replace(/\*\*/g, "").replace(/^_(.*)_$/, "$1");
     out.push(node);
   }
   box.replaceChildren(...out);
@@ -360,8 +489,9 @@ async function showMeeting(id) {
   for (const v of ["view-home", "view-settings"]) $(v).hidden = true;
   $("view-meeting").hidden = false;
   let m;
+  let offline = null;
   try {
-    m = await api(`/api/meetings/${encodeURIComponent(id)}`);
+    ({ data: m, offline } = await apiCached(`/api/meetings/${encodeURIComponent(id)}`));
   } catch (err) {
     $("meeting-title").textContent = `Unable to load this meeting: ${err.message}`;
     return;
@@ -388,13 +518,21 @@ async function showMeeting(id) {
     dd.textContent = v;
     return [dt, dd];
   }));
-  $("meeting-error").hidden = !m.error_message;
-  $("meeting-error").textContent = m.error_message || "";
+  const problem = offline ? offlineNote(offline) : m.error_message;
+  $("meeting-error").hidden = !problem;
+  $("meeting-error").textContent = problem || "";
+  for (const f of ["md", "txt"]) {
+    $(`meeting-export-${f}`).dataset.id = m.id;
+    $(`meeting-export-${f}`).hidden = !m.transcript_json;
+  }
+  $("meeting-export-summary").hidden = !m.summary_md;
+  $("meeting-export-summary").dataset.id = m.id;
   const drive = $("meeting-drive");
   drive.hidden = !m.drive_folder_url?.startsWith("https://");
   if (!drive.hidden) drive.href = m.drive_folder_url;
-  $("meeting-retry").hidden = android || halfDeleted(m) || !(m.status === "failed" || localOnly(m));
-  $("meeting-retry").textContent = localOnly(m) ? "Upload to Drive" : "Retry";
+  const noWriteUp = m.status === "completed" && (m.summary_md || "").includes("## No write-up");
+  $("meeting-retry").hidden = android || halfDeleted(m) || !(m.status === "failed" || localOnly(m) || noWriteUp);
+  $("meeting-retry").textContent = noWriteUp ? "Write it up now" : localOnly(m) ? "Upload to Drive" : "Retry";
   $("meeting-retry").dataset.id = m.id;
   // The 5 s refresh re-renders this page; an open confirmation for the same meeting stays open.
   const del = $("meeting-delete");
@@ -428,7 +566,7 @@ async function showMeeting(id) {
         return li;
       })
     : [row("No transcript yet.", "muted")]));
-  if (!["completed", "failed", "no_speech"].includes(m.status)) meetingTimer = setTimeout(() => route(), 5000);
+  if (offline || !["completed", "failed", "no_speech"].includes(m.status)) meetingTimer = setTimeout(() => route(), offline ? 15000 : 5000);
 }
 
 $("meeting-retry").addEventListener("click", async (event) => {
@@ -444,6 +582,45 @@ $("meeting-retry").addEventListener("click", async (event) => {
   } finally {
     btn.disabled = false;
   }
+});
+
+// Export: the daemon's own formatted transcript (the same bytes as 02_Transcript.md), saved as a
+// file. Kept on the device once fetched, so it can be saved again offline.
+function saveFile(name, text, type) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([text], { type }));
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+const fileStem = (m) => `${(m.title || "Recording").replace(/[\\/:*?"<>|]+/g, "-").slice(0, 80)} ${new Date(m.started_at).toISOString().slice(0, 10)}`;
+
+async function exportTranscript(id, format) {
+  const status = $("meeting-retry-status");
+  const key = `/api/meetings/${encodeURIComponent(id)}/transcript?format=${format}`;
+  const { data: m } = await apiCached(`/api/meetings/${encodeURIComponent(id)}`);
+  let text;
+  try {
+    const res = await fetch(key, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+    if (!res.ok) throw Object.assign(new Error((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`), { status: res.status });
+    text = await res.text();
+    store?.cachePut(key, text).catch(() => {});
+  } catch (err) {
+    const hit = err.status ? null : await store?.cacheGet(key).catch(() => null);
+    if (!hit) return (status.textContent = `Export failed: ${err.message}`);
+    text = hit.value;
+  }
+  saveFile(`${fileStem(m)}.${format}`, text, format === "md" ? "text/markdown" : "text/plain");
+  status.textContent = `Saved ${fileStem(m)}.${format}`;
+}
+$("meeting-export-md").addEventListener("click", (e) => exportTranscript(e.currentTarget.dataset.id, "md"));
+$("meeting-export-txt").addEventListener("click", (e) => exportTranscript(e.currentTarget.dataset.id, "txt"));
+$("meeting-export-summary").addEventListener("click", async (e) => {
+  const { data: m } = await apiCached(`/api/meetings/${encodeURIComponent(e.currentTarget.dataset.id)}`);
+  saveFile(`${fileStem(m)} summary.md`, m.summary_md || "", "text/markdown");
+  $("meeting-retry-status").textContent = `Saved ${fileStem(m)} summary.md`;
 });
 
 function closeDeleteConfirm() {
@@ -524,7 +701,7 @@ if ("serviceWorker" in navigator) {
 loadHealth();
 loadMeetings();
 route();
-if (!android) {
+if (!android && !isDevice) {
   loadAccounts();
   setInterval(loadAccounts, 5000);
 }

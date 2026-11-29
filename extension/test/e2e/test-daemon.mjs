@@ -34,8 +34,9 @@ export function portOpen(port) {
 }
 
 export class TestDaemon {
-  /** `noKey`: the daemon finds no Deepgram key (env var removed, HOME without shell profiles). */
-  constructor({ bin, work, port, noKey = false }) {
+  /** `noKey`: the daemon finds no Deepgram key (env var removed, HOME without shell profiles).
+   *  `llm`: the notes model as `{ vendor, model }` (default: a provider with no key). */
+  constructor({ bin, work, port, noKey = false, llm = null }) {
     this.bin = bin;
     this.work = work;
     this.port = port;
@@ -64,8 +65,8 @@ export class TestDaemon {
           default_stt_model: 'nova-3',
           default_tts_vendor: 'deepgram',
           default_tts_model: 'aura-2-thalia-en',
-          default_llm_vendor: 'anthropic',
-          default_llm_model: 'claude-sonnet-4-5',
+          default_llm_vendor: llm?.vendor || 'anthropic',
+          default_llm_model: llm?.model || 'claude-sonnet-4-5',
           default_audio_format: 'flac',
           sample_rate: 16000,
           auto_detect_meetings: false,

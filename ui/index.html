@@ -6,6 +6,7 @@
     <meta name="theme-color" content="#0f172a" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/icon-192.png" />
     <link rel="stylesheet" href="/styles.css" />
     <title>Universal VXScribe</title>
   </head>
@@ -34,6 +35,7 @@
         <p class="muted">Zero-bot capture (L=Mic, R=Speaker Monitor). Compatible with audio-guard.</p>
         <div class="controls">
           <button id="btn-record" class="btn primary">Start Recording</button>
+          <button id="btn-think" class="btn" title="Microphone only, as long as you like. Saved with the full transcript and an organized write-up: ideas, decisions, to-dos, coding tasks.">Think out loud</button>
           <button id="btn-stop" class="btn danger" disabled>Stop</button>
         </div>
         <div class="meters">
@@ -42,6 +44,20 @@
         </div>
         <p id="mic-warning" class="pill warn" role="alert" hidden>Your mic is picking up speech quietly. VXScribe boosts the mic channel in the saved recording; for the best transcript you can also raise the mic input level in your sound settings.</p>
         <p id="recorder-status" class="muted" role="status"></p>
+      </section>
+
+      <section class="card" id="here-panel" hidden>
+        <h2>Record Here</h2>
+        <p class="muted">Records with this device's microphone and keeps every second on it, so nothing is lost offline or if the app closes. Recordings upload to your VXScribe desktop when it can be reached, then get the transcript and summary (Think out loud: an organized write-up) in the library below and in Drive.</p>
+        <div class="controls">
+          <button id="btn-here-record" class="btn primary">Record</button>
+          <button id="btn-here-think" class="btn">Think out loud</button>
+          <button id="btn-here-stop" class="btn danger" hidden>Stop &amp; save</button>
+        </div>
+        <p id="here-live" class="recbar" role="status" hidden></p>
+        <p id="here-status" class="muted" role="status"></p>
+        <h3 class="small-heading">On this device</h3>
+        <ul id="here-list" class="list"></ul>
       </section>
 
       <section class="card" id="phone-panel" hidden>
@@ -78,13 +94,14 @@
           <a class="btn" href="/download/vxscribe.apk">Download APK</a>
         </div>
         <div id="qr-container" aria-live="polite"></div>
+        <p id="qr-link" class="muted small" hidden></p>
       </section>
 
       <section class="card" id="meetings-panel">
         <h2>Meeting Library</h2>
         <div class="controls">
           <button type="button" id="btn-import" class="btn">Import a file</button>
-          <input type="file" id="import-file" accept=".flac,.wav,.ogg,.opus,.m4a,.mp4" aria-label="Audio or video file to import" hidden />
+          <input type="file" id="import-file" accept=".flac,.wav,.ogg,.opus,.m4a,.mp4,.webm" aria-label="Audio or video file to import" hidden />
           <span id="import-status" class="muted" role="status"></span>
         </div>
         <p id="library-status" class="muted" role="status"></p>
@@ -122,6 +139,9 @@
         <p id="meeting-error" class="pill bad" hidden></p>
         <div class="controls">
           <a id="meeting-drive" class="btn" target="_blank" rel="noopener" hidden>Open in Drive</a>
+          <button type="button" id="meeting-export-md" class="btn" title="Save the transcript as Markdown">Transcript .md</button>
+          <button type="button" id="meeting-export-txt" class="btn" title="Save the transcript as text">Transcript .txt</button>
+          <button type="button" id="meeting-export-summary" class="btn" title="Save the summary / write-up as Markdown" hidden>Summary .md</button>
           <button type="button" id="meeting-retry" class="btn primary" hidden>Retry</button>
           <span id="meeting-retry-status" class="muted" role="status"></span>
           <button type="button" id="meeting-delete" class="btn" aria-expanded="false" aria-controls="meeting-delete-confirm" hidden>Delete meeting…</button>
@@ -165,6 +185,8 @@
         <button type="button" class="btn primary" id="wizard-next">Next</button>
       </div>
     </dialog>
+    <script src="/phone-store.js" defer></script>
+    <script src="/recorder.js" defer></script>
     <script src="/app.js" defer></script>
     <script src="/settings.js" defer></script>
   </body>

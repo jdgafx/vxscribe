@@ -535,7 +535,8 @@ fn capture_worker_inner(
         monitor_source: source_names[1].clone(),
     };
     let scan = scan_raw_capture(raw_path)?;
-    if config.auto_detect_speakerphone && scan.right_silent {
+    if config.mic_only || (config.auto_detect_speakerphone && scan.right_silent) {
+        // Mono keeps the left (microphone) channel only.
         summary.layout = ChannelLayout::MonoSpeakerphone;
     }
     finalize_raw_capture(
@@ -1033,6 +1034,7 @@ pub fn recover_partial_capture(
     session_id: Uuid,
     format: AudioFormat,
     auto_detect_speakerphone: bool,
+    mic_only: bool,
 ) -> VxResult<Option<CaptureArtifact>> {
     let raw_path = staged_raw_path(output_dir, session_id);
     let Ok(meta) = fs::metadata(&raw_path) else {
@@ -1050,7 +1052,7 @@ pub fn recover_partial_capture(
         .set_len(frames * 4)?;
     let audio_path = output_dir.join(format!("{session_id}.{}", format.extension()));
     let scan = scan_raw_capture(&raw_path)?;
-    let layout = if auto_detect_speakerphone && scan.right_silent {
+    let layout = if mic_only || (auto_detect_speakerphone && scan.right_silent) {
         ChannelLayout::MonoSpeakerphone
     } else {
         ChannelLayout::StereoMicLeftMonitorRight
@@ -1187,6 +1189,7 @@ mod tests {
             mic_source_override: None,
             monitor_source_override: None,
             auto_detect_speakerphone: true,
+            mic_only: false,
         }
     }
 
@@ -1560,7 +1563,7 @@ mod tests {
         let staged_frames = fs::metadata(&raw).unwrap().len() / 4;
 
         assert_eq!(staged_capture_sessions(&dir), vec![session]);
-        let artifact = recover_partial_capture(&dir, session, AudioFormat::Wav, true)
+        let artifact = recover_partial_capture(&dir, session, AudioFormat::Wav, true, false)
             .unwrap()
             .expect("staged capture recovered");
         assert_eq!(artifact.layout, ChannelLayout::StereoMicLeftMonitorRight);
@@ -1573,7 +1576,7 @@ mod tests {
         assert!(!raw.exists());
         assert!(staged_capture_sessions(&dir).is_empty());
         assert!(
-            recover_partial_capture(&dir, session, AudioFormat::Wav, true)
+            recover_partial_capture(&dir, session, AudioFormat::Wav, true, false)
                 .unwrap()
                 .is_none()
         );
@@ -1605,7 +1608,7 @@ mod tests {
         damaged[mid] ^= 0x10;
         fs::write(&flac, &damaged).unwrap();
 
-        let artifact = recover_partial_capture(&dir, session, AudioFormat::Flac, true)
+        let artifact = recover_partial_capture(&dir, session, AudioFormat::Flac, true, false)
             .unwrap()
             .expect("staged capture recovered");
         assert!(

@@ -34,6 +34,16 @@ impl VxTray {
         });
     }
 
+    /// One click: start a microphone-only "Think out loud" session (Stop Recording ends it).
+    fn start_think(&mut self) {
+        let state = self.state.clone();
+        self.runtime.spawn(async move {
+            if let Err(err) = recording::start_think_out_loud(&state).await {
+                tracing::warn!(error = %err, "tray think-out-loud start failed");
+            }
+        });
+    }
+
     // shortcut: shells out to xdg-open (desktop launcher, not a media tool); swap for the
     // org.freedesktop.portal.OpenURI D-Bus call if zbus becomes a direct dependency.
     fn open_dashboard(&mut self) {
@@ -88,7 +98,7 @@ impl ksni::Tray for VxTray {
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::*;
-        vec![
+        let mut items: Vec<ksni::MenuItem<Self>> = vec![
             StandardItem {
                 label: if self.recording {
                     "Stop Recording".into()
@@ -104,6 +114,19 @@ impl ksni::Tray for VxTray {
                 ..Default::default()
             }
             .into(),
+        ];
+        if !self.recording {
+            items.push(
+                StandardItem {
+                    label: "Think Out Loud (mic only)".into(),
+                    icon_name: "audio-input-microphone".into(),
+                    activate: Box::new(|tray: &mut Self| tray.start_think()),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        items.extend([
             StandardItem {
                 label: "Open VXScribe Dashboard".into(),
                 activate: Box::new(|tray: &mut Self| tray.open_dashboard()),
@@ -123,7 +146,8 @@ impl ksni::Tray for VxTray {
                 ..Default::default()
             }
             .into(),
-        ]
+        ]);
+        items
     }
 }
 

@@ -347,6 +347,7 @@ impl LiveHub {
             .unwrap_or_else(|| match hello.mode {
                 LiveMode::Meeting => "Browser meeting".to_owned(),
                 LiveMode::Dictation => "Dictation".to_owned(),
+                LiveMode::Think => "Think out loud".to_owned(),
             });
         let meta = LiveMeta {
             id: hello.session_id,
@@ -447,8 +448,9 @@ fn ensure_worker(state: &Arc<AppState>, session: &Arc<LiveSession>) {
     if session.worker_started.swap(true, Ordering::SeqCst) {
         return;
     }
-    // Meetings only: dictation sessions belong to the dictation path and keep their own lifetime.
-    if session.mode == LiveMode::Meeting {
+    // Meetings and think-out-loud sessions: dictation belongs to the dictation path and keeps
+    // its own lifetime.
+    if session.mode != LiveMode::Dictation {
         tokio::spawn(finish_if_abandoned(session.clone(), abandoned_after()));
     }
     let (state, session) = (state.clone(), session.clone());
@@ -777,6 +779,8 @@ fn piece_json(mode: LiveMode, p: &LivePiece) -> serde_json::Value {
         (LiveMode::Meeting, _, Some(n)) => format!("Remote {}", n + 1),
         (LiveMode::Meeting, _, None) => "Remote".to_owned(),
         (LiveMode::Dictation, _, n) => format!("Speaker {}", n.unwrap_or(0) + 1),
+        // One person thinking aloud: diarization splitting the voice is not a second speaker.
+        (LiveMode::Think, _, _) => "Me".to_owned(),
     };
     json!({"channel": p.channel, "speaker": p.speaker, "label": label, "start": p.start, "end": p.end, "text": p.text})
 }
@@ -897,6 +901,22 @@ fn encode_flac(pcm: &Path, out: &Path, mode: LiveMode) -> VxResult<u64> {
     Ok(samples_per_channel)
 }
 
+/// The meeting `source` a session of this mode is saved with (its type in the library).
+fn source_of(mode: LiveMode) -> &'static str {
+    match mode {
+        LiveMode::Meeting => "chrome-extension:meeting",
+        LiveMode::Dictation => "chrome-extension:dictation",
+        LiveMode::Think => vx_providers::transcript_doc::SOURCE_EXTENSION_THINK,
+    }
+}
+
+fn layout_of(mode: LiveMode) -> ChannelLayout {
+    match mode {
+        LiveMode::Meeting => ChannelLayout::StereoMicLeftMonitorRight,
+        LiveMode::Dictation | LiveMode::Think => ChannelLayout::MonoExternal,
+    }
+}
+
 /// Turn the finished session into a meeting: FLAC in the recordings folder, transcript saved,
 /// notes (and Drive) queued; or, if live transcription did not finish, batch transcription queued.
 async fn finalize(state: &Arc<AppState>, s: &Arc<LiveSession>, transcribed: bool) -> VxResult<()> {
@@ -927,10 +947,7 @@ async fn finalize(state: &Arc<AppState>, s: &Arc<LiveSession>, transcribed: bool
         .read()
         .map(|c| c.default_profile)
         .map_err(|_| VxError::Config("config lock poisoned".into()))?;
-    let source = match s.mode {
-        LiveMode::Meeting => "chrome-extension:meeting",
-        LiveMode::Dictation => "chrome-extension:dictation",
-    };
+    let source = source_of(s.mode);
     let mut meeting = crate::recording::new_meeting(
         meeting_id,
         meta.title.clone(),
@@ -960,16 +977,17 @@ async fn finalize(state: &Arc<AppState>, s: &Arc<LiveSession>, transcribed: bool
             meeting.status = MeetingStatus::NoSpeech;
             meeting.error_message = Some("Nothing was recorded.".into());
             state.db.upsert_meeting(&meeting)?;
-        } else if transcribed && s.mode == LiveMode::Meeting {
+        } else if transcribed && s.mode != LiveMode::Dictation {
             // The live transcript is kept and shown right away, then replaced by Deepgram's
-            // prerecorded transcription of the whole FLAC (two channels, one diarization over
-            // the whole meeting, so remote speaker labels stay the same across reconnects).
-            // If that fails, the meeting goes on with the live transcript.
+            // prerecorded transcription of the whole FLAC (one diarization over the whole
+            // session, so speaker labels stay the same across reconnects; smart_format and
+            // paragraphs over a long think-out-loud session). If that fails, the session goes on
+            // with the live transcript.
             meeting.transcript_json = Some(serde_json::to_string_pretty(&transcript)?);
             meeting.status = MeetingStatus::Captured;
             state.db.upsert_meeting(&meeting)?;
             let payload = json!({
-                "layout": ChannelLayout::StereoMicLeftMonitorRight,
+                "layout": layout_of(s.mode),
                 "refine_existing": true,
             });
             crate::pipeline::enqueue(
@@ -991,11 +1009,7 @@ async fn finalize(state: &Arc<AppState>, s: &Arc<LiveSession>, transcribed: bool
         } else {
             meeting.status = MeetingStatus::Captured;
             state.db.upsert_meeting(&meeting)?;
-            let layout = match s.mode {
-                LiveMode::Meeting => ChannelLayout::StereoMicLeftMonitorRight,
-                LiveMode::Dictation => ChannelLayout::MonoExternal,
-            };
-            crate::recording::enqueue_transcribe(&state.db, meeting_id, layout)?;
+            crate::recording::enqueue_transcribe(&state.db, meeting_id, layout_of(s.mode))?;
         }
     }
     s.update_meta(|m| {
@@ -1236,10 +1250,7 @@ pub async fn transcript_handler(
             let mut draft = crate::recording::new_meeting(
                 meta.id,
                 meta.title.clone(),
-                match s.mode {
-                    LiveMode::Meeting => "chrome-extension:meeting".into(),
-                    LiveMode::Dictation => "chrome-extension:dictation".into(),
-                },
+                source_of(s.mode).into(),
                 vx_core::AccountProfile::Personal,
                 meta.started_at,
             );
@@ -1472,6 +1483,41 @@ mod tests {
             chrono::Duration::seconds(3),
             "it ended when its audio did"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_think_session_is_saved_mono_and_queued_for_the_prerecorded_pass() {
+        let (state, root) = crate::test_support::test_state();
+        let id = Uuid::new_v4();
+        let s = state.live.open(&hello(id, LiveMode::Think)).await.unwrap();
+        assert_eq!(frame_bytes(LiveMode::Think), 3200, "one channel");
+        for seq in 0..10 {
+            s.write_frame(seq, &frame(LiveMode::Think, 0))
+                .await
+                .unwrap();
+        }
+        finalize(&state, &s, true).await.unwrap();
+        let m = state.db.get_meeting(id).unwrap().unwrap();
+        assert_eq!(m.source, "chrome-extension:think");
+        assert_eq!(m.status, MeetingStatus::Captured);
+        assert!(
+            m.transcript_json.is_some(),
+            "the live transcript is kept meanwhile"
+        );
+        let job = state.db.claim_next_job().unwrap().unwrap();
+        assert_eq!(job.kind, JobKind::Transcribe);
+        let payload: serde_json::Value = serde_json::from_str(&job.payload_json).unwrap();
+        assert_eq!(payload["refine_existing"], true);
+        assert_eq!(payload["layout"], json!(ChannelLayout::MonoExternal));
+        let (channels, frames) = vx_audio::verify_encoded_channels(
+            m.audio_path.as_ref().unwrap(),
+            AudioFormat::Flac,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!((channels, frames), (1, 16_000), "ten 100 ms frames");
         let _ = std::fs::remove_dir_all(root);
     }
 
