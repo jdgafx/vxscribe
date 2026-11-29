@@ -74,8 +74,8 @@
   :root:not([data-theme="dark"]) {
     color-scheme: light;
     --vx-bg: var(--nd-paper);
-    --vx-surface: #FFFDF9;
-    --vx-raised: var(--nd-paper-2);
+    --vx-surface: var(--nd-paper-2);
+    --vx-raised: var(--nd-paper-3);
     --vx-line: var(--nd-rule);
     --vx-line-soft: var(--nd-rule-soft);
     --vx-text: var(--nd-ink);

@@ -107,7 +107,9 @@ setInterval(() => deskLight && showDeskLight(deskLight.id), 1000);
 
 // The phone's own card: what it is paired with, and what the computer has set up (read only).
 function showDevice(health) {
+  // The Android app keeps its pairing in its own encrypted store; it is unpaired from the computer.
   $("device-panel").hidden = false;
+  $("btn-unpair-self").hidden = !!android;
   $("device-paired").textContent = `Paired with VX Scribe on ${location.host} as "${health.device_name || "this phone"}".`;
   const rows = [
     ["Speech to text", (health.stt_key_ready ?? health.deepgram_key_ready) ? `Ready (${health.stt_vendor || "deepgram"})` : "Not set up on the computer yet"],
@@ -809,7 +811,7 @@ function route() {
   const id = new URLSearchParams(location.hash.slice(1)).get("meeting");
   if (id) return showMeeting(id);
   clearTimeout(meetingTimer);
-  document.title = "VX Scribe";
+  document.title = "VXScribe";
   if (!$("view-meeting").hidden) {
     closeDeleteConfirm();
     $("view-meeting").hidden = true;
@@ -824,6 +826,8 @@ if ("serviceWorker" in navigator) {
 }
 
 loadHealth();
+// Recordings also start and stop from the tray, the extension and auto-detection.
+setInterval(loadHealth, 3000);
 loadMeetings();
 route();
 // Live transcript of every recording running now (this computer, the extension, a phone).

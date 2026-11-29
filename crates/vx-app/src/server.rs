@@ -1120,7 +1120,7 @@ pub(crate) mod tests {
 
         let (status, body) = send(addr, "GET", "/", REMOTE, b"").await;
         assert_eq!(status, 200);
-        assert!(body.contains("<title>VX Scribe</title>"));
+        assert!(body.contains("<title>VXScribe</title>"));
 
         let (status, body) = send(addr, "GET", "/api/health", LOCAL, b"").await;
         assert_eq!(status, 200);

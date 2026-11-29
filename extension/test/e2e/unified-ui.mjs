@@ -47,7 +47,29 @@ const ORIGIN = `https://${HOST}:${TLS_PORT}`;
 const PHONE_IP = '100.64.0.42';
 const bin = process.env.VXSCRIBE_BIN || join(repo, 'target/debug/vxscribe');
 const work = process.env.E2E_WORKDIR ? resolve(process.env.E2E_WORKDIR) : mkdtempSync(join(tmpdir(), 'vxscribe-unified-'));
-const SHOTS = resolve(process.env.SHOTS || join(repo, 'docs/unified-ui'));
+const SCHEME = process.env.E2E_SCHEME === 'light' ? 'light' : 'dark';
+const SHOTS = resolve(process.env.SHOTS || join(repo, SCHEME === 'light' ? 'docs/unified-ui/light' : 'docs/unified-ui'));
+// ND-DS: dark paper / paper-2 (dark), paper / paper-2 (light)
+const EXPECT = SCHEME === 'light'
+  ? { body: 'rgb(245, 241, 234)', card: 'rgb(237, 231, 219)', bodyName: 'ND paper #F5F1EA', cardName: 'ND paper-2 #EDE7DB' }
+  : { body: 'rgb(12, 12, 11)', card: 'rgb(23, 22, 26)', bodyName: 'ND night #0C0C0B', cardName: 'ND night-2 #17161A' };
+
+// Phone and computer, feature by feature: before this change (f7cfc57) and now.
+const MATRIX = [
+  ['Record a browser tab + mic', 'extension', 'not possible in a phone browser', 'not possible in a phone browser: Record phone mic, or share the call recording in'],
+  ['Mic-only recording / dictation', 'extension Dictation', 'Record', 'Record phone mic'],
+  ['Think out loud', 'dashboard, tray, extension', 'web app (not the Android app)', 'web app and Android app'],
+  ['Recording light + timer', 'extension, tray (amber)', 'web app', 'dashboard too; tray red mark; Android app bar'],
+  ['Level meter', 'dashboard L/R, extension', 'none', 'phone mic meter'],
+  ['Live transcript', 'extension side panel', 'none', 'dashboard + phone (vx/live-ui)'],
+  ['Import / share in', 'dashboard Import', 'Import, share target', 'same'],
+  ['Library, meeting page, write-up', 'dashboard (extension: own list only)', 'yes', 'extension opens them: Library & write-ups, Open'],
+  ['Export .md/.txt/summary', 'dashboard, extension (+clipboard)', 'file only', 'Copy transcript everywhere'],
+  ['Retry, Upload to Drive, Delete', 'dashboard', 'web app (hidden in the Android app)', 'web app and Android app'],
+  ['Pairing', 'one QR, no list of phones', 'nothing on the phone', 'web + Android QR, paired phones with Unpair; This phone card with Unpair'],
+  ['Settings, keys, sign-in', 'dashboard', 'hidden', 'read-only summary on This phone (keys stay on the computer)'],
+  ['Theme', 'dashboard slate/sky; extension amber, light/dark', 'slate/sky', 'one ND-DS theme (vx-theme.css) on all'],
+];
 const APK = process.env.E2E_APK || join(repo, 'target/vxscribe.apk');
 const [llmVendor, llmModel] = (process.env.E2E_LLM || 'local_cli:claude').split(/:(.*)/s);
 const NO_AUDIO = { PULSE_SERVER: 'unix:/nonexistent/vx-unified-ui-test' };
@@ -188,8 +210,9 @@ async function main() {
   mkdirSync(SHOTS, { recursive: true });
   execFileSync('node', [join(extRoot, 'scripts/build.mjs')], { stdio: 'inherit' });
   const dist = join(extRoot, 'dist');
+  // The proxy first: a failed listen then stops the run before any daemon is started.
+  await new Promise((ok, fail) => proxy.once('error', fail).listen(TLS_PORT, '127.0.0.1', ok));
   await daemon.start();
-  await new Promise((r) => proxy.listen(TLS_PORT, '127.0.0.1', r));
   const owner = daemon.token;
 
   // A real recording through the real pipeline: the TTS think-out-loud monologue.
@@ -213,7 +236,7 @@ async function main() {
   // ---------------- the computer: dashboard ----------------
   section = 'dashboard';
   const desk = await chromium.launch({ channel: 'chromium', headless: true, env: { ...process.env, ...NO_AUDIO } });
-  const dctx = await desk.newContext({ viewport: { width: 1280, height: 900 }, colorScheme: 'dark', deviceScaleFactor: 1 });
+  const dctx = await desk.newContext({ viewport: { width: 1280, height: 900 }, colorScheme: SCHEME, deviceScaleFactor: 1 });
   await dctx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: `http://127.0.0.1:${PORT}` });
   const dash = await dctx.newPage();
   await dash.goto(`http://127.0.0.1:${PORT}/#token=${owner}`);
@@ -246,7 +269,7 @@ async function main() {
     channel: 'chromium',
     headless: true,
     ...galaxy,
-    colorScheme: 'dark',
+    colorScheme: SCHEME,
     userAgent: 'Mozilla/5.0 (Linux; Android 15; SM-A366B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36',
     env: { ...process.env, ...NO_AUDIO },
     args: [
@@ -298,7 +321,7 @@ async function main() {
   const ext = await chromium.launchPersistentContext(profile, {
     channel: 'chromium',
     headless: true,
-    colorScheme: 'dark',
+    colorScheme: SCHEME,
     viewport: { width: 360, height: 560 },
     env: { ...process.env, ...daemon.dirs, ...NO_AUDIO },
     args: [`--disable-extensions-except=${dist}`, `--load-extension=${dist}`],
@@ -333,8 +356,8 @@ async function main() {
   console.log('INFO computed', JSON.stringify({ dashboard: dTheme, phone: pTheme, popup: xTheme }));
   const same = (k) => new Set([dTheme[k], pTheme[k], xTheme[k]]).size === 1;
   check('vx-theme.css is loaded on the dashboard, the phone and the extension', dTheme.theme && pTheme.theme && xTheme.theme);
-  check('page background is the ND night #0C0C0B on all three', same('body') && dTheme.body === 'rgb(12, 12, 11)', dTheme.body);
-  check('cards are the ND night-2 #17161A on all three', same('card') && dTheme.card === 'rgb(23, 22, 26)', `${dTheme.card} ${pTheme.card} ${xTheme.card}`);
+  check(`page background is the ${EXPECT.bodyName} on all three`, same('body') && dTheme.body === EXPECT.body, dTheme.body);
+  check(`cards are the ${EXPECT.cardName} on all three`, same('card') && dTheme.card === EXPECT.card, `${dTheme.card} ${pTheme.card} ${xTheme.card}`);
   check('primary buttons are ND ember #C96F3B with night text on all three', same('primary') && same('primaryText') && dTheme.primary === 'rgb(201, 111, 59)', `${dTheme.primary}/${dTheme.primaryText}`);
   check('buttons use the same type on all three', same('primaryFont'), dTheme.primaryFont);
   check('the recording light is ND alert red #A33C2A on all three', same('recbar') && dTheme.recbar === 'rgb(163, 60, 42)' && pRec === dTheme.recbar, dTheme.recbar);
@@ -362,7 +385,8 @@ async function main() {
 
   // ---------------- the side-by-side ----------------
   section = 'proof';
-  const rowsHtml = Object.entries({ ...FEATURES.dashboard, ...FEATURES.popup }).length;
+  const esc = (t) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+  const table = `<table><thead><tr><th>Feature</th><th>Computer (dashboard + extension)</th><th>Phone before (f7cfc57)</th><th>Now</th></tr></thead><tbody>${MATRIX.map((r) => `<tr>${r.map((c) => `<td>${esc(c)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
   const img = (f) => `data:image/png;base64,${readFileSync(join(SHOTS, f)).toString('base64')}`;
   const sheet = await dctx.newPage();
   await sheet.setViewportSize({ width: 1900, height: 1200 });
@@ -371,6 +395,7 @@ async function main() {
     .cols{display:grid;grid-template-columns:1.6fr .62fr .5fr;gap:20px;align-items:start}
     figure{margin:0} figcaption{font-family:var(--vx-font-mono);color:var(--vx-text-2);margin:0 0 8px;text-transform:uppercase;letter-spacing:.06em;font-size:12px}
     img{width:100%;border:1px solid var(--vx-line);display:block;margin-bottom:12px}
+    table{border-collapse:collapse;width:100%;margin:18px 0 0;font-size:13px} th,td{border:1px solid var(--vx-line);padding:6px 9px;text-align:left;vertical-align:top} th{font-family:var(--vx-font-mono);font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--vx-text-2);background:var(--vx-surface)} td:first-child{font-weight:600}
     .sw{display:flex;gap:10px;flex-wrap:wrap;margin:14px 0}.sw span{font:12px var(--vx-font-mono);display:flex;align-items:center;gap:6px}.sw i{width:22px;height:22px;display:inline-block;border:1px solid var(--vx-line)}
   </style></head><body>
   <h1>VX Scribe · one theme (NewDawn.ai ND-DS) on the computer, the phone and the extension</h1>
@@ -379,10 +404,11 @@ async function main() {
     <figure><figcaption>Computer · dashboard</figcaption><img src="${img('dashboard.png')}"></figure>
     <figure><figcaption>Phone · web app (Galaxy)</figcaption><img src="${img('phone.png')}"><img src="${img('phone-recording.png')}"></figure>
     <figure><figcaption>Chrome extension · popup</figcaption><img src="${img('extension-popup.png')}"><figcaption>side panel</figcaption><img src="${img('extension-panel.png')}"></figure>
-  </div></body></html>`);
+  </div>${table}</body></html>`);
   await sheet.waitForLoadState('networkidle');
   await sheet.screenshot({ path: join(SHOTS, 'side-by-side.png'), fullPage: true });
-  check('side-by-side sheet written', existsSync(join(SHOTS, 'side-by-side.png')), `${rowsHtml} features listed`);
+  const rows = await sheet.locator('tbody tr').count();
+  check('side-by-side sheet written with the feature matrix', existsSync(join(SHOTS, 'side-by-side.png')) && rows === MATRIX.length, `${rows} feature rows`);
 
   await phone.close();
   await ext.close();
