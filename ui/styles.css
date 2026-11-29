@@ -1,11 +1,14 @@
+@import url("/vx-theme.css");
+/* Layout for the dashboard and the phone web app; colours, type and the shared components
+   (cards, buttons, pills, the recording light) come from vx-theme.css, also used by the extension. */
 :root {
-  --bg: #0b1120;
-  --surface: #111827;
-  --border: #1f2937;
-  --text: #f3f4f6;
-  --muted: #9ca3af;
-  --accent: #38bdf8;
-  --danger: #ef4444;
+  --bg: var(--vx-bg);
+  --surface: var(--vx-surface);
+  --border: var(--vx-line);
+  --text: var(--vx-text);
+  --muted: var(--vx-muted);
+  --accent: var(--vx-accent);
+  --danger: var(--vx-danger);
 }
 
 * { box-sizing: border-box; }
@@ -13,7 +16,7 @@
 
 body {
   margin: 0;
-  font-family: system-ui, -apple-system, sans-serif;
+  font-family: var(--vx-font);
   background: var(--bg);
   color: var(--text);
 }
@@ -27,14 +30,17 @@ body {
   background: var(--surface);
 }
 
-.topbar h1 { margin: 0; font-size: 1.15rem; }
+.topbar h1 { margin: 0; font-size: 1.05rem; font-family: var(--vx-font-mono); letter-spacing: 0.02em; }
+.topbar h1 .mark { color: var(--vx-accent); }
 
 .badge {
   font-size: 0.8rem;
   padding: 0.25rem 0.6rem;
-  border-radius: 999px;
-  background: #1e293b;
-  color: var(--accent);
+  border-radius: var(--vx-radius-card);
+  border: 1px solid var(--vx-line);
+  font-family: var(--vx-font-mono);
+  background: var(--vx-raised);
+  color: var(--vx-link);
 }
 
 .grid {
@@ -49,11 +55,11 @@ body {
 .card {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: var(--vx-radius-card);
   padding: 1rem 1.25rem;
 }
 
-.card h2 { margin-top: 0; font-size: 1rem; }
+.card h2 { margin-top: 0; font-size: 0.85rem; color: var(--vx-text-2); }
 .muted { color: var(--muted); font-size: 0.875rem; }
 
 .controls { display: flex; gap: 0.5rem; flex-wrap: wrap; margin: 0.75rem 0; }
@@ -61,18 +67,10 @@ body {
 .btn {
   display: inline-block;
   padding: 0.5rem 0.9rem;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: #1f2937;
-  color: var(--text);
   text-decoration: none;
-  cursor: pointer;
-  font-size: 0.9rem;
+  font-size: 0.85rem;
+  min-height: 2.4rem;
 }
-
-.btn.primary { background: #0284c7; border-color: #0284c7; }
-.btn.danger { background: var(--danger); border-color: var(--danger); }
-.btn:disabled { opacity: 0.45; cursor: not-allowed; }
 
 .meters label { display: block; margin: 0.4rem 0; font-size: 0.85rem; }
 .meters progress { width: 100%; height: 10px; }
@@ -80,9 +78,9 @@ body {
 .output {
   max-height: 180px;
   overflow: auto;
-  background: #020617;
+  background: var(--vx-bg);
   padding: 0.75rem;
-  border-radius: 8px;
+  border-radius: var(--vx-radius);
   font-size: 0.8rem;
 }
 
@@ -96,14 +94,11 @@ body {
 /* Nav, Settings › Providers, setup wizard */
 .topbar { flex-wrap: wrap; gap: 0.5rem 1rem; }
 .topnav { display: flex; gap: 0.4rem; flex-wrap: wrap; margin-left: auto; }
-.btn.ghost { background: transparent; }
-.btn[aria-current="page"] { border-color: var(--accent); color: var(--accent); }
-.btn:focus-visible, .input:focus-visible, .choice:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+.choice:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .settings { display: grid; gap: 1rem; padding: 1.25rem; max-width: 1100px; margin: 0 auto; }
 .input {
-  min-height: 2.25rem; padding: 0.4rem 0.6rem; border-radius: 8px; border: 1px solid var(--border);
-  background: #020617; color: var(--text); font: inherit; font-size: 0.9rem; min-width: 0; width: 100%;
+  min-height: 2.25rem; padding: 0.4rem 0.6rem; font-size: 0.9rem; min-width: 0; width: 100%;
 }
 .defaults { display: grid; gap: 0.75rem; }
 .default-row { display: grid; grid-template-columns: 9rem 12rem minmax(0, 1fr) auto; gap: 0.5rem; align-items: center; }
@@ -111,25 +106,22 @@ body {
 .model-field { display: block; min-width: 0; }
 
 .providers { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 0.75rem; }
-.provider { border: 1px solid var(--border); border-radius: 10px; padding: 0.75rem 1rem; background: #0d1424; min-width: 0; }
+.provider { border: 1px solid var(--border); border-radius: var(--vx-radius-card); padding: 0.75rem 1rem; background: var(--vx-raised); min-width: 0; }
 .provider-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 0.6rem; }
 .provider h3 { margin: 0; font-size: 0.95rem; }
 .tags { display: flex; flex-wrap: wrap; gap: 0.3rem; width: 100%; }
-.tag { font-size: 0.72rem; padding: 0.1rem 0.45rem; border-radius: 6px; background: #1e293b; color: var(--muted); }
+.tag { font-size: 0.72rem; padding: 0.1rem 0.45rem; border-radius: var(--vx-radius-card); background: var(--vx-bg); border: 1px solid var(--vx-line); color: var(--muted); font-family: var(--vx-font-mono); }
 .cap-label { margin: 0.75rem 0 0; font-size: 0.8rem; color: var(--muted); }
 .key-box .controls { margin: 0.5rem 0 0.25rem; }
 .key-line { margin: 0.5rem 0; overflow-wrap: anywhere; }
 .test-result { margin: 0.25rem 0 0; min-height: 1.2em; }
-.pill { display: inline-block; font-size: 0.78rem; padding: 0.15rem 0.55rem; border-radius: 999px; background: #1e293b; color: var(--muted); overflow-wrap: anywhere; }
-.pill.ok { background: #052e1a; color: #4ade80; }
-.pill.bad { background: #3b0a0a; color: #fca5a5; }
-.pill.warn { background: #3a2a05; color: #fcd34d; }
+.pill { overflow-wrap: anywhere; }
 
 dialog#wizard {
   width: min(640px, calc(100vw - 2rem)); max-height: calc(100dvh - 2rem); padding: 0;
-  border: 1px solid var(--border); border-radius: 14px; background: var(--surface); color: var(--text);
+  border: 1px solid var(--border); border-radius: var(--vx-radius-card); background: var(--surface); color: var(--text);
 }
-dialog#wizard::backdrop { background: rgb(2 6 23 / 0.75); }
+dialog#wizard::backdrop { background: color-mix(in srgb, var(--nd-night) 78%, transparent); }
 .wizard-head { padding: 1rem 1.25rem 0; }
 .wizard-head h2 { margin: 0.2rem 0 0; font-size: 1.15rem; }
 .wizard-head p { margin: 0; }
@@ -142,9 +134,9 @@ dialog#wizard::backdrop { background: rgb(2 6 23 / 0.75); }
 .choices { display: grid; gap: 0.4rem; margin: 0.75rem 0; }
 .choice {
   display: flex; gap: 0.6rem; align-items: flex-start; padding: 0.55rem 0.7rem; border: 1px solid var(--border);
-  border-radius: 8px; cursor: pointer;
+  border-radius: var(--vx-radius); cursor: pointer;
 }
-.choice:has(input:checked) { border-color: var(--accent); background: #0c1a2e; }
+.choice:has(input:checked) { border-color: var(--accent); background: var(--vx-accent-soft); }
 .choice.disabled { opacity: 0.55; cursor: not-allowed; }
 .choice input { margin-top: 0.2rem; }
 .choice span { display: grid; gap: 0.1rem; min-width: 0; }
@@ -161,7 +153,7 @@ dialog#wizard::backdrop { background: rgb(2 6 23 / 0.75); }
 }
 
 a {
-  color: var(--accent);
+  color: var(--vx-link);
 }
 
 /* Meeting page */
@@ -178,18 +170,15 @@ a {
 .transcript li { padding: 0.35rem 0; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
 .transcript .ts { display: inline-block; min-width: 4.2rem; color: var(--muted); font-variant-numeric: tabular-nums; }
 .meeting-link { font-weight: 600; }
-.confirm { border: 1px solid var(--danger); border-radius: 10px; padding: 0.75rem 1rem; margin: 0.5rem 0; }
+.confirm { border: 1px solid var(--danger); border-radius: var(--vx-radius-card); padding: 0.75rem 1rem; margin: 0.5rem 0; }
 .confirm p { margin: 0.35rem 0; overflow-wrap: anywhere; }
 .check { display: flex; gap: 0.5rem; align-items: center; margin: 0.5rem 0; }
 
 /* Something a recording made now still needs. */
-.card.attention { border-color: #b45309; grid-column: 1 / -1; }
-#meeting-error { display: block; border-radius: 8px; padding: 0.45rem 0.7rem; }
+.card.attention { border-color: var(--vx-warn); grid-column: 1 / -1; }
+#meeting-error { display: block; border-radius: var(--vx-radius); padding: 0.45rem 0.7rem; }
 
 /* Record Here (the phone web app, or any browser away from the desktop) */
-.recbar { display: flex; align-items: center; gap: 0.5rem; background: #3b0a0a; color: #fecaca; border-radius: 8px; padding: 0.5rem 0.75rem; font-weight: 600; }
-.recbar::before { content: ""; width: 0.7rem; height: 0.7rem; border-radius: 50%; background: #ef4444; animation: vx-pulse 1.2s ease-in-out infinite; }
-@keyframes vx-pulse { 50% { opacity: 0.3; } }
 .small-heading { font-size: 0.9rem; margin: 1rem 0 0.25rem; color: var(--muted); }
 #here-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; }
 #here-list .grow { flex: 1 1 12rem; overflow-wrap: anywhere; }

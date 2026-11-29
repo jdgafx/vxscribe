@@ -1,54 +1,35 @@
+@import url("vx-theme.css");
+/* Layout for the extension pages; colours, type and the shared components (cards, buttons, pills,
+   the recording light) come from vx-theme.css, the same file the dashboard and phone app use.
+   build.mjs copies it from ui/vx-theme.css into dist/. */
 :root {
-  --bg: #f6f7f9;
-  --panel: #ffffff;
-  --ink: #1b2027;
-  --muted: #5d6773;
-  --line: #dde2e8;
-  --accent: #b7791f;
-  --accent-ink: #ffffff;
-  --rec: #c2410c;
-  --ok: #15803d;
-  --warn: #a16207;
-  --interim: #8a939e;
-  color-scheme: light dark;
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #14181d;
-    --panel: #1d232b;
-    --ink: #e7ebef;
-    --muted: #9aa5b1;
-    --line: #2e3640;
-    --accent: #f5b83d;
-    --accent-ink: #1b2027;
-    --rec: #fb923c;
-    --ok: #4ade80;
-    --warn: #facc15;
-    --interim: #75808c;
-  }
+  --bg: var(--vx-bg);
+  --panel: var(--vx-surface);
+  --ink: var(--vx-text);
+  --muted: var(--vx-muted);
+  --line: var(--vx-line);
+  --accent: var(--vx-accent);
+  --rec: var(--vx-rec);
+  --ok: var(--vx-ok);
+  --warn: var(--vx-warn);
+  --interim: var(--vx-interim);
 }
 * { box-sizing: border-box; }
 body {
   margin: 0;
-  font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  font: 13px/1.45 var(--vx-font);
   background: var(--bg);
   color: var(--ink);
 }
 .popup { width: 340px; padding: 14px; }
 .page { max-width: 720px; margin: 0 auto; padding: 20px 16px 40px; }
-h1 { font-size: 15px; margin: 0 0 10px; display: flex; align-items: center; gap: 8px; }
+h1 { font-size: 15px; margin: 0 0 10px; display: flex; align-items: center; gap: 8px; font-family: var(--vx-font-mono); letter-spacing: 0.02em; }
 h1 img { width: 20px; height: 20px; }
-h2 { font-size: 13px; margin: 18px 0 8px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
-.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; margin-bottom: 10px; }
+h2 { font-size: 12px; margin: 18px 0 8px; color: var(--vx-text-2); font-family: var(--vx-font-mono); font-weight: 600; text-transform: uppercase; letter-spacing: .06em; }
+.card { padding: 12px; margin-bottom: 10px; }
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .stack > * + * { margin-top: 8px; }
-button {
-  font: inherit; font-weight: 600; border-radius: 8px; padding: 8px 12px; cursor: pointer;
-  border: 1px solid var(--line); background: var(--panel); color: var(--ink);
-}
-button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
-button.danger { background: var(--rec); border-color: var(--rec); color: #fff; }
-button:disabled { opacity: .5; cursor: default; }
+button { font-size: 12.5px; padding: 8px 12px; min-height: 36px; }
 button.wide { width: 100%; }
 .muted { color: var(--muted); }
 .small { font-size: 12px; }
@@ -60,40 +41,30 @@ button.wide { width: 100%; }
 @keyframes pulse { 50% { opacity: .35; } }
 .meter { height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; flex: 1; }
 .meter > i { display: block; height: 100%; width: 0; background: var(--muted); transition: width .2s; }
-.meter.speaking > i { background: var(--ok); }
-.error { color: var(--rec); white-space: pre-wrap; }
+.meter.speaking > i { background: var(--vx-level); }
+.error { white-space: pre-wrap; }
 .transcript p { margin: 0 0 10px; }
 .transcript .who { font-weight: 700; margin-right: 4px; }
 .transcript .when { color: var(--muted); font-variant-numeric: tabular-nums; margin-right: 6px; }
 .transcript .interim { color: var(--interim); font-style: italic; }
 .lines p { margin: 0 0 4px; }
 label { display: flex; gap: 8px; align-items: center; }
-input[type=text], input[type=password] {
-  font: inherit; padding: 7px 9px; border-radius: 7px; border: 1px solid var(--line);
-  background: var(--bg); color: var(--ink); width: 100%;
-}
+input[type=text], input[type=password] { padding: 7px 9px; width: 100%; }
 table { width: 100%; border-collapse: collapse; }
 td { padding: 6px 4px; border-top: 1px solid var(--line); vertical-align: top; }
-a { color: var(--accent); }
 /* The recording light in the popup: same red as the toolbar badge, impossible to miss. */
-.recbar {
-  display: flex; align-items: center; gap: 8px; padding: 9px 12px; border-radius: 8px;
-  background: #d93025; color: #fff; font-weight: 700; font-size: 15px; font-variant-numeric: tabular-nums;
-}
-.recdot { width: 11px; height: 11px; border-radius: 50%; background: #fff; animation: pulse 1.2s infinite; }
-.ok { color: var(--ok); }
+.recbar { font-size: 15px; }
+.recbar:has(.recdot)::before { content: none; }
+.recdot { width: 11px; height: 11px; border-radius: 50%; background: var(--vx-on-rec); animation: pulse 1.2s infinite; }
 .footer { margin: 10px 0 0; }
 .step { display: flex; gap: 10px; align-items: flex-start; }
 .step > .num {
   flex: none; width: 22px; height: 22px; border-radius: 50%; background: var(--line); color: var(--ink);
   display: inline-flex; align-items: center; justify-content: center; font-weight: 700; font-size: 12px;
 }
-.step.done > .num { background: var(--ok); color: #fff; }
+.step.done > .num { background: var(--ok); color: var(--vx-on-accent); }
 .step > .body { flex: 1; min-width: 0; }
 .step h3 { margin: 1px 0 6px; font-size: 14px; }
-.bigmeter { height: 14px; background: var(--line); border-radius: 7px; overflow: hidden; }
-.bigmeter > i { display: block; height: 100%; width: 0; background: var(--ok); transition: width .08s; }
-.pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--line); }
-.pill.good { background: color-mix(in srgb, var(--ok) 18%, transparent); color: var(--ok); }
-.pill.bad { background: color-mix(in srgb, var(--rec) 18%, transparent); color: var(--rec); }
+.bigmeter { height: 14px; background: var(--line); border-radius: var(--vx-radius); overflow: hidden; }
+.bigmeter > i { display: block; height: 100%; width: 0; background: var(--vx-level); transition: width .08s; }
 audio { width: 100%; }
