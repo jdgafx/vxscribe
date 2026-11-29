@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { lightFor, elapsed, REC_COLOR, REC_ICON, IDLE_ICON } from '../lib/light.js';
 import { exportTranscript, exportSummary, filenameFrom, hasWords } from '../lib/export.js';
-import { deepgramKey, keyProblem, verifyHttpProblem, readVerify, micVerdict } from '../lib/setup.js';
+import { deepgramKey, keyProblem, verifyHttpProblem, readVerify, micVerdict, notesNeed } from '../lib/setup.js';
 
 const session = (state, mode = 'meeting') => ({ id: 's1', mode, state, title: 'Standup', startedAt: '2026-11-28T10:00:00Z' });
 
@@ -132,4 +132,14 @@ test('every answer to the key check reads as plain words, including an older dae
   assert.deepEqual(readVerify(200, { ok: true, saved: true, message: 'Deepgram accepted the key (1 project).' }), { ok: true, saved: true, kind: 'ok', text: 'Deepgram accepted the key (1 project). Saved in VX Scribe.' });
   assert.equal(readVerify(200, { ok: true, saved: false, message: 'Deepgram accepted the key (2 projects).' }).text, 'Deepgram accepted the key (2 projects).');
   assert.match(readVerify(500, { error: 'boom' }).text, /answered 500: boom/);
+});
+
+test('first run says when notes still need a key, naming the provider, and nothing once they are set', () => {
+  const missing = { readiness: { missing: ['OpenRouter API key, for the notes (Settings › Providers)', 'Google account for Drive (Connect Google)'] } };
+  const text = notesNeed(missing);
+  assert.match(text, /^Transcripts work now\./);
+  assert.match(text, /need a key for the notes model \(OpenRouter\)/);
+  assert.match(text, /Settings › Providers/);
+  assert.equal(notesNeed({ readiness: { missing: ['Google account for Drive (Connect Google)'] } }), null);
+  assert.equal(notesNeed({}), null);
 });

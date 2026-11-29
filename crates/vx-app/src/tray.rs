@@ -350,7 +350,7 @@ pub fn tray_status(
     if let Some(m) = meetings.iter().find(|m| {
         m.error_message
             .as_deref()
-            .is_some_and(|e| e.starts_with("Waiting for a"))
+            .is_some_and(|e| e.starts_with("Waiting for the "))
             && m.status != MeetingStatus::Failed
             && m.status != MeetingStatus::Completed
     }) {
