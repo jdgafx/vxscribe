@@ -51,6 +51,23 @@ const FRAME_HEADER: usize = 4;
 /// Faster than real time when catching up on a backlog (after a drop or daemon restart).
 const BACKLOG_FRAME_GAP: Duration = Duration::from_millis(25);
 const IDLE_CLOSE_AFTER: Duration = Duration::from_secs(10);
+
+/// Latency tracing of the live path, off unless `VX_LIVE_TRACE=1`: one `live_trace` log line per
+/// stage (frame received, written, sent to Deepgram; Deepgram result in; words out to a client)
+/// with the wall clock in epoch milliseconds, so a run can be lined up with the browser's clock.
+fn trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VX_LIVE_TRACE").is_ok_and(|v| v == "1"))
+}
+
+fn trace(mut fields: serde_json::Value) {
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or_default();
+    fields["t"] = json!(t);
+    tracing::info!(target: "live_trace", "{fields}");
+}
 /// After Stop, with every frame on disk, how long an unreachable Deepgram may hold up saving the meeting.
 /// Past this the meeting is saved and queued for batch transcription (which retries by itself).
 const STOP_OFFLINE_GIVE_UP: Duration = Duration::from_secs(30);
@@ -888,6 +905,7 @@ async fn stream_once(
                 if let Err(err) = sink.send(tungstenite::Message::Binary(frame.into())).await {
                     return Ok(ConnectionEnd::Dropped(format!("send failed: {err}")));
                 }
+                if trace_on() { trace(json!({"s": "dg_tx", "seq": pos, "from": start})); }
                 pos += 1;
                 last_sent = tokio::time::Instant::now();
             }
@@ -933,6 +951,12 @@ fn handle_deepgram_text(s: &LiveSession, finals: &mut std::fs::File, host: &str,
     };
     match event {
         LiveEvent::Results(result) => {
+            if trace_on() {
+                trace(
+                    json!({"s": "dg_rx", "start": result.start, "dur": result.duration, "final": result.is_final,
+                    "sf": result.speech_final, "w": result.words.iter().map(|w| json!([w.start, w.end, w.text])).collect::<Vec<_>>()}),
+                );
+            }
             if !result.words.is_empty() && !s.heard.swap(true, Ordering::SeqCst) {
                 // Audio on disk minus the end of the words heard: how far Deepgram's answer trails the audio.
                 let on_disk = frame_to_sec(s.frames());
@@ -1335,8 +1359,11 @@ async fn serve_extension(state: Arc<AppState>, mut socket: WebSocket, caller: Ca
                     }
                     session.touch();
                     let seq = u64::from(u32::from_le_bytes([data[0], data[1], data[2], data[3]]));
+                    if trace_on() { trace(json!({"s": "rx", "seq": seq})); }
                     match session.write_frame(seq, &data[FRAME_HEADER..]).await {
-                        Ok(FrameOutcome::Written | FrameOutcome::Duplicate) => {}
+                        Ok(FrameOutcome::Written | FrameOutcome::Duplicate) => {
+                            if trace_on() { trace(json!({"s": "wr", "seq": seq})); }
+                        }
                         Ok(FrameOutcome::Gap { expected }) => {
                             if !send_json(&mut socket, json!({"type": "resend", "from": expected})).await { break; }
                         }
@@ -1369,13 +1396,17 @@ async fn serve_extension(state: Arc<AppState>, mut socket: WebSocket, caller: Ca
             event = events.recv() => match event {
                 Ok(text) => {
                     let finalized = text.contains(r#""type":"finalized""#);
+                    let words = trace_on() && text.contains(r#""type":"transcript""#);
                     if socket.send(Message::Text(text.into())).await.is_err() || finalized { break; }
+                    if words { trace(json!({"s": "fwd"})); }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => break,
             },
             _ = tick.tick() => {
-                match session.sync().await {
+                let synced = session.sync().await;
+                if trace_on() { trace(json!({"s": "sync"})); }
+                match synced {
                     Ok(durable) if durable > acked => {
                         acked = durable;
                         if !send_json(&mut socket, json!({"type": "ack", "next_seq": durable})).await { break; }
@@ -1550,7 +1581,9 @@ async fn serve_watcher(state: Arc<AppState>, mut socket: WebSocket) {
             },
             event = feed.recv() => match event {
                 Ok(text) => {
+                    let words = trace_on() && text.contains(r#""type":"transcript""#);
                     if socket.send(Message::Text(text.into())).await.is_err() { break; }
+                    if words { trace(json!({"s": "watch_fwd"})); }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     feed = feed.resubscribe();
