@@ -283,15 +283,18 @@ pub fn tray_mark(recording: bool, finishing_live: bool, meetings: &[MeetingRecor
     if recording {
         return TrayMark::Recording;
     }
+    // A meeting waiting for a key is stuck, not being worked on: the tooltip says so instead.
     let busy = meetings.iter().any(|m| {
         matches!(
             m.status,
-            MeetingStatus::Transcribing | MeetingStatus::Summarizing | MeetingStatus::Publishing
-        ) || (m.status == MeetingStatus::Captured
-            && !m
-                .error_message
-                .as_deref()
-                .is_some_and(|e| e.starts_with("Waiting for a")))
+            MeetingStatus::Captured
+                | MeetingStatus::Transcribing
+                | MeetingStatus::Summarizing
+                | MeetingStatus::Publishing
+        ) && !m
+            .error_message
+            .as_deref()
+            .is_some_and(|e| e.starts_with("Waiting for a"))
     });
     if busy || finishing_live {
         TrayMark::Processing
@@ -548,7 +551,16 @@ mod tests {
         assert_eq!(tray.mark, TrayMark::Processing, "after {id}");
         assert_eq!(data(tray.icon_pixmap()), data(tray_icons(TrayMark::Processing)));
 
+        // Waiting for a key: stuck, not working on it, so no processing mark.
+        m.status = MeetingStatus::Summarizing;
+        m.error_message = Some("Waiting for a Anthropic key (API key is not configured).".into());
+        state.db.upsert_meeting(&m).unwrap();
+        sync(&mut tray).await;
+        assert_eq!(tray.mark, TrayMark::Idle);
+        assert!(tray.title().contains("needs attention"), "{}", tray.title());
+
         m.status = MeetingStatus::Completed;
+        m.error_message = None;
         state.db.upsert_meeting(&m).unwrap();
         sync(&mut tray).await;
         assert_eq!(tray.mark, TrayMark::Idle);
