@@ -839,8 +839,8 @@ chrome_wizard() {
   fi
   line ""
   say "When VX Scribe shows in the list, pin it from the puzzle-piece menu and click it."
-  say "Chrome may also list it under Safety Check as \"may be unsafe\": Chrome says that of every"
-  say "extension not from the Chrome Web Store. Keep it (do not click Remove), and leave Developer mode on."
+  say "Leave Developer mode on. With it off, Chrome's Safety Check calls VX Scribe \"may be unsafe\""
+  say "(it says that of every extension not from the Chrome Web Store); keep it, do not click Remove."
   pause "Press Enter when the extension is loaded (or to finish now and load it later)"
 }
 
