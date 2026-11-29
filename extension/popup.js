@@ -220,8 +220,27 @@ async function refresh() {
   render();
 }
 
+// New words: show them now rather than at the next poll. One request at a time; words that come
+// in meanwhile are picked up by one more right after it.
+let refreshing = null;
+let again = false;
+function refreshSoon() {
+  if (refreshing) {
+    again = true;
+    return;
+  }
+  refreshing = refresh().finally(() => {
+    refreshing = null;
+    if (again) {
+      again = false;
+      refreshSoon();
+    }
+  });
+}
+
 chrome.runtime.onMessage.addListener((msg) => {
   if (msg.type === 'live-event' && msg.event.type === 'levels') levels = msg.event;
+  if (msg.type === 'live-event' && msg.event.type === 'transcript') refreshSoon();
 });
 refresh();
 setInterval(refresh, 700);
