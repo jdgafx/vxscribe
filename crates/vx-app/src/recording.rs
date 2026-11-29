@@ -7,6 +7,8 @@ use vx_core::{
     MeetingRecord, MeetingStatus, VxError, VxResult,
 };
 
+use std::sync::Arc;
+
 use crate::server::AppState;
 
 pub fn new_meeting(
@@ -53,18 +55,21 @@ fn config_snapshot(state: &AppState) -> VxResult<vx_core::AppConfig> {
         .map_err(|_| VxError::Config("config lock poisoned".into()))
 }
 
-pub async fn start_recording(state: &AppState) -> VxResult<Uuid> {
+pub async fn start_recording(state: &Arc<AppState>) -> VxResult<Uuid> {
     start_recording_titled(state, None).await
 }
 
 /// Start capture; `title` names the meeting (auto-detection passes the app it saw).
-pub async fn start_recording_titled(state: &AppState, title: Option<String>) -> VxResult<Uuid> {
+pub async fn start_recording_titled(
+    state: &Arc<AppState>,
+    title: Option<String>,
+) -> VxResult<Uuid> {
     start_capture(state, title, false).await
 }
 
 /// Start a "Think out loud" session: the microphone only (no speaker audio), written up as
 /// ideas, decisions, to-dos and coding tasks when it stops.
-pub async fn start_think_out_loud(state: &AppState) -> VxResult<Uuid> {
+pub async fn start_think_out_loud(state: &Arc<AppState>) -> VxResult<Uuid> {
     start_capture(state, None, true).await
 }
 
@@ -81,7 +86,11 @@ pub async fn active_is_think(state: &AppState) -> bool {
         .is_some_and(|m| vx_providers::transcript_doc::is_think_out_loud(&m.source))
 }
 
-async fn start_capture(state: &AppState, title: Option<String>, think: bool) -> VxResult<Uuid> {
+async fn start_capture(
+    state: &Arc<AppState>,
+    title: Option<String>,
+    think: bool,
+) -> VxResult<Uuid> {
     let _guard = state.record_lock.lock().await;
     if let Some(active) = state.capturer.active_session().await {
         return Err(VxError::InvalidInput(format!(
@@ -125,6 +134,8 @@ async fn start_capture(state: &AppState, title: Option<String>, think: bool) -> 
     if let Err(err) = state.db.upsert_meeting(&meeting) {
         tracing::error!(error = %err, %session_id, "failed to persist recording row");
     }
+    // Live words while it records (dashboard and phone); the recording itself is saved as before.
+    crate::live::mirror_native_capture(state, session_id, think, meeting.title.clone());
     Ok(session_id)
 }
 

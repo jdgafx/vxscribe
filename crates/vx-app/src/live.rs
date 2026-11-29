@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,7 +21,7 @@ use axum::Json;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, Path as AxPath, Query, State};
 use axum::http::header;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -45,6 +45,8 @@ pub const FRAME_MS: u32 = 100;
 pub const SAMPLES_PER_FRAME: usize = (LIVE_SAMPLE_RATE as usize) * (FRAME_MS as usize) / 1000;
 /// Subprotocol the server selects on `/ws/live` (the client also offers `vx-bearer.<token>`).
 pub const LIVE_PROTOCOL: &str = "vx-live";
+/// Subprotocol of `/ws/live/watch`, the read-only feed of every live session (dashboard, phone).
+pub const WATCH_PROTOCOL: &str = "vx-live-watch";
 const FRAME_HEADER: usize = 4;
 /// Faster than real time when catching up on a backlog (after a drop or daemon restart).
 const BACKLOG_FRAME_GAP: Duration = Duration::from_millis(25);
@@ -93,6 +95,18 @@ pub struct LiveMeta {
     /// Why live transcription is not running (missing or refused key), when it is not.
     #[serde(default)]
     pub transcription_problem: Option<String>,
+    /// Transcript only: the live words of a recording saved by another path (the desktop's own
+    /// recorder, or the phone web app, which uploads its recording). Never becomes a meeting and
+    /// keeps no audio once it ends.
+    #[serde(default)]
+    pub mirror: bool,
+    /// Who may write to the session: `None` the desktop owner (the extension), `device:<id>` a
+    /// paired phone, `desktop` the daemon's own recorder.
+    #[serde(default)]
+    pub origin: Option<String>,
+    /// Where it is recorded, as the live view names it ("Chrome extension", "This computer", the phone's name).
+    #[serde(default)]
+    pub client: Option<String>,
 }
 
 pub fn frame_bytes(mode: LiveMode) -> usize {
@@ -142,6 +156,13 @@ pub struct LiveSession {
     attach_gen: watch::Sender<u64>,
     /// When a client last sent audio (or the session was opened or reopened).
     last_audio: Mutex<tokio::time::Instant>,
+    /// Every event also goes to the hub's feed, tagged with the session id (`/ws/live/watch`).
+    hub_tx: broadcast::Sender<String>,
+    /// The latest interim words per channel (labelled), so a viewer that opens mid-sentence sees them.
+    interim: Mutex<HashMap<u8, Vec<serde_json::Value>>>,
+    /// How many finals the session has (the number of the last one); a viewer that has a snapshot
+    /// drops finals at or below its number, so a line is never shown twice.
+    final_seq: AtomicU64,
 }
 
 impl LiveSession {
@@ -183,6 +204,42 @@ impl LiveSession {
 
     fn emit(&self, value: serde_json::Value) {
         let _ = self.events.send(value.to_string());
+        let mut tagged = value;
+        if let Some(obj) = tagged.as_object_mut() {
+            obj.insert("session_id".into(), json!(self.id));
+        }
+        let _ = self.hub_tx.send(tagged.to_string());
+    }
+
+    /// What a viewer needs to show the session from now on: its facts, every final so far and the
+    /// current interim words, with the final number to deduplicate against.
+    fn summary(&self, host: &str) -> serde_json::Value {
+        let meta = self.meta();
+        let (finals, final_seq) = {
+            let st = self.stitcher.lock().unwrap_or_else(|p| p.into_inner());
+            let finals: Vec<_> = st
+                .pieces()
+                .iter()
+                .map(|p| piece_json(self.mode, p, host))
+                .collect();
+            (finals, self.final_seq.load(Ordering::SeqCst))
+        };
+        let interim: serde_json::Map<String, serde_json::Value> = self
+            .interim
+            .lock()
+            .map(|m| {
+                m.iter()
+                    .map(|(ch, pieces)| (ch.to_string(), json!(pieces)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        json!({
+            "type": "session", "session_id": self.id, "mode": self.mode, "title": meta.title,
+            "client": meta.client, "mirror": meta.mirror, "started_at": meta.started_at,
+            "status": meta.status, "seconds": frame_to_sec(self.frames()), "meeting_id": meta.meeting_id,
+            "final_seq": final_seq, "finals": finals, "interim": interim,
+            "transcription_problem": meta.transcription_problem,
+        })
     }
 
     fn pieces(&self) -> Vec<LivePiece> {
@@ -277,12 +334,23 @@ pub struct Hello {
     pub started_at: Option<DateTime<Utc>>,
     pub sample_rate: u32,
     pub frame_ms: u32,
+    /// Transcript only (see [`LiveMeta::mirror`]): the phone web app's live words.
+    #[serde(default)]
+    pub mirror: bool,
+}
+
+/// Who opens a session and what the live view calls it.
+pub struct Opener {
+    pub origin: Option<String>,
+    pub client: Option<String>,
 }
 
 /// All live sessions, by id; their files live under `<data>/live/`.
 pub struct LiveHub {
     root: PathBuf,
     sessions: Mutex<HashMap<Uuid, Arc<LiveSession>>>,
+    /// Every session's events, tagged with `session_id` (see [`watch_ws_handler`]).
+    feed: broadcast::Sender<String>,
 }
 
 impl LiveHub {
@@ -290,7 +358,24 @@ impl LiveHub {
         Self {
             root: data_dir.join("live"),
             sessions: Mutex::new(HashMap::new()),
+            feed: broadcast::channel(2048).0,
         }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<String> {
+        self.feed.subscribe()
+    }
+
+    /// Sessions in memory that are still recording or being saved, oldest first.
+    fn running(&self) -> Vec<Arc<LiveSession>> {
+        let mut out: Vec<_> = self
+            .sessions
+            .lock()
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default();
+        out.retain(|s| s.meta().status != LiveStatus::Finalized);
+        out.sort_by_key(|s| s.meta().started_at);
+        out
     }
 
     fn cached(&self, id: Uuid) -> Option<Arc<LiveSession>> {
@@ -307,7 +392,7 @@ impl LiveHub {
             return Ok(None);
         };
         let meta: LiveMeta = serde_json::from_slice(&raw)?;
-        Ok(Some(self.insert(load_session(dir, meta).await?)))
+        Ok(Some(self.insert(load_session(dir, meta, self.feed.clone()).await?)))
     }
 
     fn insert(&self, session: LiveSession) -> Arc<LiveSession> {
@@ -317,8 +402,9 @@ impl LiveHub {
             .clone()
     }
 
-    /// Start a session or pick an existing one up again (same id).
-    pub async fn open(&self, hello: &Hello) -> VxResult<Arc<LiveSession>> {
+    /// Start a session or pick an existing one up again (same id). Only its opener may pick it up
+    /// again: a paired phone cannot write to the extension's meeting or another phone's session.
+    pub async fn open(&self, hello: &Hello, opener: Opener) -> VxResult<Arc<LiveSession>> {
         if hello.sample_rate != LIVE_SAMPLE_RATE || hello.frame_ms != FRAME_MS {
             return Err(VxError::InvalidInput(format!(
                 "live audio must be {LIVE_SAMPLE_RATE} Hz in {FRAME_MS} ms frames"
@@ -328,6 +414,12 @@ impl LiveHub {
             if existing.mode != hello.mode {
                 return Err(VxError::InvalidInput(
                     "this session was started in another mode".into(),
+                ));
+            }
+            let meta = existing.meta();
+            if meta.origin != opener.origin || meta.mirror != hello.mirror {
+                return Err(VxError::InvalidInput(
+                    "this session belongs to another recorder".into(),
                 ));
             }
             return Ok(existing);
@@ -360,9 +452,12 @@ impl LiveHub {
             meeting_id: None,
             flushed_frames: 0,
             transcription_problem: None,
+            mirror: hello.mirror,
+            origin: opener.origin,
+            client: opener.client,
         };
         write_meta(&dir, &meta)?;
-        Ok(self.insert(load_session(dir, meta).await?))
+        Ok(self.insert(load_session(dir, meta, self.feed.clone()).await?))
     }
 
     /// Every session folder's metadata, newest first.
@@ -379,7 +474,11 @@ impl LiveHub {
     }
 }
 
-async fn load_session(dir: PathBuf, meta: LiveMeta) -> VxResult<LiveSession> {
+async fn load_session(
+    dir: PathBuf,
+    meta: LiveMeta,
+    hub_tx: broadcast::Sender<String>,
+) -> VxResult<LiveSession> {
     let bytes = frame_bytes(meta.mode) as u64;
     let path = dir.join("audio.pcm");
     let file = tokio::fs::OpenOptions::new()
@@ -397,7 +496,9 @@ async fn load_session(dir: PathBuf, meta: LiveMeta) -> VxResult<LiveSession> {
     }
     let mut file = file;
     file.seek(SeekFrom::End(0)).await?;
-    let stitcher = Stitcher::restore(meta.mode.channels(), read_finals(&dir));
+    let finals = read_finals(&dir);
+    let final_seq = finals.len() as u64;
+    let stitcher = Stitcher::restore(meta.mode.channels(), finals);
     Ok(LiveSession {
         id: meta.id,
         mode: meta.mode,
@@ -416,6 +517,9 @@ async fn load_session(dir: PathBuf, meta: LiveMeta) -> VxResult<LiveSession> {
         attached: AtomicUsize::new(0),
         attach_gen: watch::channel(0).0,
         last_audio: Mutex::new(tokio::time::Instant::now()),
+        hub_tx,
+        interim: Mutex::new(HashMap::new()),
+        final_seq: AtomicU64::new(final_seq),
     })
 }
 
@@ -428,6 +532,13 @@ pub async fn recover(state: &Arc<AppState>) -> usize {
             continue;
         }
         match state.live.get(meta.id).await {
+            Ok(Some(session)) if meta.mirror => {
+                // Live words of a recording another path saves: the recorder that fed it is gone with
+                // the old daemon (the desktop recorder recovers its own capture), so it is closed.
+                if let Err(err) = finalize_mirror(&session, false) {
+                    tracing::warn!(error = %err, session = %meta.id, "could not close a live-words session");
+                }
+            }
             Ok(Some(session)) => {
                 if meta.status == LiveStatus::Finalizing {
                     session.request_stop(session.frames());
@@ -448,9 +559,9 @@ fn ensure_worker(state: &Arc<AppState>, session: &Arc<LiveSession>) {
     if session.worker_started.swap(true, Ordering::SeqCst) {
         return;
     }
-    // Meetings and think-out-loud sessions: dictation belongs to the dictation path and keeps
-    // its own lifetime.
-    if session.mode != LiveMode::Dictation {
+    // Meetings, think-out-loud and live-words sessions: dictation belongs to the dictation path
+    // and keeps its own lifetime.
+    if session.mode != LiveMode::Dictation || session.meta().mirror {
         tokio::spawn(finish_if_abandoned(session.clone(), abandoned_after()));
     }
     let (state, session) = (state.clone(), session.clone());
@@ -486,6 +597,13 @@ async fn finish_if_abandoned(s: Arc<LiveSession>, limit: Duration) {
         s.request_stop(frames);
         return;
     }
+}
+
+/// The name the microphone channel goes by: Settings › Your name, else "Me" (as in the saved transcript).
+pub fn host_label(state: &AppState) -> String {
+    crate::transcript_export::host_name(state)
+        .map(|n| n.trim().to_owned())
+        .unwrap_or_else(|| vx_providers::transcript_doc::DEFAULT_HOST_NAME.to_owned())
 }
 
 fn deepgram_key(state: &AppState) -> Option<String> {
@@ -564,7 +682,8 @@ async fn run_worker(state: &Arc<AppState>, s: &Arc<LiveSession>) -> bool {
             }
             continue;
         };
-        match stream_once(s, &key, start, &mut frames_rx, &mut stop_rx).await {
+        let host = host_label(state);
+        match stream_once(s, &key, &host, start, &mut frames_rx, &mut stop_rx).await {
             Ok(ConnectionEnd::Flushed { through }) => {
                 backoff = Backoff { attempt: 0 };
                 offline_after_stop = None;
@@ -630,6 +749,7 @@ fn read_frame(file: &mut std::fs::File, frame: u64, bytes: usize) -> std::io::Re
 async fn stream_once(
     s: &Arc<LiveSession>,
     key: &str,
+    host: &str,
     start: u64,
     frames_rx: &mut watch::Receiver<u64>,
     stop_rx: &mut watch::Receiver<Option<u64>>,
@@ -732,7 +852,7 @@ async fn stream_once(
         tokio::select! {
             biased;
             msg = stream.next() => match msg {
-                Some(Ok(tungstenite::Message::Text(text))) => handle_deepgram_text(s, &mut finals, text.as_str()),
+                Some(Ok(tungstenite::Message::Text(text))) => handle_deepgram_text(s, &mut finals, host, text.as_str()),
                 Some(Ok(tungstenite::Message::Close(frame))) => {
                     return Ok(match closing {
                         Some(through) => ConnectionEnd::Flushed { through },
@@ -773,19 +893,22 @@ async fn stream_once(
     }
 }
 
-fn piece_json(mode: LiveMode, p: &LivePiece) -> serde_json::Value {
+/// One live piece as viewers get it. The label is the one the saved transcript gives the same
+/// voice: the microphone is `host` (Settings › Your name), the meeting tab's voices "Remote n",
+/// a one-channel recording's voices "Speaker n".
+fn piece_json(mode: LiveMode, p: &LivePiece, host: &str) -> serde_json::Value {
     let label = match (mode, p.channel, p.speaker) {
-        (LiveMode::Meeting, 0, _) => "Me".to_owned(),
+        (LiveMode::Meeting, 0, _) => host.to_owned(),
         (LiveMode::Meeting, _, Some(n)) => format!("Remote {}", n + 1),
         (LiveMode::Meeting, _, None) => "Remote".to_owned(),
         (LiveMode::Dictation, _, n) => format!("Speaker {}", n.unwrap_or(0) + 1),
         // One person thinking aloud: diarization splitting the voice is not a second speaker.
-        (LiveMode::Think, _, _) => "Me".to_owned(),
+        (LiveMode::Think, _, _) => host.to_owned(),
     };
     json!({"channel": p.channel, "speaker": p.speaker, "label": label, "start": p.start, "end": p.end, "text": p.text})
 }
 
-fn handle_deepgram_text(s: &LiveSession, finals: &mut std::fs::File, text: &str) {
+fn handle_deepgram_text(s: &LiveSession, finals: &mut std::fs::File, host: &str, text: &str) {
     use std::io::Write;
     let event = match parse_live_message(text) {
         Ok(e) => e,
@@ -796,8 +919,12 @@ fn handle_deepgram_text(s: &LiveSession, finals: &mut std::fs::File, text: &str)
     };
     match event {
         LiveEvent::Results(result) => {
-            let stitched = s.stitcher.lock().ok().and_then(|mut st| st.apply(&result));
-            match stitched {
+            // Applied, numbered and cached under the stitcher lock, so a viewer's snapshot (taken
+            // under the same lock) and the events after it never overlap or leave a gap.
+            let Ok(mut st) = s.stitcher.lock() else {
+                return;
+            };
+            match st.apply(&result) {
                 Some(Stitched::Final(committed)) => {
                     if let Ok(line) = serde_json::to_string(&committed) {
                         let _ = writeln!(finals, "{line}");
@@ -805,16 +932,28 @@ fn handle_deepgram_text(s: &LiveSession, finals: &mut std::fs::File, text: &str)
                     let pieces: Vec<_> = committed
                         .pieces
                         .iter()
-                        .map(|p| piece_json(s.mode, p))
+                        .map(|p| piece_json(s.mode, p, host))
                         .collect();
-                    s.emit(json!({"type": "transcript", "final": true, "channel": committed.channel, "committed_until": committed.committed_until, "pieces": pieces}));
+                    let seq = s.final_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    if let Ok(mut interim) = s.interim.lock() {
+                        interim.remove(&committed.channel);
+                    }
+                    s.emit(json!({"type": "transcript", "final": true, "seq": seq, "channel": committed.channel, "committed_until": committed.committed_until, "pieces": pieces}));
                 }
                 Some(Stitched::Interim { channel, pieces }) => {
-                    let pieces: Vec<_> = pieces.iter().map(|p| piece_json(s.mode, p)).collect();
-                    s.emit(json!({"type": "transcript", "final": false, "channel": channel, "pieces": pieces}));
+                    let pieces: Vec<_> = pieces
+                        .iter()
+                        .map(|p| piece_json(s.mode, p, host))
+                        .collect();
+                    if let Ok(mut interim) = s.interim.lock() {
+                        interim.insert(channel, pieces.clone());
+                    }
+                    let seq = s.final_seq.load(Ordering::SeqCst);
+                    s.emit(json!({"type": "transcript", "final": false, "seq": seq, "channel": channel, "pieces": pieces}));
                 }
                 None => {}
             }
+            drop(st);
         }
         LiveEvent::SpeechStarted { channel, timestamp } => {
             s.emit(json!({"type": "vad", "event": "speech_started", "channel": channel, "t": timestamp}));
@@ -920,6 +1059,9 @@ fn layout_of(mode: LiveMode) -> ChannelLayout {
 /// Turn the finished session into a meeting: FLAC in the recordings folder, transcript saved,
 /// notes (and Drive) queued; or, if live transcription did not finish, batch transcription queued.
 async fn finalize(state: &Arc<AppState>, s: &Arc<LiveSession>, transcribed: bool) -> VxResult<()> {
+    if s.meta().mirror {
+        return finalize_mirror(s, transcribed);
+    }
     s.sync().await?;
     s.update_meta(|m| {
         m.status = LiveStatus::Finalizing;
@@ -1025,20 +1167,39 @@ async fn finalize(state: &Arc<AppState>, s: &Arc<LiveSession>, transcribed: bool
     Ok(())
 }
 
+/// End a live-words session: its words were shown, the recording itself is saved by the path
+/// that made it (the desktop recorder's FLAC, the phone's upload). No meeting, no FLAC; the folder
+/// is deleted (it is in memory until the daemon restarts, so a late reconnect hears it ended).
+fn finalize_mirror(s: &LiveSession, transcribed: bool) -> VxResult<()> {
+    if let Ok(mut interim) = s.interim.lock() {
+        interim.clear();
+    }
+    s.update_meta(|m| {
+        m.status = LiveStatus::Finalized;
+        m.ended_at.get_or_insert_with(Utc::now);
+    })?;
+    if let Err(err) = std::fs::remove_dir_all(&s.dir) {
+        tracing::warn!(session = %s.id, error = %err, "could not delete a finished live-words folder");
+    }
+    let meta = s.meta();
+    tracing::info!(session = %s.id, frames = s.frames(), "live-words session ended");
+    s.emit(json!({"type": "finalized", "session_id": s.id, "meeting_id": meta.meeting_id, "transcribed": transcribed, "mirror": true}));
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------------------------
 // HTTP / WebSocket
 
+/// The extension (desktop owner) streams meetings, dictation and think-out-loud here; a paired
+/// phone streams only live-words sessions ([`Hello::mirror`]), each its own.
 pub async fn live_ws_handler(
     State(state): State<Arc<AppState>>,
     Extension(caller): Extension<Caller>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if let Err(err) = require_local_owner(&caller) {
-        return err.into_response();
-    }
     ws.protocols([LIVE_PROTOCOL])
         .max_message_size(1 << 20)
-        .on_upgrade(move |socket| serve_extension(state, socket))
+        .on_upgrade(move |socket| serve_extension(state, socket, caller))
 }
 
 async fn send_json(socket: &mut WebSocket, value: serde_json::Value) -> bool {
@@ -1048,7 +1209,7 @@ async fn send_json(socket: &mut WebSocket, value: serde_json::Value) -> bool {
         .is_ok()
 }
 
-async fn serve_extension(state: Arc<AppState>, mut socket: WebSocket) {
+async fn serve_extension(state: Arc<AppState>, mut socket: WebSocket, caller: Caller) {
     let hello = match tokio::time::timeout(Duration::from_secs(10), socket.recv()).await {
         Ok(Some(Ok(Message::Text(text)))) => serde_json::from_str::<Hello>(text.as_str()),
         _ => {
@@ -1071,7 +1232,25 @@ async fn serve_extension(state: Arc<AppState>, mut socket: WebSocket) {
             return;
         }
     };
-    let session = match state.live.open(&hello).await {
+    let opener = match &caller {
+        Caller::LocalOwner => Opener {
+            origin: None,
+            client: Some(if hello.mirror { "Live words" } else { "Chrome extension" }.into()),
+        },
+        Caller::Device(device) if hello.mirror => Opener {
+            origin: Some(format!("device:{}", device.id)),
+            client: Some(device.device_name.chars().take(60).collect()),
+        },
+        Caller::Device(_) => {
+            let _ = send_json(
+                &mut socket,
+                json!({"type": "error", "fatal": true, "message": "a paired device streams live words only (mirror); its recording is uploaded"}),
+            )
+            .await;
+            return;
+        }
+    };
+    let session = match state.live.open(&hello, opener).await {
         Ok(s) => s,
         Err(err) => {
             // A disk error (full disk) passes: the extension keeps the audio and tries again. A refusal does not.
@@ -1086,10 +1265,11 @@ async fn serve_extension(state: Arc<AppState>, mut socket: WebSocket) {
     };
     let meta = session.meta();
     let mut events = session.events.subscribe();
+    let host = host_label(&state);
     let pieces: Vec<_> = session
         .pieces()
         .iter()
-        .map(|p| piece_json(session.mode, p))
+        .map(|p| piece_json(session.mode, p, &host))
         .collect();
     // Only frames that are on disk count as held: the extension deletes its own copy of everything below.
     let held = match session.sync().await {
@@ -1114,6 +1294,7 @@ async fn serve_extension(state: Arc<AppState>, mut socket: WebSocket) {
     let mut gen_rx = session.attach_gen.subscribe();
     session.attached.fetch_add(1, Ordering::SeqCst);
     ensure_worker(&state, &session);
+    session.emit(session.summary(&host));
 
     let mut acked = held;
     let mut tick = tokio::time::interval(Duration::from_millis(300));
@@ -1197,9 +1378,15 @@ pub async fn list_sessions_handler(
     Extension(caller): Extension<Caller>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_local_owner(&caller)?;
-    Ok(Json(
-        json!({ "sessions": state.live.list().into_iter().take(100).collect::<Vec<_>>() }),
-    ))
+    // The extension's recordings list: live-words sessions are not recordings of their own.
+    let sessions: Vec<_> = state
+        .live
+        .list()
+        .into_iter()
+        .filter(|m| !m.mirror)
+        .take(100)
+        .collect();
+    Ok(Json(json!({ "sessions": sessions })))
 }
 
 async fn session_or_404(state: &AppState, id: Uuid) -> ApiResult<Arc<LiveSession>> {
@@ -1217,7 +1404,12 @@ pub async fn get_session_handler(
 ) -> ApiResult<Json<serde_json::Value>> {
     require_local_owner(&caller)?;
     let s = session_or_404(&state, id).await?;
-    let pieces: Vec<_> = s.pieces().iter().map(|p| piece_json(s.mode, p)).collect();
+    let host = host_label(&state);
+    let pieces: Vec<_> = s
+        .pieces()
+        .iter()
+        .map(|p| piece_json(s.mode, p, &host))
+        .collect();
     Ok(Json(
         json!({"meta": s.meta(), "frames": s.frames(), "finals": pieces}),
     ))
@@ -1286,9 +1478,178 @@ pub async fn finish_session_handler(
     Ok(Json(json!({"status": "finalizing", "frames": s.frames()})))
 }
 
+/// `/ws/live/watch`: every live session as it happens, for the dashboard and the phone (owner or
+/// paired device; read-only). First a `snapshot` of the sessions running now (each with its finals
+/// so far, the current interim words and `final_seq`), then each session's events tagged with
+/// `session_id`. A viewer that falls behind gets a fresh snapshot instead of a hole in the text.
+pub async fn watch_ws_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(_caller): Extension<Caller>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    ws.protocols([WATCH_PROTOCOL])
+        .on_upgrade(move |socket| serve_watcher(state, socket))
+}
+
+fn snapshot(state: &AppState) -> serde_json::Value {
+    let host = host_label(state);
+    let sessions: Vec<_> = state
+        .live
+        .running()
+        .iter()
+        .map(|s| s.summary(&host))
+        .collect();
+    json!({"type": "snapshot", "sessions": sessions})
+}
+
+async fn serve_watcher(state: Arc<AppState>, mut socket: WebSocket) {
+    // Subscribed before the snapshot is taken: nothing that happens in between is missed, and
+    // `final_seq` lets the viewer drop what the snapshot already has.
+    let mut feed = state.live.subscribe();
+    if !send_json(&mut socket, snapshot(&state)).await {
+        return;
+    }
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
+    heartbeat.tick().await;
+    loop {
+        tokio::select! {
+            incoming = socket.recv() => match incoming {
+                Some(Ok(Message::Text(text))) if text.as_str().contains("\"ping\"") => {
+                    if !send_json(&mut socket, json!({"type": "pong"})).await { break; }
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(_)) => {}
+            },
+            event = feed.recv() => match event {
+                Ok(text) => {
+                    if socket.send(Message::Text(text.into())).await.is_err() { break; }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    feed = feed.resubscribe();
+                    if !send_json(&mut socket, snapshot(&state)).await { break; }
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
+            _ = heartbeat.tick() => {
+                if !send_json(&mut socket, json!({"type": "heartbeat"})).await { break; }
+            }
+        }
+    }
+}
+
+/// Live words for a recording made by the daemon's own recorder (Record, Think out loud, the
+/// tray, auto-detection). The capturer stages 16 kHz 16-bit stereo PCM (left = microphone,
+/// right = speaker monitor) in `recordings/.<id>.pcm.partial` as it records; this follows that
+/// file into a live-words session (both channels for Record, the microphone only for Think out
+/// loud) until the capture ends. The recording itself is untouched: it is saved and transcribed
+/// as before.
+pub fn mirror_native_capture(state: &Arc<AppState>, capture_id: Uuid, think: bool, title: String) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        if let Err(err) = follow_native_capture(&state, capture_id, think, title).await {
+            tracing::warn!(error = %err, %capture_id, "live words for the desktop recording stopped; the recording itself goes on");
+        }
+    });
+}
+
+async fn follow_native_capture(
+    state: &Arc<AppState>,
+    capture_id: Uuid,
+    think: bool,
+    title: String,
+) -> VxResult<()> {
+    let mode = if think { LiveMode::Think } else { LiveMode::Meeting };
+    let hello = Hello {
+        session_id: Uuid::new_v4(),
+        mode,
+        title: Some(title),
+        url: None,
+        started_at: Some(Utc::now()),
+        sample_rate: LIVE_SAMPLE_RATE,
+        frame_ms: FRAME_MS,
+        mirror: true,
+    };
+    let session = state
+        .live
+        .open(
+            &hello,
+            Opener {
+                origin: Some("desktop".into()),
+                client: Some("This computer".into()),
+            },
+        )
+        .await?;
+    session.update_meta(|m| m.meeting_id = Some(capture_id))?;
+    session.attached.fetch_add(1, Ordering::SeqCst);
+    ensure_worker(state, &session);
+    session.emit(session.summary(&host_label(state)));
+    let fed = feed_native(state, &session, capture_id, think).await;
+    let frames = session.frames();
+    let _ = session.sync().await;
+    session.request_stop(frames);
+    session.attached.fetch_sub(1, Ordering::SeqCst);
+    fed
+}
+
+async fn feed_native(
+    state: &AppState,
+    session: &LiveSession,
+    capture_id: Uuid,
+    think: bool,
+) -> VxResult<()> {
+    use tokio::io::AsyncReadExt;
+    const STEREO_FRAME: usize = SAMPLES_PER_FRAME * 4;
+    let path = state
+        .paths
+        .recordings_dir
+        .join(format!(".{capture_id}.pcm.partial"));
+    let active = || async { state.capturer.active_session().await == Some(capture_id) };
+    let mut file = loop {
+        match tokio::fs::File::open(&path).await {
+            Ok(f) => break f,
+            Err(_) if active().await => tokio::time::sleep(Duration::from_millis(50)).await,
+            Err(_) => return Ok(()), // ended (or failed) before any audio was staged
+        }
+    };
+    let mut pending: Vec<u8> = Vec::with_capacity(STEREO_FRAME * 4);
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut seq = 0u64;
+    loop {
+        // Read the state first: once the capture has ended, one more read takes the last ticks.
+        let still = active().await;
+        loop {
+            let n = file.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            pending.extend_from_slice(&chunk[..n]);
+        }
+        let whole = pending.len() / STEREO_FRAME * STEREO_FRAME;
+        for frame in pending[..whole].chunks_exact(STEREO_FRAME) {
+            let pcm: Vec<u8> = if think {
+                // The microphone only, as the saved Think out loud recording.
+                frame.chunks_exact(4).flat_map(|s| [s[0], s[1]]).collect()
+            } else {
+                frame.to_vec()
+            };
+            session.write_frame(seq, &pcm).await?;
+            seq += 1;
+        }
+        if whole > 0 {
+            pending.drain(..whole);
+            session.touch();
+        }
+        if !still {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vx_core::{AudioCapturer, CaptureConfig};
 
     fn hello(id: Uuid, mode: LiveMode) -> Hello {
         Hello {
@@ -1299,6 +1660,14 @@ mod tests {
             started_at: None,
             sample_rate: LIVE_SAMPLE_RATE,
             frame_ms: FRAME_MS,
+            mirror: false,
+        }
+    }
+
+    fn owner() -> Opener {
+        Opener {
+            origin: None,
+            client: None,
         }
     }
 
@@ -1311,7 +1680,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("vx-live-{}", Uuid::new_v4()));
         let hub = LiveHub::new(&root);
         let id = Uuid::new_v4();
-        let s = hub.open(&hello(id, LiveMode::Meeting)).await.unwrap();
+        let s = hub.open(&hello(id, LiveMode::Meeting), owner()).await.unwrap();
         assert_eq!(s.meta().title, "Standup", "control characters are dropped");
         assert_eq!(frame_bytes(LiveMode::Meeting), 6400);
 
@@ -1351,9 +1720,9 @@ mod tests {
         assert!(bytes[..6400].iter().all(|b| *b == 1) && bytes[6400..].iter().all(|b| *b == 2));
 
         // Opening the same id again (extension reconnect) continues where the disk is.
-        let again = hub.open(&hello(id, LiveMode::Meeting)).await.unwrap();
+        let again = hub.open(&hello(id, LiveMode::Meeting), owner()).await.unwrap();
         assert_eq!(again.frames(), 2);
-        assert!(hub.open(&hello(id, LiveMode::Dictation)).await.is_err());
+        assert!(hub.open(&hello(id, LiveMode::Dictation), owner()).await.is_err());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1363,7 +1732,7 @@ mod tests {
         let id = Uuid::new_v4();
         {
             let hub = LiveHub::new(&root);
-            let s = hub.open(&hello(id, LiveMode::Dictation)).await.unwrap();
+            let s = hub.open(&hello(id, LiveMode::Dictation), owner()).await.unwrap();
             for seq in 0..3 {
                 s.write_frame(seq, &frame(LiveMode::Dictation, seq as u8))
                     .await
@@ -1448,7 +1817,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("vx-live-{}", Uuid::new_v4()));
         let hub = LiveHub::new(&root);
         let s = hub
-            .open(&hello(Uuid::new_v4(), LiveMode::Meeting))
+            .open(&hello(Uuid::new_v4(), LiveMode::Meeting), owner())
             .await
             .unwrap();
         for seq in 0..30 {
@@ -1490,7 +1859,7 @@ mod tests {
     async fn a_think_session_is_saved_mono_and_queued_for_the_prerecorded_pass() {
         let (state, root) = crate::test_support::test_state();
         let id = Uuid::new_v4();
-        let s = state.live.open(&hello(id, LiveMode::Think)).await.unwrap();
+        let s = state.live.open(&hello(id, LiveMode::Think), owner()).await.unwrap();
         assert_eq!(frame_bytes(LiveMode::Think), 3200, "one channel");
         for seq in 0..10 {
             s.write_frame(seq, &frame(LiveMode::Think, 0))
@@ -1518,6 +1887,184 @@ mod tests {
         )
         .unwrap();
         assert_eq!((channels, frames), (1, 16_000), "ten 100 ms frames");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn dg_result(channel: u8, start: f64, is_final: bool, words: &[(&str, f64, u32)]) -> String {
+        let words: Vec<_> = words
+            .iter()
+            .map(|(w, t, spk)| json!({"word": w.to_lowercase(), "punctuated_word": w, "start": t, "end": t + 0.3, "confidence": 0.99, "speaker": spk}))
+            .collect();
+        let transcript = words
+            .iter()
+            .map(|w| w["punctuated_word"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        json!({
+            "type": "Results", "channel_index": [channel, 2], "duration": 1.0, "start": start,
+            "is_final": is_final, "speech_final": is_final, "from_finalize": false,
+            "channel": {"alternatives": [{"transcript": transcript, "confidence": 0.98, "words": words}]},
+            "metadata": {"request_id": "r", "model_info": {"name": "general-nova-3", "version": "x", "arch": "nova-3"}, "model_uuid": "u"}
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn live_labels_are_the_names_the_saved_transcript_uses() {
+        let piece = |channel, speaker| LivePiece {
+            channel,
+            speaker,
+            start: 0.0,
+            end: 1.0,
+            text: "Hi.".into(),
+            confidence: None,
+        };
+        let label = |mode, p: LivePiece| piece_json(mode, &p, "Chris")["label"].clone();
+        assert_eq!(label(LiveMode::Meeting, piece(0, Some(0))), "Chris");
+        assert_eq!(label(LiveMode::Meeting, piece(1, Some(0))), "Remote 1");
+        assert_eq!(label(LiveMode::Meeting, piece(1, Some(1))), "Remote 2");
+        assert_eq!(label(LiveMode::Think, piece(0, Some(1))), "Chris");
+        assert_eq!(label(LiveMode::Dictation, piece(0, Some(1))), "Speaker 2");
+    }
+
+    #[tokio::test]
+    async fn viewers_get_numbered_finals_the_current_interim_and_no_line_twice() {
+        let root = std::env::temp_dir().join(format!("vx-live-{}", Uuid::new_v4()));
+        let hub = LiveHub::new(&root);
+        let mut feed = hub.subscribe();
+        let s = hub
+            .open(&hello(Uuid::new_v4(), LiveMode::Meeting), owner())
+            .await
+            .unwrap();
+        s.stitcher.lock().unwrap().begin_connection(0.0);
+        let mut finals = tempfile_in(&root);
+        handle_deepgram_text(&s, &mut finals, "Chris", &dg_result(0, 0.0, false, &[("Good", 0.1, 0)]));
+        // A viewer that opens mid-sentence sees the interim words.
+        let snap = s.summary("Chris");
+        assert_eq!(snap["final_seq"], 0);
+        assert_eq!(snap["interim"]["0"][0]["text"], "Good");
+        assert_eq!(snap["interim"]["0"][0]["label"], "Chris");
+        handle_deepgram_text(&s, &mut finals, "Chris", &dg_result(0, 0.0, true, &[("Good", 0.1, 0), ("morning.", 0.5, 0)]));
+        handle_deepgram_text(&s, &mut finals, "Chris", &dg_result(1, 0.0, true, &[("Hello.", 0.2, 1)]));
+        let snap = s.summary("Chris");
+        assert_eq!(snap["final_seq"], 2);
+        assert!(snap["interim"].as_object().unwrap().is_empty(), "a final clears its channel's interim");
+        let labels: Vec<_> = snap["finals"].as_array().unwrap().iter().map(|p| p["label"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(labels, ["Chris", "Remote 2"]);
+        let mut seen = Vec::new();
+        while let Ok(text) = feed.try_recv() {
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v["session_id"], json!(s.id), "every feed event names its session");
+            if v["type"] == "transcript" {
+                seen.push((v["final"].as_bool().unwrap(), v["seq"].as_u64().unwrap()));
+            }
+        }
+        assert_eq!(seen, [(false, 0), (true, 1), (true, 2)]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn tempfile_in(root: &Path) -> std::fs::File {
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::File::create(root.join(format!("finals-{}.jsonl", Uuid::new_v4()))).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_live_words_session_belongs_to_its_opener_and_ends_without_a_meeting() {
+        let (state, root) = crate::test_support::test_state();
+        let id = Uuid::new_v4();
+        let mut h = hello(id, LiveMode::Dictation);
+        h.mirror = true;
+        let phone = || Opener {
+            origin: Some("device:1".into()),
+            client: Some("Pixel".into()),
+        };
+        let s = state.live.open(&h, phone()).await.unwrap();
+        assert!(state.live.open(&h, owner()).await.is_err(), "the owner's extension cannot take a phone's session");
+        let other = Opener {
+            origin: Some("device:2".into()),
+            client: None,
+        };
+        assert!(state.live.open(&h, other).await.is_err(), "nor can another phone");
+        let mut plain = hello(id, LiveMode::Dictation);
+        plain.mirror = false;
+        assert!(state.live.open(&plain, phone()).await.is_err(), "a live-words session stays one");
+        for seq in 0..5 {
+            s.write_frame(seq, &frame(LiveMode::Dictation, 1)).await.unwrap();
+        }
+        let mut feed = state.live.subscribe();
+        finalize(&state, &s, true).await.unwrap();
+        assert!(state.db.get_meeting(id).unwrap().is_none(), "no meeting of its own");
+        assert!(!state.paths.recordings_dir.join(format!("{id}.flac")).exists(), "no FLAC");
+        assert!(!s.dir.exists(), "its folder is gone");
+        assert_eq!(s.meta().status, LiveStatus::Finalized);
+        let ended: serde_json::Value = serde_json::from_str(&feed.try_recv().unwrap()).unwrap();
+        assert_eq!((ended["type"].as_str(), ended["mirror"].as_bool()), (Some("finalized"), Some(true)));
+        assert!(state.live.list().iter().all(|m| m.id != id));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn the_desktop_recorders_staged_audio_is_followed_into_live_words() {
+        let (state, root) = crate::test_support::test_state();
+        for think in [false, true] {
+            let capture_id = Uuid::new_v4();
+            std::fs::create_dir_all(&state.paths.recordings_dir).unwrap();
+            state
+                .capturer
+                .start(CaptureConfig {
+                    session_id: capture_id,
+                    output_dir: state.paths.recordings_dir.clone(),
+                    sample_rate: 16_000,
+                    format: AudioFormat::Flac,
+                    mic_source_override: None,
+                    monitor_source_override: None,
+                    auto_detect_speakerphone: false,
+                    mic_only: think,
+                })
+                .await
+                .unwrap();
+            let mode = if think { LiveMode::Think } else { LiveMode::Meeting };
+            let mut h = hello(Uuid::new_v4(), mode);
+            h.mirror = true;
+            let s = state
+                .live
+                .open(&h, Opener { origin: Some("desktop".into()), client: None })
+                .await
+                .unwrap();
+            let raw = state.paths.recordings_dir.join(format!(".{capture_id}.pcm.partial"));
+            // 2.5 frames of stereo: left = 100, right = -7.
+            let stereo: Vec<u8> = (0..SAMPLES_PER_FRAME * 5 / 2)
+                .flat_map(|_| [100i16.to_le_bytes(), (-7i16).to_le_bytes()].concat())
+                .collect();
+            std::fs::write(&raw, &stereo).unwrap();
+            let feeder = {
+                let (state, s) = (state.clone(), s.clone());
+                tokio::spawn(async move { feed_native(&state, &s, capture_id, think).await })
+            };
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while s.frames() < 2 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("frames followed while recording");
+            // The capture writes the rest of the frame, then stops.
+            let mut f = std::fs::OpenOptions::new().append(true).open(&raw).unwrap();
+            std::io::Write::write_all(&mut f, &stereo[..SAMPLES_PER_FRAME * 2]).unwrap();
+            let _ = state.capturer.stop(capture_id).await;
+            tokio::time::timeout(Duration::from_secs(5), feeder).await.unwrap().unwrap().unwrap();
+            assert_eq!(s.frames(), 3, "every whole frame, including the last ticks");
+            s.sync().await.unwrap();
+            let pcm = std::fs::read(s.dir.join("audio.pcm")).unwrap();
+            let samples: Vec<i16> = pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+            if think {
+                assert_eq!(samples.len(), 3 * SAMPLES_PER_FRAME, "the microphone only");
+                assert!(samples.iter().all(|v| *v == 100));
+            } else {
+                assert_eq!(samples.len(), 3 * SAMPLES_PER_FRAME * 2, "microphone and speakers");
+                assert_eq!(&samples[..4], &[100, -7, 100, -7]);
+            }
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 

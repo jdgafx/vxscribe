@@ -206,6 +206,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/ws/levels", get(levels_ws_handler))
         .route("/ws/live", get(crate::live::live_ws_handler))
+        .route("/ws/live/watch", get(crate::live::watch_ws_handler))
         .route(
             "/api/live/sessions",
             get(crate::live::list_sessions_handler),
@@ -291,11 +292,18 @@ fn find_meeting(state: &AppState, id: &str) -> ApiResult<MeetingRecord> {
         .ok_or_else(|| VxError::NotFound(format!("meeting {id}")))?)
 }
 
+/// The meeting, plus `speaker_labels`: each raw speaker id in its transcript and the name the
+/// transcript export gives it (Settings › Your name for the microphone, "Remote n", "Speaker n"),
+/// so the meeting page (desktop or phone) never shows "Channel 0".
 async fn get_meeting_handler(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
-) -> ApiResult<Json<MeetingRecord>> {
-    Ok(Json(find_meeting(&state, &id)?))
+) -> ApiResult<Json<serde_json::Value>> {
+    let meeting = find_meeting(&state, &id)?;
+    let labels = crate::transcript_export::speaker_labels(&state, &meeting);
+    let mut value = serde_json::to_value(&meeting).map_err(VxError::from)?;
+    value["speaker_labels"] = json!(labels);
+    Ok(Json(value))
 }
 
 /// Drive as the connected accounts' tokens reach it (the same one the pipeline publishes with).
