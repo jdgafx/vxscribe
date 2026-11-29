@@ -264,7 +264,8 @@ pub fn tray_status(
     if let Some(m) = meetings.iter().find(|m| {
         m.error_message
             .as_deref()
-            .is_some_and(|e| e.starts_with("Waiting for the "))
+            // "Waiting for a ..." is how notes written before 2026-11-29 say it.
+            .is_some_and(|e| e.starts_with("Waiting for the ") || e.starts_with("Waiting for a "))
             && m.status != MeetingStatus::Failed
             && m.status != MeetingStatus::Completed
     }) {
@@ -544,6 +545,20 @@ mod tests {
                 && silent.contains("had no speech in it"),
             "no speech is not something to act on: {silent}"
         );
+
+        for note in [
+            "Waiting for the OpenRouter API key (API key is not configured). Add it in Settings › Providers; this meeting continues by itself once it is saved.",
+            "Waiting for a Openrouter key (API key is not configured). Add it in Settings › Providers; this meeting continues by itself once it is saved.",
+        ] {
+            m.status = MeetingStatus::Summarizing;
+            m.error_message = Some(note.into());
+            state.db.upsert_meeting(&m).unwrap();
+            let waiting = said(&mut tray, current_status(&state).await);
+            assert!(
+                waiting.starts_with("VXScribe: needs attention: Waiting for"),
+                "a meeting parked for a key is called out: {waiting}"
+            );
+        }
 
         m.status = MeetingStatus::Failed;
         m.error_message = Some("provider deepgram request failed: HTTP 401".into());
