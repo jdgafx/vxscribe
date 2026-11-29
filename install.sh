@@ -760,9 +760,10 @@ register_native_host() {
 # Chrome loads an extension that is not from the Chrome Web Store only when the user clicks
 # Load unpacked on chrome://extensions (Chrome 137+ ignores --load-extension, and a DevTools load
 # is gone at the next start). So for each profile picked here the installer registers the
-# pairing helper, opens chrome://extensions in that profile (turning Developer mode on when the
-# browser already has a DevTools port), puts the folder path on the clipboard, and then reads
-# the profile's Preferences (read-only) until VX Scribe shows up there or the user skips it.
+# pairing helper, opens a window in that profile (chrome://extensions itself, with Developer
+# mode turned on, when the browser already has a DevTools port for it; Chrome ignores
+# chrome:// addresses on its command line), puts the folder path on the clipboard, and then
+# reads the profile's Preferences (read-only) until VX Scribe shows up there or the user skips.
 
 copy_to_clipboard() {
   local text=$1
@@ -923,9 +924,10 @@ setup_profile() {
   elif [ "$DRY_RUN" = 1 ]; then
     node "$tool" open --dry-run --dir "$P_DIR" --profile "$P_PROFILE" 2>&1 | sed 's/^/    [dry-run] /' || true
   else
-    say "Open chrome://extensions in this profile yourself (nothing was opened: --no-browser, VX_INSTALL_NO_OPEN=1 or no terminal)."
+    say "Open this profile yourself (nothing was opened: --no-browser, VX_INSTALL_NO_OPEN=1 or no terminal)."
   fi
-  say "Turn on Developer mode, click ${C_BOLD}Load unpacked${C_RESET}, and in the folder picker $paste_keys:"
+  say "In this profile's window go to ${C_BOLD}chrome://extensions${C_RESET} (type it in the address bar), turn on"
+  say "Developer mode, click ${C_BOLD}Load unpacked${C_RESET}, and in the folder picker $paste_keys:"
   say "    ${C_BOLD}$extdir${C_RESET}"
 
   if [ "$DRY_RUN" = 1 ]; then
@@ -967,7 +969,8 @@ browser_profiles_step() {
   local tool out l n total
   tool=$(profiles_tool)
   PROFILE_ROWS=(); PROFILE_RESULTS=""; HOST_DIRS_DONE=""; SANDBOX_COPIES=""; PICTURES_SHOWN=0; PICKS=""
-  if [ "$DRY_RUN" = 1 ] && { ! have node || [ -n "$FORCE_OS" ]; }; then
+  # A dry-run from the web has no source checkout (the clone is only printed), so no tool either.
+  if [ "$DRY_RUN" = 1 ] && { ! have node || [ -n "$FORCE_OS" ] || [ ! -f "$tool" ]; }; then
     say "(dry-run) would list every Chrome, Chromium, Brave, Edge and Vivaldi profile here, register the"
     say "pairing helper in the ones you pick, and walk you through Load unpacked in each."
     return 0
@@ -1018,11 +1021,11 @@ welcome() {
   ${C_BOLD}Before you start, about Chrome:${C_RESET}
   At the end the installer lists every Chrome, Chromium, Brave, Edge and Vivaldi
   profile on this computer, and you pick the ones to use VX Scribe in. For each
-  one it opens chrome://extensions in that profile, where you turn on ${C_BOLD}Developer
-  mode${C_RESET} and click ${C_BOLD}Load unpacked${C_RESET}; the folder path is on your clipboard. Chrome
-  does not let any script do this click for you (its rule for extensions that are
-  not from the Chrome Web Store). The installer then checks that the profile has
-  VX Scribe before it moves on, or you skip that profile.
+  one it opens a window in that profile. There you go to chrome://extensions, turn
+  on ${C_BOLD}Developer mode${C_RESET} and click ${C_BOLD}Load unpacked${C_RESET}; the folder path is on your
+  clipboard. Chrome does not let any script do this click for you (its rule for
+  extensions that are not from the Chrome Web Store). The installer then checks
+  that the profile has VX Scribe before it moves on, or you skip that profile.
 
   Your Deepgram API key is asked for later, by the extension's first-run screen,
   not by this installer.

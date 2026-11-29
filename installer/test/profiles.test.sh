@@ -53,11 +53,16 @@ trap cleanup EXIT
 # Everything below runs with a temporary HOME and no display.
 export HOME="$T/home"
 unset XDG_CONFIG_HOME XDG_DATA_HOME DISPLAY WAYLAND_DISPLAY VX_CHROME_USER_DATA_DIR VX_CHROME_CDP_PORT VX_CHROME_BIN
+# Chrome finds the desktop's Wayland socket on its own (XDG_SESSION_TYPE, XDG_RUNTIME_DIR): take
+# both away too, so even a non-headless start could not draw on the real desktop.
+export XDG_SESSION_TYPE=tty
+mkdir -p "$T/run"; chmod 700 "$T/run"; export XDG_RUNTIME_DIR="$T/run"
 # Only the folders made here: not the folders of browsers that happen to be running on this computer.
 export VX_PROFILES_NO_PROCESS_DIRS=1
 mkdir -p "$HOME"
 
-# Start headless Chrome on a folder; print the DevTools port it opened.
+# Start headless Chrome on a folder; sets CHROME_PORT (the DevTools port it opened). Not run in
+# $(...), so the PID reaches PIDS and the cleanup can stop it.
 start_chrome() {
   local dir=$1 profile=$2 i
   rm -f "$dir/DevToolsActivePort"
@@ -65,7 +70,7 @@ start_chrome() {
     --no-first-run --no-default-browser-check --disable-gpu about:blank >"$T/chrome-$(basename "$dir").log" 2>&1 &
   PIDS+=("$!")
   for i in $(seq 1 300); do
-    [ -s "$dir/DevToolsActivePort" ] && { head -n 1 "$dir/DevToolsActivePort"; return 0; }
+    [ -s "$dir/DevToolsActivePort" ] && { CHROME_PORT=$(head -n 1 "$dir/DevToolsActivePort"); return 0; }
     sleep 0.1
   done
   echo "Chrome did not start on $dir (log: $T/chrome-$(basename "$dir").log)" >&2; return 1
@@ -201,7 +206,7 @@ check "  ... and says so" grep -q "session only" <<<"$msg"
 check "scan shows it as session, not loaded" test "$(field 8 "$(awk -F'\t' -v d="$DIR_SKIP" '$4 == d' <<<"$(node "$TOOL" list --tsv)")")" = session
 
 # ------------------------------------------- open: chrome://extensions over a DevTools port
-PORT=$(start_chrome "$DIR_ELSE" Default)
+start_chrome "$DIR_ELSE" Default; PORT=$CHROME_PORT
 R_RUN=$(awk -F'\t' -v d="$DIR_ELSE" '$4 == d && $5 == "Default"' <<<"$(node "$TOOL" list --tsv --dir "$DIR_ELSE")")
 check "scan sees the running browser" test "$(field 9 "$R_RUN")" = running
 check "  ... and its DevTools port" test "$(field 10 "$R_RUN")" = "$PORT"
@@ -212,6 +217,22 @@ check "  ... and chrome://extensions is open in that browser" grep -q "chrome://
 stop_chrome "$PORT" "$DIR_ELSE"
 DEVMODE=$(node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(j.extensions?.ui?.developer_mode === true)' "$DIR_ELSE/Default/Preferences")
 check "  ... Chrome saved Developer mode on in that profile" test "$DEVMODE" = true
+
+# ---------------------------- a fixed DevTools port, read from the browser's command line
+# Chrome writes no DevToolsActivePort for a fixed port, and its process title is one string with
+# the URL after the last flag: the scan must still get the folder and the port right.
+free_port() { node -e 'const s=require("net").createServer().listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close()})'; }
+for order in folder-last port-last; do
+  FP=$(free_port)
+  if [ "$order" = folder-last ]; then flags=(--remote-debugging-port="$FP" --user-data-dir="$DIR_ELSE")
+  else flags=(--user-data-dir="$DIR_ELSE" --remote-debugging-port="$FP"); fi
+  "$CHROME" --headless=new --no-first-run --no-default-browser-check --disable-gpu "${flags[@]}" about:blank >>"$T/chrome-fixed.log" 2>&1 &
+  PIDS+=("$!")
+  for i in $(seq 1 300); do curl -fs -o /dev/null "http://127.0.0.1:$FP/json/version" && break; sleep 0.1; done
+  R_FIX=$(awk -F'\t' -v d="$DIR_ELSE" '$4 == d && $5 == "Default"' <<<"$(node "$TOOL" list --tsv --dir "$DIR_ELSE")")
+  check "fixed port with the $order: scan reads port $FP from the command line" test "$(field 10 "$R_FIX")" = "$FP"
+  stop_chrome "$FP" "$DIR_ELSE"
+done
 
 echo
 echo "profiles.test.sh: $pass passed, $fail failed"

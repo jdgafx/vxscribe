@@ -405,9 +405,10 @@ function Install-VXScribe {
 
     # ------------------------------------------------------------------ browser profiles
     # Chrome loads an extension that is not from the Chrome Web Store only when the user clicks
-    # Load unpacked on chrome://extensions. For each profile picked here the wizard opens that
-    # page in the profile (turning Developer mode on when the browser already has a DevTools
-    # port), puts the folder path on the clipboard, and reads the profile's Preferences
+    # Load unpacked on chrome://extensions. For each profile picked here the wizard opens a
+    # window in the profile (chrome://extensions itself, with Developer mode turned on, when the
+    # browser already has a DevTools port for it; Chrome ignores chrome:// addresses on its
+    # command line), puts the folder path on the clipboard, and reads the profile's Preferences
     # (read-only) until VX Scribe shows up there or the user skips it. The pairing helper is in
     # the registry for each browser, which covers every one of its folders.
 
@@ -513,9 +514,10 @@ function Install-VXScribe {
             } elseif ($DryRun) {
                 & node $tool open --dry-run --dir $r.Dir --profile $r.Profile | ForEach-Object { Write-Host "    [dry-run] $_" -ForegroundColor DarkGray }
             } else {
-                Write-Host '  Open chrome://extensions in this profile yourself (nothing was opened: -NoBrowser, VX_INSTALL_NO_OPEN=1 or unattended).'
+                Write-Host '  Open this profile yourself (nothing was opened: -NoBrowser, VX_INSTALL_NO_OPEN=1 or unattended).'
             }
-            Write-Host '  Turn on Developer mode, click Load unpacked, and in the folder picker click the address bar,'
+            Write-Host '  In this profile''s window go to chrome://extensions (type it in the address bar), turn on'
+            Write-Host '  Developer mode, click Load unpacked, and in the folder picker click the address bar,'
             Write-Host '  press Ctrl+V, then Enter, then Select Folder:'
             Write-Host "      $($r.Ext)" -ForegroundColor White
             if ($DryRun) { $results.Add("[..] $($label): (dry-run)"); continue }
@@ -571,11 +573,11 @@ function Install-VXScribe {
     Write-Host @"
   At the end the installer lists every Chrome, Chromium, Brave, Edge and Vivaldi
   profile on this computer, and you pick the ones to use VX Scribe in. For each
-  one it opens chrome://extensions in that profile, where you turn on Developer
-  mode and click Load unpacked; the folder path is on your clipboard. Chrome does
-  not let any script do this click for you (its rule for extensions that are not
-  from the Chrome Web Store). The installer then checks that the profile has
-  VX Scribe before it moves on, or you skip that profile.
+  one it opens a window in that profile. There you go to chrome://extensions, turn
+  on Developer mode and click Load unpacked; the folder path is on your clipboard.
+  Chrome does not let any script do this click for you (its rule for extensions
+  that are not from the Chrome Web Store). The installer then checks that the
+  profile has VX Scribe before it moves on, or you skip that profile.
 
   Your Deepgram API key is asked for later, by the extension's first-run screen,
   not by this installer.

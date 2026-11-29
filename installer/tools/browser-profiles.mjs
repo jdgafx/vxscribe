@@ -12,11 +12,13 @@
 // check  reads the profile's Preferences / Secure Preferences (read-only) and says whether
 //        VX Scribe is loaded and enabled. Exit 0 enabled, 1 not loaded, 2 loaded but switched
 //        off, 3 loaded only for this browser session (a DevTools load, gone at the next start).
-// open   opens chrome://extensions in that profile so the user can click Load unpacked. When
-//        the browser is already running with a DevTools port and that port belongs to this
-//        profile, the page opens there and Developer mode is switched on through the page's
-//        own API (what the switch does). Otherwise the browser is started with
-//        --profile-directory (a running browser takes this as "open a window in that profile").
+// open   brings up that profile so the user can click Load unpacked. When the browser is already
+//        running with a DevTools port and that port belongs to this profile, chrome://extensions
+//        opens there and Developer mode is switched on through the page's own API (what the
+//        switch does). Otherwise the browser is started with --profile-directory (a running
+//        browser takes this as "open a window in that profile"); the user types
+//        chrome://extensions there, because Chrome ignores chrome:// addresses given on its
+//        command line (seen on Chrome 158).
 //
 // Chrome does not let a script install an extension that is not from the Chrome Web Store:
 // Load unpacked is the user's click. Nothing here writes Preferences or any profile file.
@@ -180,9 +182,17 @@ function runningBrowsers() {
     if (!browserExe.test(c.exe)) continue;
     if (c.argv.some((a) => a.startsWith('--type='))) continue;   // renderer, GPU, utility ...
     const flag = (n) => { const a = c.argv.find((x) => x.startsWith(`--${n}=`)); return a ? a.slice(n.length + 3) : null; };
-    const port = Number(flag('remote-debugging-port')) || null;
+    const port = parseInt(flag('remote-debugging-port') || '', 10) || null;
+    // From a one-string title the last flag still carries the URLs after it ("--user-data-dir=/x
+    // about:blank"): drop trailing words until the folder has a Local State.
+    let dir = flag('user-data-dir');
+    if (dir && !exists(path.join(dir, 'Local State'))) {
+      const words = dir.split(' ');
+      while (words.length > 1 && !exists(path.join(words.join(' '), 'Local State'))) words.pop();
+      if (exists(path.join(words.join(' '), 'Local State'))) dir = words.join(' ');
+    }
     const headless = c.argv.some((a) => a === '--headless' || a.startsWith('--headless='));
-    out.push({ pid: c.pid, exe: c.exe, dir: flag('user-data-dir'), port, profile: flag('profile-directory'), headless });
+    out.push({ pid: c.pid, exe: c.exe, dir, port, headless });
   }
   return out;
 }
@@ -384,7 +394,8 @@ function launchArgs(row) {
   const args = [];
   // The browser's own folder needs no --user-data-dir (and a sandboxed browser sees it as its own).
   if (!row.defaultDir) args.push(`--user-data-dir=${row.dir}`);
-  args.push(`--profile-directory=${row.profile}`, 'chrome://extensions/');
+  // No address: Chrome ignores chrome://extensions on its command line and opens a new tab.
+  args.push(`--profile-directory=${row.profile}`);
   if (row.sandbox === 'flatpak') return { cmd: 'flatpak', args: ['run', row.flatpak, ...args] };
   return { cmd: row.bin, args };
 }
@@ -444,13 +455,16 @@ async function main() {
       } catch (e) { console.log(`DevTools port ${row.cdpPort} did not answer (${e.message}); opening a window in this profile instead`); }
     }
     const { cmd: exe, args } = launchArgs(row);
-    if (!exe) { console.log('browser program not found: open chrome://extensions in this profile yourself'); return 2; }
+    if (!exe) { console.log('browser program not found: open this profile yourself and go to chrome://extensions'); return 2; }
     if (a['dry-run']) { console.log(`would run: ${[exe, ...args].map((x) => (/\s/.test(x) ? JSON.stringify(x) : x)).join(' ')}`); return 0; }
     const child = spawn(exe, args, { detached: true, stdio: 'ignore', windowsHide: false });
-    child.on('error', () => {});
+    const started = await new Promise((res) => { child.once('spawn', () => res(null)); child.once('error', (e) => res(e)); });
+    if (started) { console.log(`could not start ${exe} (${started.message}): open this profile yourself and go to chrome://extensions`); return 2; }
+    // A browser that dies at once (no display, a locked folder) did not open anything.
+    const early = await new Promise((res) => { const t = setTimeout(() => res(null), 1500); child.once('exit', (code) => { clearTimeout(t); res(code); }); });
     child.unref();
-    await sleep(500);
-    console.log(`opened chrome://extensions in ${row.browser} (${row.running ? 'new window in the running browser' : 'started the browser'})`);
+    if (early !== null && early !== 0) { console.log(`${exe} stopped at once (exit ${early}): open this profile yourself and go to chrome://extensions`); return 2; }
+    console.log(`opened a ${row.browser} window in this profile (${row.running ? 'new window in the running browser' : 'started the browser'}): type chrome://extensions in its address bar`);
     return 0;
   }
   console.error('usage: browser-profiles.mjs list|check|open ... (see the top of this file)');

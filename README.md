@@ -129,8 +129,10 @@ without a terminal, it picks all of them.
 For each profile you pick, it does this:
 
 - registers the pairing helper in that profile's folder;
-- opens `chrome://extensions` in that profile. If the browser is already running with a DevTools
-  port that belongs to this profile, the page opens there and Developer mode is turned on for you;
+- opens a window in that profile, where you go to `chrome://extensions`. Chrome ignores
+  `chrome://` addresses given on its command line, so you type it. If the browser is already
+  running with a DevTools port that belongs to this profile, `chrome://extensions` opens there
+  and Developer mode is turned on for you;
 - copies the folder path to your clipboard;
 - after you press Enter, reads the profile's settings (read-only) until VX Scribe shows up there.
   If it doesn't, you can try again or type `s` to skip that profile.
