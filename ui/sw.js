@@ -2,9 +2,10 @@
 // preferred; the cache keeps the whole app usable when the desktop is unreachable (recording
 // works offline; recordings wait in IndexedDB, see phone-store.js).
 importScripts("/phone-store.js");
-const CACHE_NAME = "vxscribe-shell-v8";
+const CACHE_NAME = "vxscribe-shell-v9";
 const SHELL_ASSETS = [
-  "/", "/styles.css", "/app.js", "/settings.js", "/phone-store.js", "/recorder.js", "/manifest.webmanifest",
+  "/", "/styles.css", "/app.js", "/settings.js", "/phone-store.js", "/recorder.js", "/live.js", "/live-tap.js",
+  "/live-worklet.js", "/manifest.webmanifest",
   "/icon.svg", "/icon-192.png", "/icon-512.png", "/icon-maskable-512.png",
 ];
 
