@@ -473,6 +473,26 @@ impl LiveHub {
         Ok(self.insert(load_session(dir, meta, self.feed.clone()).await?))
     }
 
+    /// Recordings streaming into the daemon right now from a client (the Chrome extension or a
+    /// phone), for the tray: open, with a client attached. The daemon's own recorder is left out
+    /// (its live-words mirror has origin `desktop`; the tray reads the capturer for that).
+    pub fn recording_elsewhere(&self) -> Vec<LiveMeta> {
+        self.running()
+            .into_iter()
+            .filter(|s| s.attached.load(Ordering::SeqCst) > 0)
+            .map(|s| s.meta())
+            .filter(|m| m.status == LiveStatus::Open && m.origin.as_deref() != Some("desktop"))
+            .collect()
+    }
+
+    /// Sessions saving after Stop (draining to Deepgram, turning into a meeting).
+    pub fn finishing(&self) -> usize {
+        self.running()
+            .iter()
+            .filter(|s| s.meta().status == LiveStatus::Finalizing)
+            .count()
+    }
+
     /// Every session folder's metadata, newest first.
     pub fn list(&self) -> Vec<LiveMeta> {
         let mut metas: Vec<LiveMeta> = std::fs::read_dir(&self.root)

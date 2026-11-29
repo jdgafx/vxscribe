@@ -1,0 +1,181 @@
+/* VX Scribe theme: one file for every surface.
+   - the computer dashboard and the phone web app (ui/, served by the daemon at /vx-theme.css)
+   - the Chrome extension pages (popup, side panel, options, welcome, permission), which get a
+     copy in extension/dist from extension/scripts/build.mjs
+   Colours: the NewDawn.ai design system, ND-DS V1.0 (https://ndai.dev/colors_and_type.css), dark
+   by default as on ndai.dev (data-theme="dark"), the ND light "paper" when the system asks for
+   light. Only ND-DS hexes appear here; every surface uses the --vx-* roles below, never a hex. */
+
+:root {
+  /* ND-DS palette */
+  --nd-night: #0C0C0B;          /* dark paper; text on ember (ndai.dev .cta--primary) */
+  --nd-night-2: #17161A;
+  --nd-night-3: #1F1D1F;
+  --nd-night-rule: #2A2723;
+  --nd-night-rule-soft: #1F1D1A;
+  --nd-paper: #F5F1EA;
+  --nd-paper-2: #EDE7DB;        /* also the dark theme's text */
+  --nd-paper-3: #E2DBCB;
+  --nd-rule: #C9C2B3;           /* also the dark theme's secondary text */
+  --nd-rule-soft: #DDD6C6;
+  --nd-ink: #141311;
+  --nd-ink-2: #3A3631;
+  --nd-ink-3: #6B6357;
+  --nd-ink-3-dark: #8B8478;
+  --nd-ember: #C96F3B;
+  --nd-ember-bright: #E8844A;
+  --nd-ember-deep: #8F4A25;
+  --nd-horizon-gold: #E9C46A;
+  --nd-horizon-peach: #F2B27A;
+  --nd-dawn-rose: #D56A7A;
+  --nd-signal-cyan: #6AB8C4;
+  --nd-phosphor: #6BA86E;
+  --nd-amber: #B88A2A;
+  --nd-alert: #A33C2A;
+
+  /* Roles (dark, the default) */
+  color-scheme: dark;
+  --vx-bg: var(--nd-night);
+  --vx-surface: var(--nd-night-2);
+  --vx-raised: var(--nd-night-3);
+  --vx-line: var(--nd-night-rule);
+  --vx-line-soft: var(--nd-night-rule-soft);
+  --vx-text: var(--nd-paper-2);
+  --vx-text-2: var(--nd-rule);
+  --vx-muted: var(--nd-ink-3-dark);
+  --vx-accent: var(--nd-ember);            /* primary buttons, current page, focus */
+  --vx-accent-hover: var(--nd-ember-bright);
+  --vx-on-accent: var(--nd-night);
+  --vx-link: var(--nd-ember-bright);       /* accent as text: 6.5:1 on the dark paper */
+  --vx-ok: var(--nd-phosphor);
+  --vx-warn: var(--nd-amber);
+  --vx-info: var(--nd-signal-cyan);
+  --vx-danger: var(--nd-alert);            /* Stop, delete, errors */
+  --vx-on-danger: var(--nd-paper-2);
+  --vx-rec: var(--nd-alert);               /* the recording light (red mark) */
+  --vx-on-rec: var(--nd-paper-2);
+  --vx-level: var(--nd-horizon-gold);      /* audio level meters */
+  --vx-interim: var(--nd-ink-3-dark);      /* words not final yet */
+  --vx-danger-text: var(--nd-dawn-rose);   /* error text on the dark paper */
+  --vx-ok-soft: color-mix(in srgb, var(--nd-phosphor) 16%, transparent);
+  --vx-warn-soft: color-mix(in srgb, var(--nd-amber) 18%, transparent);
+  --vx-danger-soft: color-mix(in srgb, var(--nd-alert) 22%, transparent);
+  --vx-accent-soft: color-mix(in srgb, var(--nd-ember) 14%, transparent);
+
+  /* Type and shape (ND-DS: JetBrains Mono labels, square cards, 4 px controls) */
+  --vx-font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --vx-font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --vx-radius: 4px;
+  --vx-radius-card: 2px;
+  --vx-tap: 44px;
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    color-scheme: light;
+    --vx-bg: var(--nd-paper);
+    --vx-surface: var(--nd-paper-2);
+    --vx-raised: var(--nd-paper-3);
+    --vx-line: var(--nd-rule);
+    --vx-line-soft: var(--nd-rule-soft);
+    --vx-text: var(--nd-ink);
+    --vx-text-2: var(--nd-ink-2);
+    --vx-muted: var(--nd-ink-3);
+    --vx-on-accent: var(--nd-night);
+    --vx-link: var(--nd-ember-deep);       /* 5.9:1 on the paper */
+    --vx-interim: var(--nd-ink-3);
+    --vx-danger-text: var(--nd-alert);
+    --vx-level: var(--nd-amber);
+  }
+}
+
+/* ---------- Shared components: the same on the dashboard, the phone and the extension ---------- */
+
+body {
+  background: var(--vx-bg);
+  color: var(--vx-text);
+  font-family: var(--vx-font);
+}
+a { color: var(--vx-link); }
+code { font-family: var(--vx-font-mono); font-size: 0.92em; }
+
+.card {
+  background: var(--vx-surface);
+  border: 1px solid var(--vx-line);
+  border-radius: var(--vx-radius-card);
+}
+.card h2, .vx-label {
+  font-family: var(--vx-font-mono);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.btn, button {
+  font-family: var(--vx-font-mono);
+  font-weight: 500;
+  border-radius: var(--vx-radius);
+  border: 1px solid var(--vx-line);
+  background: var(--vx-raised);
+  color: var(--vx-text);
+  cursor: pointer;
+  transition: background-color 150ms, border-color 150ms, color 150ms;
+}
+.btn:hover:not(:disabled), button:hover:not(:disabled) { border-color: var(--vx-accent); }
+.btn.primary, button.primary { background: var(--vx-accent); border-color: var(--vx-accent); color: var(--vx-on-accent); }
+.btn.primary:hover:not(:disabled), button.primary:hover:not(:disabled) { background: var(--vx-accent-hover); border-color: var(--vx-accent-hover); }
+.btn.danger, button.danger { background: var(--vx-danger); border-color: var(--vx-danger); color: var(--vx-on-danger); }
+.btn.ghost, button.ghost { background: transparent; }
+.btn:disabled, button:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn[aria-current="page"] { border-color: var(--vx-accent); color: var(--vx-link); }
+.btn:focus-visible, button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible {
+  outline: 2px solid var(--vx-accent); outline-offset: 2px;
+}
+
+input[type=text], input[type=password], input[type=url], select, .input {
+  font: inherit;
+  border-radius: var(--vx-radius);
+  border: 1px solid var(--vx-line);
+  background: var(--vx-bg);
+  color: var(--vx-text);
+}
+
+.muted { color: var(--vx-muted); }
+.ok { color: var(--vx-ok); }
+.error { color: var(--vx-danger-text); }
+
+.pill {
+  display: inline-block;
+  font-family: var(--vx-font-mono);
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 0.12rem 0.5rem;
+  border-radius: var(--vx-radius-card);
+  border: 1px solid var(--vx-line);
+  background: transparent;
+  color: var(--vx-text-2);
+}
+.pill.ok, .pill.good { color: var(--vx-ok); border-color: var(--vx-ok); background: var(--vx-ok-soft); }
+.pill.bad { color: var(--vx-danger-text); border-color: var(--vx-danger); background: var(--vx-danger-soft); }
+.pill.warn { color: var(--vx-warn); border-color: var(--vx-warn); background: var(--vx-warn-soft); }
+
+/* The recording light: the same red bar on every surface while a microphone is recording. */
+.recbar {
+  display: flex; align-items: center; gap: 0.5rem;
+  padding: 0.55rem 0.8rem;
+  border-radius: var(--vx-radius);
+  background: var(--vx-rec); color: var(--vx-on-rec);
+  font-family: var(--vx-font-mono); font-weight: 700; font-variant-numeric: tabular-nums;
+}
+.recbar::before {
+  content: ""; flex: none; width: 0.7rem; height: 0.7rem; border-radius: 50%;
+  background: var(--vx-on-rec); animation: vx-pulse 1.2s ease-in-out infinite;
+}
+@keyframes vx-pulse { 50% { opacity: 0.3; } }
+
+/* Audio level meter: <div class="vx-meter"><i style="width:40%"></i></div> or <progress> */
+.vx-meter { height: 8px; background: var(--vx-line); border-radius: 4px; overflow: hidden; flex: 1; }
+.vx-meter > i { display: block; height: 100%; width: 0; background: var(--vx-level); transition: width 0.1s; }
+progress { accent-color: var(--vx-level); }
+
+.interim { color: var(--vx-interim); font-style: italic; }

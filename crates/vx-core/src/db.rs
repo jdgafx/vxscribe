@@ -693,6 +693,16 @@ impl Database {
         Ok(())
     }
 
+    /// Revokes a paired device's token (it stops working at once); false if it was not active.
+    pub fn revoke_paired_device(&self, id: Uuid) -> VxResult<bool> {
+        let conn = self.lock_conn()?;
+        let n = conn.execute(
+            "UPDATE paired_devices SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
+            params![Utc::now().to_rfc3339(), id.to_string()],
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn list_paired_devices(&self) -> VxResult<Vec<PairedDevice>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(

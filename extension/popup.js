@@ -1,4 +1,4 @@
-import { send, exportSession, micPermission, el, elapsed } from './lib/ui.js';
+import { send, exportSession, micPermission, el, elapsed, openDashboard } from './lib/ui.js';
 import { stamp } from './lib/transcript.js';
 
 const root = document.getElementById('app');
@@ -198,6 +198,8 @@ function render() {
     el(
       'p',
       { class: 'small muted footer' },
+      el('a', { href: '#', id: 'open-dashboard', title: 'Every recording with its transcript and write-up, retry, delete, Drive, settings', onclick: (e) => (e.preventDefault(), act(() => openDashboard())) }, 'Library & write-ups'),
+      ' · ',
       el('a', { href: 'welcome.html', target: '_blank' }, 'Setup & mic test'),
       ' · ',
       el('a', { href: 'options.html', target: '_blank' }, 'Options'),
