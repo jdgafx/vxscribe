@@ -1,4 +1,4 @@
-# Universal VXScribe — Private Android Companion APK
+# VX Scribe — Private Android App (APK)
 
 Private, sideloaded Android shell for the same Universal VXScribe web UI (`ui/`). The WebView
 loads the UI from the paired desktop daemon, so UI and API versions always match. The daemon
@@ -23,15 +23,21 @@ serves the APK itself at `/download/vxscribe.apk`.
   legacy `Call/` folders, and uploads them. Only recordings added **after pairing** are sent, so the
   existing call history is never bulk-uploaded or billed for transcription.
 
+- **Think out loud** on the native recorder too (`window.VxAndroid.startThink()`): the file is named
+  `think_<id>_<start>.ogg` and uploads with `X-VX-Kind: think`, so it is written up, not noted.
+- **Pairing with an HTTPS desktop:** the dashboard's main QR is then the web app link; scan the second
+  QR ("Android app") with the camera, which opens `vxscribe://pair` in this app.
+
 ## Build (Docker only, no host Android SDK)
 ```sh
 # One-time: a persistent signing key. Keep it outside the repo; *.jks is git-ignored.
+# (Created for Chris on 2026-11-28 with its password in ~/.config/universal-vxscribe/android-release.pass, 0600.)
 keytool -genkeypair -v -keystore ~/.config/universal-vxscribe/android-release.jks \
   -alias vxscribe -keyalg RSA -keysize 4096 -validity 36500
 
 # From the repo root:
 docker build -f android/Dockerfile -t vxscribe-apk .
-read -rs VX_KEYSTORE_PASSWORD && export VX_KEYSTORE_PASSWORD
+read -rs VX_KEYSTORE_PASSWORD && export VX_KEYSTORE_PASSWORD   # or: export VX_KEYSTORE_PASSWORD=$(cat ~/.config/universal-vxscribe/android-release.pass)
 docker run --rm \
   -e VX_KEYSTORE_PATH=/keys/android-release.jks -e VX_KEYSTORE_PASSWORD \
   -v ~/.config/universal-vxscribe/android-release.jks:/keys/android-release.jks:ro \

@@ -189,3 +189,60 @@ Every recording shows its words live in the web UI on the desktop and on the pho
   - It checks that words appear live on both screens, a dashboard opened mid-recording catches up, a dropped socket loses and doubles nothing, the final text equals the daemon's, the labels are names, and the recordings are saved as before.
   - It saves timestamped screenshots mid-sentence and at the end to `docs/live-ui/`, and screen recordings and `latency.json` to its work folder.
 - **Try it on a running daemon without recording anyone:** `node extension/test/e2e/live-words-demo.mjs` streams a synthetic three-voice meeting (local TTS) as a live-words session in real time. No mic, no speakers, no meeting saved.
+
+## One look, one app: computer, phone, extension
+- **Theme (`ui/vx-theme.css`):** the one stylesheet for colours, type and the shared components (cards, buttons, pills, the red recording light, level meters). The dashboard and the phone web app load it from the daemon (`/vx-theme.css`, imported by `ui/styles.css`); `extension/scripts/build.mjs` copies it into `extension/dist/` for the popup, side panel, options, welcome and permission pages (imported by `extension/styles.css`). Surfaces use only the `--vx-*` roles, never a hex.
+- **Palette:** the NewDawn.ai design system ND-DS V1.0, from ndai.dev's `colors_and_type.css` (the live site sets `data-theme="dark"`), matching Chris's NewDawn.ai proposals and invoices. Dark by default, ND light paper when the system asks for light.
+
+  | Role | ND-DS token | Hex |
+  | --- | --- | --- |
+  | page background | dark paper | `#0C0C0B` |
+  | cards | dark paper-2 | `#17161A` |
+  | raised controls | dark paper-3 | `#1F1D1F` |
+  | lines | dark rule | `#2A2723` |
+  | text / secondary / muted | ink (dark) | `#EDE7DB` / `#C9C2B3` / `#8B8478` |
+  | primary buttons, current page, focus | ember | `#C96F3B` (text on it `#0C0C0B`, as ndai.dev's `.cta--primary`) |
+  | links, hover | ember-bright | `#E8844A` |
+  | level meters, processing mark | horizon-gold | `#E9C46A` |
+  | ok / warn / info | phosphor / amber / signal-cyan | `#6BA86E` / `#B88A2A` / `#6AB8C4` |
+  | recording light, Stop, errors | alert | `#A33C2A` (error text on dark: dawn-rose `#D56A7A`) |
+  | light theme | paper / paper-2 / ink / ink-3 / rule / ember-deep (links) | `#F5F1EA` / `#EDE7DB` / `#141311` / `#6B6357` / `#C9C2B3` / `#8F4A25` |
+
+  Type: JetBrains Mono (ND-DS) for headings, buttons, labels and timers, system UI for running text; 2 px cards, 4 px controls. Not used: the navy `#1B2A41` / orange `#E8833A` in GoldenGoose's `docs/brand/pme-palette.md` (PME's), and the gold `#ffd60a` of `ndai-badge.svg`, which is drawn in GoldenGoose's own app colours.
+- **One mark:** `crates/vx-app/assets/tray/vxscribe-{idle,recording,processing}.svg`; `node scripts/render-icons.mjs` renders the tray pixmaps, the web app icons, the extension icons (`rec*.png` is the red recording mark) and the Android launcher icons from them.
+- **Features (computer = dashboard + extension; phone = web app, or the Android app):**
+
+  | Feature | Computer | Phone |
+  | --- | --- | --- |
+  | Record a browser tab + mic | extension | not possible in a phone browser: Record phone mic, or share the call recording into VX Scribe |
+  | Record mic + speaker sound | dashboard, tray | not possible (Android browsers cannot capture other apps); share recordings instead |
+  | Mic-only recording | extension Dictation | Record phone mic |
+  | Think out loud | dashboard, tray, extension | web app, Android app |
+  | Recording light with timer | dashboard, extension (badge + bar), tray (red mark) | web app, Android app |
+  | Level meter | dashboard (L/R), extension | web app (mic) |
+  | Live transcript | dashboard, extension side panel | web app |
+  | Offline / crash-safe recording | extension (IndexedDB spool), daemon (disk) | web app (IndexedDB), Android app (Ogg on disk) |
+  | Import a file / share into the app | dashboard Import | Import, Share › VX Scribe (web app), call + Voice Recorder folders (Android app) |
+  | Library, meeting page, write-up | dashboard; extension opens it (Library & write-ups, Open) | web app, Android app |
+  | Export .md / .txt / summary, Copy transcript | dashboard, extension | web app, Android app |
+  | Retry, Upload to Drive, Delete (Drive trash) | dashboard | web app, Android app |
+  | Pairing | QR (web app link + Android app link), paired phones list with Unpair | This phone card: paired as, Unpair this phone |
+  | Settings, AI keys, Google/Microsoft sign-in | dashboard | read-only summary on This phone (speech-to-text ready, Drive accounts); the keys and tokens never leave the computer |
+  | Setup and mic test | dashboard wizard, extension first run | the phone asks for the mic on first Record |
+- **Endpoints added for this:** `DELETE /api/devices/{id}` (desktop owner unpairs any phone), `DELETE /api/devices/self` (a phone unpairs itself; a phone cannot unpair another), `GET /api/health` tells a phone its `device_name` and `drive_accounts` (a count), `POST /api/pairing/qr` adds `app_qr_svg` (the `vxscribe://pair` QR for the Android app) when the main QR is the web app link.
+- **E2E:** `node test/e2e/unified-ui.mjs` (from `extension/`): the dashboard, a Galaxy-emulated phone over a `tailscale serve`-like HTTPS proxy and the extension against this checkout's daemon, a real Deepgram + notes run; checks the same computed colours on all three, each surface's controls, the phone's recording light and level meter (Chromium's fake mic; the test browsers get no audio server), both QRs, phone Unpair and Download APK. Screenshots and a side-by-side in `docs/unified-ui/`.
+
+## Phone: pairing, and the installable app options
+- **Why pairing opens a web page:** with `external_base_url` on `https://` (here `tailscale serve`), the QR holds `https://<host>/#token=<device token>`; the phone camera opens it in Chrome, `ui/app.js` keeps the token in the app's storage and strips it from the address bar. The token is a random 256-bit key (only its SHA-256 is stored on the computer). No Google, Microsoft or other sign-in happens on the phone, and the phone holds no cloud token or AI key. With an `http://` URL (no HTTPS) the QR is `vxscribe://pair?data=…` for the Android app instead; with HTTPS the dashboard shows both QR codes.
+- **Ways to have it as an app on Android:**
+  1. Installable web app (now): scan the QR, Chrome menu › Install app. Updates with the daemon (network-first service worker). Offline: records, keeps recordings, shows the cached library; uploads when back.
+  2. Native Android app (`android/`, builds here): a WebView of the same UI plus a foreground-service recorder (keeps recording with the screen off), Think out loud, and automatic upload of new call and Voice Recorder recordings. Sideloaded from Download APK; updates by installing a newer APK signed with the same key.
+  3. Trusted Web Activity (Bubblewrap): the web app in a full-screen Chrome shell; needs the daemon to serve `/.well-known/assetlinks.json` and bakes the tailnet host into the APK. No feature the web app lacks.
+  4. Google Play: a paid ($25) developer account and review; not used.
+- **Building the APK** (no host SDK; Docker): `docker build -f android/Dockerfile -t vxscribe-apk .`, then run it with the keystore mounted (see `android/README.md`). The local release key is `~/.config/universal-vxscribe/android-release.jks` with its password in `android-release.pass` (both `0600`, never in git). The daemon serves `~/.local/share/universal-vxscribe/vxscribe.apk` (or `android_apk_path`) at `/download/vxscribe.apk`.
+
+## Tray (KDE Plasma)
+- `vxscribe serve` registers a StatusNotifierItem (`ksni`) with Status `Active` and Category `ApplicationStatus`; Plasma shows an Active item in the panel, not under the arrow, unless it was moved there by hand in the system tray settings.
+- Marks: idle (night tile, ember bars), recording (the red mark: alert-red tile, tall bars) while the daemon's recorder, the extension or a phone records, processing (gold dots) while a recording is transcribed, written up or uploaded. A meeting waiting for a key shows idle; the tooltip says it needs attention.
+- Left click opens the dashboard; the menu has Open VX Scribe Dashboard, Start/Stop Recording, Think Out Loud (mic only) and Quit.
+- `dbus-run-session -- scripts/tray-check/run.sh WORKDIR target/debug/vxscribe AUDIO.wav` runs it on a private bus with its own watcher (never reaching Plasma) and prints Status, Title, ToolTip, menu and the icon in each state.
