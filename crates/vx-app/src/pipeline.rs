@@ -1163,6 +1163,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[tokio::test]
+    async fn a_think_session_is_published_to_drive_like_any_meeting() {
+        let (state, root) = test_support::test_state();
+        let personal = personal_account();
+        state.db.upsert_account(&personal).unwrap();
+        recording::start_think_out_loud(&state).await.unwrap();
+        let meeting = recording::stop_recording(&state).await.unwrap();
+        let drive = Arc::new(FlakyDrive::default());
+        let pipeline = Pipeline {
+            state: state.clone(),
+            stt: Some(Arc::new(FakeStt)),
+            llm: Some(Arc::new(ThinkLlm)),
+            calendar: Some(Arc::new(NoCalendar)),
+            drive: Some(drive.clone()),
+        };
+        assert!(pipeline.run_next().await.unwrap()); // transcribe
+        assert!(pipeline.run_next().await.unwrap()); // write-up
+        let m = state.db.get_meeting(meeting.id).unwrap().unwrap();
+        assert_eq!(m.status, MeetingStatus::Publishing);
+        assert_eq!(m.target_account_id, Some(personal.id));
+        let job = state.db.claim_next_job().unwrap().unwrap();
+        assert_eq!(job.kind, JobKind::PublishDrive);
+        let _ = pipeline.publish(&job).await; // the fake's first call is a dropped connection
+        pipeline.publish(&job).await.unwrap();
+        let done = state.db.get_meeting(meeting.id).unwrap().unwrap();
+        assert_eq!(done.status, MeetingStatus::Completed);
+        assert!(done.drive_folder_url.is_some());
+        let sent = drive.0.lock().unwrap().last().cloned().unwrap();
+        assert!(sent.summary_md.contains("**Type:** Think out loud"));
+        assert!(sent.summary_md.contains("## Coding tasks"));
+        assert!(
+            sent.transcript_md
+                .contains("Think out loud (this computer's microphone)")
+        );
+        assert_eq!(Some(sent.folder_name), done.folder_name);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn the_think_prompt_can_be_tuned_in_the_config_folder() {
         let (state, root) = test_support::test_state();

@@ -156,7 +156,7 @@ mod tests {
     #[test]
     fn an_https_daemon_pairs_the_phone_web_app_with_a_link() {
         let db = Database::open_in_memory().unwrap();
-        let url = "https://cgdarkstar-ws.tail06bc39.ts.net:8443";
+        let url = "https://desktop.example-tailnet.ts.net:8443";
         let bundle = issue_device_pairing(&db, "Phone (web app)", "phone", url).unwrap();
         let link = bundle.web_url.clone().unwrap();
         let token = link.strip_prefix(&format!("{url}/#token=")).unwrap();
