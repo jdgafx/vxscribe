@@ -2,13 +2,13 @@
    - the computer dashboard and the phone web app (ui/, served by the daemon at /vx-theme.css)
    - the Chrome extension pages (popup, side panel, options, welcome, permission), which get a
      copy in extension/dist from extension/scripts/build.mjs
-   Colours: the NewDawn.ai design system, ND-DS V1.0 (https://ndai.dev/colors_and_type.css), dark
-   by default as on ndai.dev (data-theme="dark"), the ND light "paper" when the system asks for
+   Colours: the NewDawn.ai design system, ND-DS V1.0, dark
+   by default (data-theme="dark"), the ND light "paper" when the system asks for
    light. Only ND-DS hexes appear here; every surface uses the --vx-* roles below, never a hex. */
 
 :root {
   /* ND-DS palette */
-  --nd-night: #0C0C0B;          /* dark paper; text on ember (ndai.dev .cta--primary) */
+  --nd-night: #0C0C0B;          /* dark paper; text on ember (primary buttons) */
   --nd-night-2: #17161A;
   --nd-night-3: #1F1D1F;
   --nd-night-rule: #2A2723;

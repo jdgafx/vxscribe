@@ -192,7 +192,7 @@ Every recording shows its words live in the web UI on the desktop and on the pho
 
 ## One look, one app: computer, phone, extension
 - **Theme (`ui/vx-theme.css`):** the one stylesheet for colours, type and the shared components (cards, buttons, pills, the red recording light, level meters). The dashboard and the phone web app load it from the daemon (`/vx-theme.css`, imported by `ui/styles.css`); `extension/scripts/build.mjs` copies it into `extension/dist/` for the popup, side panel, options, welcome and permission pages (imported by `extension/styles.css`). Surfaces use only the `--vx-*` roles, never a hex.
-- **Palette:** the NewDawn.ai design system ND-DS V1.0, from ndai.dev's `colors_and_type.css` (the live site sets `data-theme="dark"`), matching Chris's NewDawn.ai proposals and invoices. Dark by default, ND light paper when the system asks for light.
+- **Palette:** the NewDawn.ai design system ND-DS V1.0, matching the NewDawn.ai site, proposals and invoices. Dark by default, ND light paper when the system asks for light.
 
   | Role | ND-DS token | Hex |
   | --- | --- | --- |
@@ -201,7 +201,7 @@ Every recording shows its words live in the web UI on the desktop and on the pho
   | raised controls | dark paper-3 | `#1F1D1F` |
   | lines | dark rule | `#2A2723` |
   | text / secondary / muted | ink (dark) | `#EDE7DB` / `#C9C2B3` / `#8B8478` |
-  | primary buttons, current page, focus | ember | `#C96F3B` (text on it `#0C0C0B`, as ndai.dev's `.cta--primary`) |
+  | primary buttons, current page, focus | ember | `#C96F3B` (text on it `#0C0C0B`, as on the site's primary buttons) |
   | links, hover | ember-bright | `#E8844A` |
   | level meters, processing mark | horizon-gold | `#E9C46A` |
   | ok / warn / info | phosphor / amber / signal-cyan | `#6BA86E` / `#B88A2A` / `#6AB8C4` |
