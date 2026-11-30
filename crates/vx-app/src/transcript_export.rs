@@ -36,7 +36,7 @@ pub fn speaker_labels(
     state: &AppState,
     meeting: &MeetingRecord,
 ) -> std::collections::BTreeMap<String, String> {
-    use vx_providers::transcript_doc::{DEFAULT_HOST_NAME, is_think_out_loud, speaker_name};
+    use vx_providers::transcript_doc::{DEFAULT_HOST_NAME, is_think_out_loud, speaker_names};
     let Some(transcript) = meeting
         .transcript_json
         .as_deref()
@@ -47,6 +47,7 @@ pub fn speaker_labels(
     let host = host_name(state);
     let think = is_think_out_loud(&meeting.source);
     let names = std::collections::HashMap::new();
+    let labels = speaker_names(&transcript, host.as_deref(), &names);
     let mut out = std::collections::BTreeMap::new();
     for segment in &transcript.segments {
         out.entry(segment.speaker_id.clone()).or_insert_with(|| {
@@ -54,7 +55,7 @@ pub fn speaker_labels(
                 // As in the document: one person thinking aloud, however diarization split the voice.
                 host.clone().unwrap_or_else(|| DEFAULT_HOST_NAME.to_owned())
             } else {
-                speaker_name(segment, host.as_deref(), &names)
+                labels[&segment.speaker_id].clone()
             }
         });
     }

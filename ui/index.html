@@ -16,17 +16,17 @@
       <nav class="topnav" id="owner-nav" aria-label="Main">
         <button type="button" class="btn ghost" id="nav-home" aria-current="page">Recorder</button>
         <button type="button" class="btn ghost" id="nav-settings">Settings</button>
-        <button type="button" class="btn" id="btn-run-setup">Run setup</button>
+        <button type="button" class="btn ghost" id="btn-run-setup">Setup guide</button>
       </nav>
-      <span id="status-badge" class="badge">Connecting…</span>
+      <span id="status-badge" class="badge" role="status">Connecting…</span>
     </header>
     <main class="grid" id="view-home">
       <section class="card attention" id="readiness-panel" aria-labelledby="readiness-title" hidden>
-        <h2 id="readiness-title">Before you record: still missing</h2>
-        <ul id="readiness-missing" class="list"></ul>
-        <p id="readiness-now" class="pill warn"></p>
+        <h2 id="readiness-title">A few things left to set up</h2>
+        <ul id="readiness-missing" class="list checklist"></ul>
+        <p id="readiness-now" class="muted"></p>
         <div class="controls">
-          <button type="button" id="btn-readiness-setup" class="btn primary">Run setup</button>
+          <button type="button" id="btn-readiness-setup" class="btn">Open the setup guide</button>
           <button type="button" id="btn-readiness-settings" class="btn">Open Settings</button>
         </div>
       </section>
@@ -35,46 +35,48 @@
         <p id="live-status" class="muted" role="status"></p>
         <div id="live-sessions"></div>
       </section>
-      <section class="card" id="recorder-panel">
-        <h2>Record on this computer</h2>
-        <p class="muted">No bot joins anything: your microphone (L) and what your speakers play (R). Think out loud records the microphone alone. In Chrome, the VX Scribe button also records one tab with your mic, or dictation.</p>
-        <div class="controls">
-          <button id="btn-record" class="btn primary">Start Recording</button>
-          <button id="btn-think" class="btn" title="Microphone only, as long as you like. Saved with the full transcript and an organized write-up: ideas, decisions, to-dos, coding tasks.">Think out loud</button>
-          <button id="btn-stop" class="btn danger" disabled>Stop</button>
+      <section class="card hero" id="recorder-panel" aria-labelledby="recorder-title">
+        <h2 id="recorder-title">Record</h2>
+        <p class="lead">Records your voice and the sound playing on this computer, like the other people on a call. Nobody else joins the call.</p>
+        <div class="controls rec-controls">
+          <button id="btn-record" class="btn primary big">Start recording</button>
+          <button id="btn-think" class="btn big" aria-describedby="think-help">Think out loud</button>
+          <button id="btn-stop" class="btn danger big" disabled>Stop</button>
         </div>
+        <p id="think-help" class="help">Think out loud records only your microphone, for as long as you like, and turns it into tidy notes: ideas, decisions and to-dos.</p>
         <div class="meters">
-          <label>L · Mic <progress id="meter-left" max="1" value="0"></progress></label>
-          <label>R · Monitor <progress id="meter-right" max="1" value="0"></progress></label>
+          <label>Your microphone <progress id="meter-left" max="1" value="0"></progress></label>
+          <label>Computer sound <progress id="meter-right" max="1" value="0"></progress></label>
         </div>
         <p id="desk-live" class="recbar" role="status" hidden></p>
-        <p id="mic-warning" class="pill warn" role="alert" hidden>Your mic is picking up speech quietly. VXScribe boosts the mic channel in the saved recording; for the best transcript you can also raise the mic input level in your sound settings.</p>
-        <p id="recorder-status" class="muted" role="status"></p>
+        <p id="mic-warning" class="note warn" role="alert" hidden>Your microphone sounds quiet. VX Scribe boosts it in the saved recording, but for the best transcript turn up your microphone in your sound settings.</p>
+        <p id="recorder-status" class="muted small" role="status"></p>
+        <p class="help">Using Chrome? The VX Scribe button in the toolbar can also record a single tab.</p>
       </section>
 
-      <section class="card" id="here-panel" hidden>
+      <section class="card hero" id="here-panel" hidden>
         <h2>Record on this phone</h2>
-        <p class="muted">Records this phone's microphone and keeps every second on it, so nothing is lost offline or if the app closes. Recordings upload to VX Scribe on your computer when it can be reached, then get the transcript and summary (Think out loud: an organized write-up) in the library below and in Drive.</p>
-        <div class="controls">
-          <button id="btn-here-record" class="btn primary">Record phone mic</button>
-          <button id="btn-here-think" class="btn">Think out loud</button>
-          <button id="btn-here-stop" class="btn danger" hidden>Stop &amp; save</button>
+        <p class="lead">Records with this phone's microphone. Every second is kept on the phone, so nothing is lost if you go offline. It goes to your computer as soon as it can, and the transcript and notes show up in the library below.</p>
+        <div class="controls rec-controls">
+          <button id="btn-here-record" class="btn primary big">Record</button>
+          <button id="btn-here-think" class="btn big">Think out loud</button>
+          <button id="btn-here-stop" class="btn danger big" hidden>Stop &amp; save</button>
         </div>
         <p id="here-live" class="recbar" role="status" hidden></p>
         <div id="here-level" class="here-level" hidden><span class="muted small">Mic</span><div class="vx-meter"><i id="here-level-bar"></i></div></div>
         <p id="here-status" class="muted" role="status"></p>
-        <p class="muted small">A browser tab can only be recorded on the computer. On the phone: record the mic in the room, or share a call recording or voice memo into VX Scribe (Share › VX Scribe), or add a file under Meeting Library.</p>
-        <h3 class="small-heading">On this device</h3>
+        <p class="help">To record a call, put it on speaker and record here, or share a call recording or voice memo to VX Scribe (Share › VX Scribe).</p>
+        <h3 class="small-heading">On this phone</h3>
         <ul id="here-list" class="list"></ul>
       </section>
 
-      <section class="card" id="phone-panel" hidden>
+      <section class="card hero" id="phone-panel" hidden>
         <h2>Record on this phone</h2>
-        <p class="muted">Keeps recording with the screen off, and uploads to your computer when you stop. New call and Voice Recorder recordings upload by themselves.</p>
-        <div class="controls">
-          <button id="btn-phone-record" class="btn primary">Record phone mic</button>
-          <button id="btn-phone-think" class="btn">Think out loud</button>
-          <button id="btn-phone-stop" class="btn danger">Stop &amp; upload</button>
+        <p class="lead">Keeps recording with the screen off, and sends the recording to your computer when you stop. New call and Voice Recorder recordings are sent by themselves.</p>
+        <div class="controls rec-controls">
+          <button id="btn-phone-record" class="btn primary big">Record</button>
+          <button id="btn-phone-think" class="btn big">Think out loud</button>
+          <button id="btn-phone-stop" class="btn danger big">Stop &amp; send</button>
         </div>
         <p id="phone-live" class="recbar" role="status" hidden></p>
       </section>
@@ -83,114 +85,125 @@
         <h2>This phone</h2>
         <p id="device-paired" class="muted"></p>
         <dl id="device-desktop" class="facts"></dl>
-        <p class="muted small">Settings, AI keys, Google and Microsoft sign-in and pairing are on your computer, where the keys are kept; this phone never holds them.</p>
+        <p class="help">Settings and account sign-ins live on your computer, so this phone never holds your keys.</p>
         <div class="controls">
           <button type="button" id="btn-unpair-self" class="btn ghost">Unpair this phone…</button>
         </div>
         <p id="device-status" class="muted" role="status"></p>
       </section>
 
-      <section class="card" id="providers-panel">
-        <h2>AI Providers</h2>
-        <p id="providers-summary" class="muted">Loading…</p>
-        <button type="button" id="btn-open-settings" class="btn">Open Settings › Providers</button>
+      <section class="card library" id="meetings-panel" aria-labelledby="library-title">
+        <div class="card-head">
+          <h2 id="library-title">Meeting Library</h2>
+          <div class="head-actions">
+            <button type="button" id="btn-import" class="btn">Upload a recording</button>
+            <input type="file" id="import-file" accept=".flac,.wav,.ogg,.opus,.m4a,.mp4,.webm" aria-label="Audio or video file to upload" hidden />
+          </div>
+        </div>
+        <p id="import-status" class="muted small" role="status"></p>
+        <p id="library-status" class="muted small" role="status"></p>
+        <ul id="meetings-list" class="list meetings"></ul>
       </section>
 
-      <section class="card" id="accounts-panel">
-        <h2>Calendar &amp; Drive Accounts</h2>
-        <p class="muted">Sign in once per account; tokens stay on this computer. Meetings with people from your work domains, or on a Work calendar, upload to a Work account; the rest to a Personal one.</p>
+      <section class="card" id="accounts-panel" aria-labelledby="accounts-title">
+        <h2 id="accounts-title">Calendar &amp; Drive accounts</h2>
+        <p class="muted">Connect Google or Microsoft so meetings get their names from your calendar, and your notes are saved to Google Drive.</p>
         <div class="controls">
           <button id="btn-connect-google" class="btn" data-provider="google">Connect Google</button>
           <button id="btn-connect-microsoft" class="btn" data-provider="microsoft">Connect Microsoft</button>
         </div>
-        <p id="accounts-status" class="muted" role="status"></p>
+        <p id="accounts-status" class="muted small" role="status"></p>
         <ul id="accounts-list" class="list"></ul>
+        <p class="help">Have a work account and a personal one? Mark each one above, and work meetings go to your work account.</p>
       </section>
 
-      <section class="card" id="pairing-panel">
-        <h2>Your phone</h2>
-        <p class="muted">Pair once with a QR code: the phone gets its own key to this computer (over Tailscale) and never signs in to Google. Use the phone web app (install it from Chrome), or the Android app for recording with the screen off.</p>
+      <section class="card" id="pairing-panel" aria-labelledby="pairing-title">
+        <h2 id="pairing-title">Your phone</h2>
+        <p class="muted">Record on your phone and find everything here. Show a code, scan it with your phone's camera, and it's connected. No sign-in needed.</p>
         <div class="controls">
-          <button id="btn-pair-qr" class="btn">Generate Pairing QR</button>
-          <a class="btn" href="/download/vxscribe.apk">Download APK</a>
+          <button id="btn-pair-qr" class="btn">Connect a phone</button>
+          <a class="btn ghost" href="/download/vxscribe.apk">Get the Android app</a>
         </div>
         <div class="qr-pair" aria-live="polite">
           <figure id="qr-web" class="qr-box" hidden><div id="qr-container"></div><figcaption id="qr-link" class="muted small"></figcaption></figure>
-          <figure id="qr-app" class="qr-box" hidden><div id="qr-app-container"></div><figcaption class="muted small">Android app (APK): install it first with Download APK, then scan this code with the phone camera.</figcaption></figure>
+          <figure id="qr-app" class="qr-box" hidden><div id="qr-app-container"></div><figcaption class="muted small">Android app: install it first (Get the Android app), then scan this code with your phone's camera.</figcaption></figure>
         </div>
-        <h3 class="small-heading">Paired phones</h3>
+        <h3 class="small-heading">Connected phones</h3>
         <ul id="devices-list" class="list"></ul>
       </section>
 
-      <section class="card" id="meetings-panel">
-        <h2>Meeting Library</h2>
-        <div class="controls">
-          <button type="button" id="btn-import" class="btn">Import a file</button>
-          <input type="file" id="import-file" accept=".flac,.wav,.ogg,.opus,.m4a,.mp4,.webm" aria-label="Audio or video file to import" hidden />
-          <span id="import-status" class="muted" role="status"></span>
-        </div>
-        <p id="library-status" class="muted" role="status"></p>
-        <ul id="meetings-list" class="list"></ul>
+      <section class="card" id="providers-panel" aria-labelledby="providers-title">
+        <h2 id="providers-title">AI providers</h2>
+        <p class="muted">The services that write your transcripts and notes.</p>
+        <p id="providers-summary">Loading…</p>
+        <button type="button" id="btn-open-settings" class="btn">Change in Settings</button>
       </section>
     </main>
 
     <main class="settings" id="view-settings" hidden>
       <section class="card">
-        <h2>Defaults</h2>
-        <p class="muted">Used for the next recording. No restart needed.</p>
+        <h2>Transcripts &amp; notes</h2>
+        <p class="muted">Pick who turns your recordings into text and who writes the notes. Changes save by themselves and apply to your next recording.</p>
         <div id="defaults-form" class="defaults"></div>
-        <div class="controls">
-          <button type="button" id="btn-refresh-models" class="btn">Refresh all model lists</button>
-          <span id="refresh-status" class="muted" role="status"></span>
-        </div>
       </section>
       <section class="card">
-        <h2>Providers</h2>
-        <p class="muted">Keys are saved only in <code>secrets.json</code> on this computer (owner-only file). A saved key is never shown again; you see its last 4 characters.</p>
+        <h2>AI providers</h2>
+        <p class="muted">Add a key for each service you use. Keys stay on this computer, and once saved only their last 4 characters are shown.</p>
         <div id="providers-list" class="providers"></div>
       </section>
-      <section class="card">
-        <h2>Sign-in apps</h2>
-        <p class="muted">The OAuth app (Client ID, and for Google its Client secret) that Connect Google / Connect Microsoft signs in with. Each one below says whether this copy of VXScribe has one built in; where it says not set, save one here before connecting. Saved in <code>secrets.json</code> and shown masked only.</p>
+      <details class="card advanced" id="settings-advanced">
+        <summary><h2>Advanced</h2><span class="muted small">Sign-in apps and model lists. Most people never need these.</span></summary>
+        <h3 class="sub-heading">Model lists</h3>
+        <p class="muted">Model lists refresh by themselves each time you open Settings.</p>
+        <div class="controls">
+          <button type="button" id="btn-refresh-models" class="btn">Refresh all model lists</button>
+          <span id="refresh-status" class="muted small" role="status"></span>
+        </div>
+        <h3 class="sub-heading">Sign-in apps</h3>
+        <p class="muted">Connect Google and Connect Microsoft sign in through a sign-in app. Each one below says whether this copy of VX Scribe has one built in. If one says “not set”, paste its Client ID here (for Google, its Client secret too) before connecting.</p>
         <div id="clients-list" class="providers"></div>
-      </section>
+      </details>
     </main>
 
     <main class="settings meeting" id="view-meeting" hidden>
       <section class="card">
-        <a href="#" class="btn ghost" id="meeting-back">‹ Meeting Library</a>
+        <a href="#" class="back-link" id="meeting-back">‹ Meeting Library</a>
         <h2 id="meeting-title" class="meeting-title"></h2>
         <dl id="meeting-facts" class="facts"></dl>
-        <p id="meeting-error" class="pill bad" hidden></p>
+        <p id="meeting-error" class="note bad" hidden></p>
         <div class="controls">
+          <button type="button" id="meeting-retry" class="btn primary" hidden>Try again</button>
           <a id="meeting-drive" class="btn" target="_blank" rel="noopener" hidden>Open in Drive</a>
-          <button type="button" id="meeting-export-md" class="btn" title="Save the transcript as Markdown">Transcript .md</button>
-          <button type="button" id="meeting-export-txt" class="btn" title="Save the transcript as text">Transcript .txt</button>
-          <button type="button" id="meeting-copy" class="btn" title="Copy the transcript (Markdown) to the clipboard">Copy transcript</button>
-          <button type="button" id="meeting-export-summary" class="btn" title="Save the summary / write-up as Markdown" hidden>Summary .md</button>
-          <button type="button" id="meeting-retry" class="btn primary" hidden>Retry</button>
-          <span id="meeting-retry-status" class="muted" role="status"></span>
-          <button type="button" id="meeting-delete" class="btn" aria-expanded="false" aria-controls="meeting-delete-confirm" hidden>Delete meeting…</button>
+        </div>
+        <div class="controls export-row" role="group" aria-label="Download or copy">
+          <button type="button" id="meeting-export-md" class="btn">Download transcript</button>
+          <button type="button" id="meeting-export-txt" class="btn ghost">Download as text</button>
+          <button type="button" id="meeting-copy" class="btn ghost">Copy transcript</button>
+          <button type="button" id="meeting-export-summary" class="btn ghost" hidden>Download notes</button>
+        </div>
+        <p id="meeting-retry-status" class="muted small" role="status"></p>
+        <div class="controls danger-zone">
+          <button type="button" id="meeting-delete" class="btn ghost subtle" aria-expanded="false" aria-controls="meeting-delete-confirm" hidden>Delete meeting…</button>
         </div>
         <div id="meeting-delete-confirm" class="confirm" role="group" aria-labelledby="meeting-delete-q" hidden>
           <p id="meeting-delete-q"><strong>Move this meeting to the trash?</strong></p>
-          <p class="muted">It leaves the Meeting Library and its waiting steps are cancelled. Its folder and recording on this computer go to the system trash, where you can restore them.</p>
+          <p class="muted">It leaves your Meeting Library, and its recording goes to this computer's trash, so you can still restore it from there.</p>
           <p id="meeting-delete-drive" class="muted">Checking Google Drive…</p>
           <label id="meeting-delete-drive-choice" class="check" hidden><input type="checkbox" id="meeting-delete-drive-trash" /> Also move the Drive copy to Drive's trash</label>
           <div class="controls">
             <button type="button" id="meeting-delete-yes" class="btn danger">Move to trash</button>
-            <button type="button" id="meeting-delete-no" class="btn">Cancel</button>
+            <button type="button" id="meeting-delete-no" class="btn">Keep meeting</button>
           </div>
           <p id="meeting-delete-status" class="muted" role="status"></p>
         </div>
       </section>
       <section class="card">
-        <h2>Speakers</h2>
-        <ul id="meeting-speakers" class="list"></ul>
+        <h2>Notes</h2>
+        <div id="meeting-summary" class="prose"></div>
       </section>
       <section class="card">
-        <h2>Summary</h2>
-        <div id="meeting-summary" class="prose"></div>
+        <h2>Who spoke</h2>
+        <ul id="meeting-speakers" class="list"></ul>
       </section>
       <section class="card">
         <h2>Transcript</h2>
@@ -200,7 +213,7 @@
 
     <dialog id="wizard" aria-labelledby="wizard-title">
       <div class="wizard-head">
-        <p id="wizard-step" class="muted"></p>
+        <p id="wizard-step" class="muted small"></p>
         <h2 id="wizard-title"></h2>
       </div>
       <div id="wizard-body"></div>

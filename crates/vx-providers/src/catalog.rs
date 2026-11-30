@@ -7,7 +7,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use vx_core::{
     Database, ModelCapability, ModelCatalogEntry, ModelCatalogRefresher, ModelRefreshReport,
-    ProviderVendor, SecretStore, VxError, VxResult, provider_key_name,
+    ProviderVendor, SecretStore, VxError, VxResult,
 };
 
 use crate::common;
@@ -141,11 +141,8 @@ fn unclassified(models: &[ProviderModel]) -> usize {
         .count()
 }
 
-fn missing_key_error(vendor: ProviderVendor) -> String {
-    format!(
-        "No API key saved ({}). Add one under Providers, then press Refresh.",
-        provider_key_name(vendor).unwrap_or("API key")
-    )
+fn missing_key_error(_vendor: ProviderVendor) -> String {
+    "Add this provider's key under AI providers to see its models.".to_string()
 }
 
 pub struct ProviderCatalogManager {
@@ -1413,10 +1410,11 @@ mod tests {
             .unwrap();
         assert_eq!(none.source, ModelListSource::None);
         assert!(none.models.is_empty());
+        // Said in plain words (the Settings picker shows it): where to add the key, no variable names.
+        let why = none.error.as_deref().unwrap();
         assert!(
-            none.error.as_deref().unwrap().contains("GEMINI_API_KEY"),
-            "{:?}",
-            none.error
+            why.contains("key") && why.contains("AI providers") && !why.contains("GEMINI_API_KEY"),
+            "{why}"
         );
         // A last good list on disk is shown, marked as cached with its time, beside the error.
         let entries = classify_models(

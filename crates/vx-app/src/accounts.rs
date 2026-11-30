@@ -70,7 +70,7 @@ pub fn provider_config(provider: &str, state: &AppState) -> VxResult<OAuthProvid
         provider: provider.into(),
         detail: format!(
             "This copy of VXScribe was built without a {label} sign-in app, so Connect {label} \
-             cannot start. Add one ({parts}) in Settings › Sign-in apps, then connect again."
+             cannot start. Add one ({parts}) in Settings › Advanced › Sign-in apps, then connect again."
         ),
     };
     match provider {

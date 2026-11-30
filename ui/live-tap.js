@@ -119,7 +119,7 @@
         if (this.ws === ws) this.ws = null;
         this.ready = false;
         if (!this.done) {
-          this.state(false, "Live words paused: the desktop is not reachable. The recording is saved on this phone.");
+          this.state(false, "Live words paused: can't reach your computer. The recording is still saved on this phone.");
           this.reconnect();
         }
       };
