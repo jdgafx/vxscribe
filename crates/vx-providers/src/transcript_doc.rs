@@ -5,8 +5,9 @@
 //!
 //! Speaker names: the microphone channel (`Channel 0`) is the person recording, by the name set
 //! in Settings (`host_name`), else "Me". Voices on the meeting channel (`Channel 1 Speaker n`)
-//! are "Remote 1", "Remote 2", ... unless the notes step matched one to an invitee. Single-channel
-//! recordings have "Speaker 1", "Speaker 2", ... The raw ids in the transcript are never changed.
+//! //! are "Remote 1", "Remote 2", ... unless the notes step matched one to an invitee. Single-channel
+//! recordings have "Speaker 1", "Speaker 2", ..., counted from 1 whatever number or letter the
+//! provider used (see `speaker_names`). The raw ids in the transcript are never changed.
 
 use std::collections::HashMap;
 
@@ -93,12 +94,99 @@ pub fn speaker_name(
     id.to_owned()
 }
 
+/// A diarized speaker id read as (meeting channel?, number or letter): "Speaker 0", "Speaker 1",
+/// "speaker_1", "spk_2", "Speaker A", "Channel 1 Speaker 0". Other ids (real names) give `None`.
+fn speaker_slot(id: &str) -> Option<(bool, Result<u32, String>)> {
+    let lower = id.trim().to_ascii_lowercase();
+    let (remote, rest) = match lower.strip_prefix("channel 1 speaker") {
+        Some(rest) => (true, rest),
+        None => (
+            false,
+            lower
+                .strip_prefix("speaker")
+                .or_else(|| lower.strip_prefix("spk"))?,
+        ),
+    };
+    let rest = rest.trim_start_matches([' ', '_', '-']);
+    if let Ok(n) = rest.parse::<u32>() {
+        return Some((remote, Ok(n)));
+    }
+    (!rest.is_empty() && rest.len() <= 3 && rest.chars().all(|c| c.is_ascii_alphanumeric()))
+        .then(|| (remote, Err(rest.to_owned())))
+}
+
+/// Raw speaker id -> the name a reader sees, for a whole transcript, so the transcript, the
+/// meeting page and the notes all say the same thing. Numbered speakers count from 1 whatever
+/// number the provider starts at (Deepgram 0, Gemini 1); lettered ones ("Speaker A") follow in
+/// order of first appearance. Meeting-channel voices are "Remote n", the others "Speaker n".
+pub fn speaker_names(
+    transcript: &Transcript,
+    host_name: Option<&str>,
+    names: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut segments: Vec<&TranscriptSegment> = transcript.segments.iter().collect();
+    segments.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+    // Lowest number and highest label per family (false: Speaker n, true: Remote n).
+    let mut lowest: HashMap<bool, u32> = HashMap::new();
+    for segment in &segments {
+        if let Some((remote, Ok(n))) = speaker_slot(&segment.speaker_id) {
+            let low = lowest.entry(remote).or_insert(n);
+            *low = (*low).min(n);
+        }
+    }
+    let mut highest: HashMap<bool, u32> = HashMap::new();
+    for segment in &segments {
+        if let Some((remote, Ok(n))) = speaker_slot(&segment.speaker_id) {
+            let label = n - lowest[&remote] + 1;
+            let high = highest.entry(remote).or_insert(label);
+            *high = (*high).max(label);
+        }
+    }
+    let mut lettered: HashMap<(bool, String), u32> = HashMap::new();
+    let mut out = HashMap::new();
+    for segment in segments {
+        let id = segment.speaker_id.trim();
+        if out.contains_key(&segment.speaker_id) {
+            continue;
+        }
+        let label = if id.eq_ignore_ascii_case("Channel 0") || id.eq_ignore_ascii_case("Local") {
+            host(host_name).to_owned()
+        } else if let Some(name) = names.get(id).filter(|n| !is_placeholder(n, id)) {
+            name.trim().to_owned()
+        } else if let Some(name) = segment
+            .speaker_name
+            .as_deref()
+            .filter(|n| !is_placeholder(n, id))
+        {
+            name.trim().to_owned()
+        } else if id.eq_ignore_ascii_case("Channel 1") {
+            "Remote".to_owned()
+        } else if let Some((remote, slot)) = speaker_slot(id) {
+            let n = match slot {
+                Ok(n) => n - lowest[&remote] + 1,
+                Err(letter) => {
+                    let next = lettered.len() as u32;
+                    *lettered
+                        .entry((remote, letter))
+                        .or_insert_with(|| highest.get(&remote).copied().unwrap_or(0) + next + 1)
+                }
+            };
+            format!("{} {n}", if remote { "Remote" } else { "Speaker" })
+        } else {
+            id.to_owned()
+        };
+        out.insert(segment.speaker_id.clone(), label);
+    }
+    out
+}
+
 /// The transcript as paragraphs, in time order.
 pub fn paragraphs(
     transcript: &Transcript,
     host_name: Option<&str>,
     names: &HashMap<String, String>,
 ) -> Vec<Paragraph> {
+    let labels = speaker_names(transcript, host_name, names);
     let mut segments: Vec<&TranscriptSegment> = transcript.segments.iter().collect();
     segments.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
     let mut out: Vec<Paragraph> = Vec::new();
@@ -107,7 +195,10 @@ pub fn paragraphs(
         if text.is_empty() {
             continue;
         }
-        let speaker = speaker_name(segment, host_name, names);
+        let speaker = labels
+            .get(&segment.speaker_id)
+            .cloned()
+            .unwrap_or_else(|| speaker_name(segment, host_name, names));
         match out.last_mut() {
             Some(last)
                 if last.speaker == speaker
@@ -335,6 +426,44 @@ pub fn source_label(source: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ids(list: &[&str]) -> Transcript {
+        Transcript {
+            segments: list
+                .iter()
+                .enumerate()
+                .map(|(i, id)| TranscriptSegment {
+                    index: i,
+                    start_sec: i as f64,
+                    end_sec: i as f64 + 0.5,
+                    channel: None,
+                    speaker_id: (*id).to_owned(),
+                    speaker_name: None,
+                    text: "words".into(),
+                    confidence: None,
+                })
+                .collect(),
+            ..meeting()
+        }
+    }
+
+    /// Every provider's ids read the same way: Speaker 1 is the first numbered voice, whether the
+    /// provider counts from 0 (Deepgram) or 1 (Gemini), letters (AssemblyAI) or `speaker_1`.
+    #[test]
+    fn speakers_are_numbered_from_one_whatever_the_provider_uses() {
+        let none = HashMap::new();
+        let names = |list: &[&str]| {
+            let t = ids(list);
+            let map = speaker_names(&t, None, &none);
+            list.iter().map(|id| map[*id].clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&["Speaker 0", "Speaker 1"]), ["Speaker 1", "Speaker 2"]);
+        assert_eq!(names(&["Speaker 1", "Speaker 2"]), ["Speaker 1", "Speaker 2"]);
+        assert_eq!(names(&["speaker_1", "speaker_2"]), ["Speaker 1", "Speaker 2"]);
+        assert_eq!(names(&["Speaker A", "Speaker B"]), ["Speaker 1", "Speaker 2"]);
+        assert_eq!(names(&["Channel 0", "Channel 1 Speaker 0", "Channel 1 Speaker 1"]), ["Me", "Remote 1", "Remote 2"]);
+        assert_eq!(names(&["Sarah"]), ["Sarah"]);
+    }
     use chrono::{TimeZone, Utc};
     use vx_core::ProviderVendor;
 

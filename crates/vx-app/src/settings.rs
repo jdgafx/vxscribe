@@ -69,7 +69,7 @@ const PROVIDERS: &[ProviderInfo] = &[
     ),
     p(
         ProviderVendor::LocalCli,
-        "Claude / Codex plan (CLI)",
+        "Claude or Codex on this computer",
         None,
         Some("claude"),
     ),
@@ -240,7 +240,7 @@ pub fn readiness(state: &AppState, config: &AppConfig, secrets: &SecretStore) ->
         ));
     }
     if !drive && !google_app {
-        missing.push("A Google sign-in app, so you can connect Google Drive (Settings › Advanced › Sign-in apps), then a Google account for Drive".to_string());
+        missing.push("A Google sign-in app, so you can connect Google Drive, then a Google account for Drive".to_string());
     } else if !drive {
         missing.push("Google account for Drive (Connect Google)".to_string());
     }

@@ -19,6 +19,22 @@ const MAX_TRANSCRIPT_CHARS: usize = 120_000;
 /// About 12 hours of talk. Past that the meeting is refused instead of billed open-endedly.
 const MAX_PARTS: usize = 12;
 
+/// The transcript as the notes model sees it: each segment's `speaker_name` is the label the
+/// transcript and the meeting page show ("Speaker 1", "Remote 2", the host's name), so the
+/// notes call people what the reader sees. Raw ids stay for the speaker map.
+fn with_reader_labels(transcript: &Transcript, host_name: Option<&str>) -> Transcript {
+    let labels = crate::transcript_doc::speaker_names(
+        transcript,
+        Some(host_name.unwrap_or(HOST_LABEL)),
+        &HashMap::new(),
+    );
+    let mut out = transcript.clone();
+    for segment in &mut out.segments {
+        segment.speaker_name = labels.get(&segment.speaker_id).cloned();
+    }
+    out
+}
+
 /// Smart meeting folder naming and structured Markdown generation.
 pub struct MeetingNotesGenerator;
 
@@ -32,12 +48,15 @@ impl MeetingNotesGenerator {
     ) -> VxResult<MeetingNotes> {
         let host_name = host_name.map(str::trim).filter(|n| !n.is_empty());
         let model = model_override.filter(|m| !m.trim().is_empty());
+        let original = transcript;
+        let labeled = with_reader_labels(transcript, host_name);
+        let transcript = &labeled;
         let segments = bound_segments(&transcript.segments, MAX_TRANSCRIPT_CHARS);
         let parts = split_segments(&segments, MAX_TRANSCRIPT_CHARS);
         if parts.len() <= 1 {
             let request = notes_request(transcript, calendar_event, model, host_name);
             let response = llm.complete(request).await?;
-            return notes_from_response(response, transcript, calendar_event, host_name);
+            return notes_from_response(response, original, calendar_event, host_name);
         }
         if parts.len() > MAX_PARTS {
             return Err(VxError::InvalidInput(format!(
@@ -73,7 +92,7 @@ impl MeetingNotesGenerator {
         }
         let request = merge_request(transcript, calendar_event, model, host_name, &partials);
         let response = llm.complete(request).await?;
-        notes_from_response(response, transcript, calendar_event, host_name)
+        notes_from_response(response, original, calendar_event, host_name)
     }
 
     /// Deterministic readable `02_Transcript.md` output. The overload accepting notes
@@ -197,17 +216,17 @@ fn merge_request(
     host_name: Option<&str>,
     partials: &[Value],
 ) -> LlmRequest {
-    let mut speakers: Vec<(&str, Option<u8>)> = Vec::new();
+    let mut speakers: Vec<(&str, Option<u8>, Option<&str>)> = Vec::new();
     for s in &transcript.segments {
-        if !speakers.contains(&(s.speaker_id.as_str(), s.channel)) {
-            speakers.push((s.speaker_id.as_str(), s.channel));
+        if !speakers.iter().any(|(id, ch, _)| (*id, *ch) == (s.speaker_id.as_str(), s.channel)) {
+            speakers.push((s.speaker_id.as_str(), s.channel, s.speaker_name.as_deref()));
         }
     }
     let context = json!({
         "calendar_event": calendar_json(calendar_event),
         "meeting_date_time": meeting_date_time(transcript, calendar_event),
         "duration_sec": transcript.duration_sec,
-        "speakers": speakers.iter().map(|(id, ch)| json!({"speaker_id":id,"channel":ch})).collect::<Vec<_>>(),
+        "speakers": speakers.iter().map(|(id, ch, name)| json!({"speaker_id":id,"channel":ch,"speaker_name":name})).collect::<Vec<_>>(),
         "partial_notes": partials,
     });
     let mut request = notes_request(
@@ -232,7 +251,7 @@ pub(crate) fn notes_request(
     model_override: Option<&str>,
     host_name: Option<&str>,
 ) -> LlmRequest {
-    let system = r#"You create accurate, useful notes for {host} from a real meeting transcript. Ground every statement in the calendar context or transcript; never invent decisions, owners, dates, names, numbers, or follow-ups. Use readable names only when a voice can be confidently matched to a person named in the invite or transcript. Channel 0 is {host}. Unmatched speakers must retain a plain label such as Speaker 1. Produce a scannable, specific folder_name that explains the meeting topic at a glance (not a generic phrase), without the date prefix. Return exactly one JSON object with these required fields: title (string), executive_summary (string, a crisp TL;DR), folder_name (string, descriptive topic), key_decisions (array of strings), action_items (array of objects with owner, task, due where due is a string or null), key_facts_numbers (array of strings), open_questions_followups (array of strings), speaker_map (array of objects with raw_speaker_id, resolved_name, role_or_org string or null, confidence equal to high/medium/low). Return no prose outside JSON."#
+    let system = r#"You create accurate, useful notes for {host} from a real meeting transcript. Ground every statement in the calendar context or transcript; never invent decisions, owners, dates, names, numbers, or follow-ups. Use readable names only when a voice can be confidently matched to a person named in the invite or transcript. Channel 0 is {host}. Each segment's speaker_name is how the transcript shows that voice (for example Speaker 1 or Remote 2): call unmatched speakers exactly that, and never write a raw speaker_id in the notes. Produce a scannable, specific folder_name that explains the meeting topic at a glance (not a generic phrase), without the date prefix. Return exactly one JSON object with these required fields: title (string), executive_summary (string, a short plain summary), folder_name (string, descriptive topic), key_decisions (array of strings), action_items (array of objects with owner, task, due where due is a string or null), key_facts_numbers (array of strings), open_questions_followups (array of strings), speaker_map (array of objects with raw_speaker_id, resolved_name, role_or_org string or null, confidence equal to high/medium/low). Return no prose outside JSON."#
         .replace("{host}", host_name.unwrap_or("the host"));
     let context = json!({
         "calendar_event": calendar_json(calendar_event),
@@ -370,7 +389,6 @@ fn notes_from_value(
         &key_facts,
         &open_questions,
         calendar_event,
-        transcript,
     );
     Ok(MeetingNotes {
         folder_name,
@@ -584,9 +602,8 @@ fn render_summary(
     facts: &[String],
     open_questions: &[String],
     calendar_event: Option<&CalendarEvent>,
-    transcript: &Transcript,
 ) -> String {
-    let mut out = format!("# {title}\n\n## TL;DR\n\n{summary}\n\n## Key Decisions\n\n");
+    let mut out = format!("# {title}\n\n## Summary\n\n{summary}\n\n## Key Decisions\n\n");
     render_bullets(&mut out, decisions, "No explicit decisions recorded.");
     out.push_str("\n## Action Items\n\n");
     if actions.is_empty() {
@@ -604,54 +621,30 @@ fn render_summary(
     render_bullets(&mut out, facts, "No specific figures recorded.");
     out.push_str("\n## Open Questions and Follow-ups\n\n");
     render_bullets(&mut out, open_questions, "No open questions recorded.");
-    out.push_str("\n## Meeting Metadata\n\n");
+    // Who was invited, when a calendar event matched. No machine details (timestamps, duration,
+    // language): the meeting page shows those in plain words.
     if let Some(event) = calendar_event {
-        out.push_str(&format!("- **Calendar event:** {}\n", event.title));
-        out.push_str(&format!(
-            "- **Time:** {} to {}\n",
-            event.start_time.to_rfc3339(),
-            event.end_time.to_rfc3339()
-        ));
+        let mut people: Vec<&str> = Vec::new();
         if let Some(organizer) = event
             .organizer_name
             .as_deref()
             .or(event.organizer_email.as_deref())
         {
-            out.push_str(&format!("- **Organizer:** {organizer}\n"));
+            people.push(organizer);
         }
-        let attendees = event
-            .attendees
-            .iter()
-            .map(|a| a.display_name.as_deref().unwrap_or(&a.email))
-            .filter(|name| !name.trim().is_empty())
-            .collect::<Vec<_>>();
-        if !attendees.is_empty() {
-            out.push_str(&format!("- **Attendees:** {}\n", attendees.join(", ")));
+        for a in &event.attendees {
+            let name = a.display_name.as_deref().unwrap_or(&a.email);
+            if !name.trim().is_empty() && !people.contains(&name) {
+                people.push(name);
+            }
         }
-        if let Some(description) = event
-            .description
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            out.push_str(&format!(
-                "- **Invite description:** {}\n",
-                description.trim()
-            ));
+        if !people.is_empty() {
+            out.push_str("\n## Invited\n\n");
+            for person in people {
+                out.push_str(&format!("- {person}\n"));
+            }
         }
-    } else {
-        out.push_str(&format!(
-            "- **Transcript date:** {}\n",
-            transcript.created_at.to_rfc3339()
-        ));
     }
-    out.push_str(&format!(
-        "- **Duration:** {:.1} minutes\n",
-        transcript.duration_sec / 60.0
-    ));
-    out.push_str(&format!(
-        "- **Transcript language:** {}\n",
-        transcript.language.as_deref().unwrap_or("Not detected")
-    ));
     out
 }
 
@@ -932,7 +925,7 @@ mod tests {
     }
 
     /// The prompt before the host's name became a setting, with that name replaced by `{host}`.
-    const PROMPT_BEFORE: &str = r#"You create accurate, useful notes for {host} from a real meeting transcript. Ground every statement in the calendar context or transcript; never invent decisions, owners, dates, names, numbers, or follow-ups. Use readable names only when a voice can be confidently matched to a person named in the invite or transcript. Channel 0 is {host}. Unmatched speakers must retain a plain label such as Speaker 1. Produce a scannable, specific folder_name that explains the meeting topic at a glance (not a generic phrase), without the date prefix. Return exactly one JSON object with these required fields: title (string), executive_summary (string, a crisp TL;DR), folder_name (string, descriptive topic), key_decisions (array of strings), action_items (array of objects with owner, task, due where due is a string or null), key_facts_numbers (array of strings), open_questions_followups (array of strings), speaker_map (array of objects with raw_speaker_id, resolved_name, role_or_org string or null, confidence equal to high/medium/low). Return no prose outside JSON."#;
+    const PROMPT_BEFORE: &str = r#"You create accurate, useful notes for {host} from a real meeting transcript. Ground every statement in the calendar context or transcript; never invent decisions, owners, dates, names, numbers, or follow-ups. Use readable names only when a voice can be confidently matched to a person named in the invite or transcript. Channel 0 is {host}. Each segment's speaker_name is how the transcript shows that voice (for example Speaker 1 or Remote 2): call unmatched speakers exactly that, and never write a raw speaker_id in the notes. Produce a scannable, specific folder_name that explains the meeting topic at a glance (not a generic phrase), without the date prefix. Return exactly one JSON object with these required fields: title (string), executive_summary (string, a short plain summary), folder_name (string, descriptive topic), key_decisions (array of strings), action_items (array of objects with owner, task, due where due is a string or null), key_facts_numbers (array of strings), open_questions_followups (array of strings), speaker_map (array of objects with raw_speaker_id, resolved_name, role_or_org string or null, confidence equal to high/medium/low). Return no prose outside JSON."#;
 
     /// The host is whoever the setting names; with the old name set, the prompt is the old one
     /// word for word. Unset, notes name nobody: "the host" in the prompt, "Host" as a speaker.
@@ -1033,14 +1026,18 @@ mod tests {
         )
         .unwrap();
         for heading in [
-            "## TL;DR",
+            "## Summary",
             "## Key Decisions",
             "## Action Items",
             "## Key Facts and Numbers",
             "## Open Questions and Follow-ups",
-            "## Meeting Metadata",
+            "## Invited",
         ] {
             assert!(notes.markdown_body.contains(heading), "missing {heading}");
+        }
+        // Plain notes: no shorthand heading and no machine details (timestamps, language).
+        for gone in ["TL;DR", "Meeting Metadata", "Transcript language", "Transcript date", "minutes\n"] {
+            assert!(!notes.markdown_body.contains(gone), "{gone} in {}", notes.markdown_body);
         }
         assert!(
             notes

@@ -128,6 +128,12 @@ async function loadMeetings() {
     const status = $("library-status");
     if (offline) status.textContent = offlineNote(offline);
     else if (status.textContent.startsWith("Offline:")) status.textContent = "";
+    // An upload's "Uploaded …" line stops once its row is listed: the row says how far along it is.
+    const imported = $("import-status");
+    if (imported.dataset.meeting && items.some((m) => m.id === imported.dataset.meeting)) {
+      delete imported.dataset.meeting;
+      imported.textContent = "";
+    }
     // textContent only: titles come from filenames, calendars and LLMs (untrusted).
     list.replaceChildren(
       ...(items.length
@@ -561,11 +567,11 @@ const statusText = (m) => (halfDeleted(m) ? "Delete did not finish"
     : `Needs a ${waitingForKey(m)} key (add it in Settings)`)
   : localOnly(m) ? "Done · on this computer only" : STATUS_TEXT[m.status] || m.status);
 // The same words the transcript header uses (vx-providers transcript_doc.rs source_label).
-const sourceText = (s = "") => s === "chrome-extension:think" ? "Think out loud (browser)"
-  : s === "desktop:think" ? "Think out loud (this computer)" : s === "think:upload" ? "Think out loud (uploaded file)"
-  : s.startsWith("think:") ? "Think out loud (phone)" : s === "chrome-extension:meeting" ? "Chrome tab and your microphone"
-  : s === "chrome-extension:dictation" ? "Dictation" : s === "desktop" ? "This computer"
-  : s === "upload" ? "Uploaded file" : s.startsWith("android") || s.startsWith("phone:") ? "Phone" : s;
+const sourceText = (s = "") => s === "chrome-extension:think" ? "Think out loud in Chrome"
+  : s === "desktop:think" ? "Think out loud on this computer" : s === "think:upload" ? "Uploaded Think out loud recording"
+  : s.startsWith("think:") ? "Think out loud on your phone" : s === "chrome-extension:meeting" ? "Recorded in Chrome (a tab and your microphone)"
+  : s === "chrome-extension:dictation" ? "Dictation in Chrome" : s === "desktop" ? "Recorded on this computer"
+  : s === "upload" ? "Uploaded recording" : s.startsWith("android") || s.startsWith("phone:") ? "Recorded on your phone" : s;
 const clock = (sec) => {
   const s = Math.max(0, Math.round(sec || 0));
   const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = String(s % 60).padStart(2, "0");
@@ -576,7 +582,21 @@ let speakerLabels = {};
 const speakerOf = (seg) => speakerLabels[seg.speaker_id] || seg.speaker_name || seg.speaker_id || "Unknown";
 
 // Markdown from the notes step, shown as headings, bullets and paragraphs via textContent only.
+// Notes written before the notes step was cleaned up: "TL;DR" reads "Summary", the machine
+// "Meeting Metadata" section is dropped, and raw speaker ids read as the transcript shows them.
+function cleanNotes(md) {
+  if (!md) return md;
+  let out = md.replace(/^##[ \t]*TL;DR[ \t]*$/m, "## Summary").replace(/\n## Meeting Metadata\n[\s\S]*?(?=\n## |$)/, "\n");
+  for (const [raw, shown] of Object.entries(speakerLabels)) {
+    // Only machine-looking ids ("speaker_1", "Channel 1 Speaker 0"); "Speaker 2" may already be a label.
+    if (!/^(?:speaker|spk)[_-]|^channel\s/i.test(raw)) continue;
+    out = out.replace(new RegExp(raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g"), shown);
+  }
+  return out.trimEnd() + "\n";
+}
+
 function renderNotes(md) {
+  md = cleanNotes(md);
   const box = $("meeting-summary");
   if (!md) return box.replaceChildren(Object.assign(document.createElement("p"), { className: "muted", textContent: "No notes yet. They appear here once the transcript is done." }));
   const out = [];
@@ -589,7 +609,7 @@ function renderNotes(md) {
       if (!list) out.push((list = document.createElement("ul")));
       const li = document.createElement("li");
       // "- [ ] task" (to-dos, coding tasks) reads as a checkbox.
-      li.textContent = bullet[1].replace(/^\[ \]\s*/, "☐ ").replace(/^\[x\]\s*/i, "☑ ").replace(/\*\*/g, "");
+      li.textContent = bullet[1].replace(/^\[ \]\s*/, "☐ ").replace(/^\[x\]\s*/i, "☑ ").replace(/\*\*/g, "").replace(/(^|\s)_([^_]+)_(?=\s|$)/g, "$1$2");
       list.append(li);
       continue;
     }
@@ -639,7 +659,7 @@ async function showMeeting(id) {
     ["Status", statusText(m)],
     ["Calendar", m.calendar_event_id ? "Linked to a calendar event" : "Not on your calendar"],
     ["Drive", m.drive_folder_url ? "Saved to Drive" : m.target_account_id ? "Not saved to Drive yet" : "Not connected"],
-    ["Recorded on", sourceText(m.source)],
+    ["Source", sourceText(m.source)],
   ];
   $("meeting-facts").replaceChildren(...facts.flatMap(([k, v]) => {
     const dt = document.createElement("dt"), dd = document.createElement("dd");
@@ -647,11 +667,17 @@ async function showMeeting(id) {
     dd.textContent = v;
     return [dt, dd];
   }));
-  const problem = offline ? offlineNote(offline) : m.error_message;
+  const noGoogle = !offline && localOnly(m) && /no Google account is connected/.test(m.error_message || "");
+  const problem = offline ? offlineNote(offline)
+    : noGoogle ? "Saved on this computer. Connect Google to also save it to Drive." : m.error_message;
   $("meeting-error").hidden = !problem;
   // A real failure reads as one; "kept on this computer" or "waiting for a key" is just information.
   $("meeting-error").className = `note ${m.status === "failed" || halfDeleted(m) ? "bad" : offline ? "" : "warn"}`;
   $("meeting-error").textContent = problem || "";
+  if (noGoogle && !isDevice && !android) {
+    $("meeting-error").append(" ", el("button", { type: "button", class: "btn small-btn",
+      onclick: () => connectAccount("google", $("meeting-retry-status")) }, "Connect Google"));
+  }
   for (const f of ["md", "txt", "copy"]) {
     const id = f === "copy" ? "meeting-copy" : `meeting-export-${f}`;
     $(id).dataset.id = m.id;
@@ -761,8 +787,9 @@ $("meeting-copy").addEventListener("click", (e) => exportTranscript(e.currentTar
 $("meeting-export-txt").addEventListener("click", (e) => exportTranscript(e.currentTarget.dataset.id, "txt"));
 $("meeting-export-summary").addEventListener("click", async (e) => {
   const { data: m } = await apiCached(`/api/meetings/${encodeURIComponent(e.currentTarget.dataset.id)}`);
-  saveFile(`${fileStem(m)} summary.md`, m.summary_md || "", "text/markdown");
-  $("meeting-retry-status").textContent = `Saved ${fileStem(m)} summary.md`;
+  speakerLabels = m.speaker_labels || speakerLabels;
+  saveFile(`${fileStem(m)} notes.md`, cleanNotes(m.summary_md || ""), "text/markdown");
+  $("meeting-retry-status").textContent = `Saved ${fileStem(m)} notes.md`;
 });
 
 function closeDeleteConfirm() {
@@ -866,7 +893,8 @@ $("import-file").addEventListener("change", async (event) => {
   status.textContent = `Uploading ${file.name}…`;
   try {
     const meeting = await api("/api/upload", { method: "POST", body });
-    status.textContent = `Uploaded “${meeting.title}”. The transcript is on its way.`;
+    status.textContent = `Uploaded “${meeting.title}”.`;
+    status.dataset.meeting = meeting.id;
     loadMeetings();
   } catch (err) {
     status.textContent = err.message;

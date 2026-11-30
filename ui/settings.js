@@ -20,7 +20,7 @@ const label = (vendor) => provider(vendor)?.label || vendor;
 // Where a key comes from stays out of sight unless it matters (Remove key says it).
 function keyLine(p) {
   const k = p.key;
-  if (p.vendor === "local_cli") return k.configured ? `Uses ${k.detail} on this computer` : "Claude or Codex isn't installed on this computer";
+  if (p.vendor === "local_cli") return k.configured ? "Found on this computer" : "Claude or Codex isn't installed on this computer";
   if (!p.needs_key) return "No key needed";
   if (!k.configured) return `Paste a key from your ${p.label} account to use it.`;
   if (k.source === "saved") return `Key saved ${k.masked}`;
@@ -38,7 +38,7 @@ function statusPill(p) {
   const tests = Object.values(p.tests || {});
   if (tests.some((t) => !t.ok)) return el("span", { class: "pill bad" }, "Not working");
   if (tests.some((t) => t.ok)) return el("span", { class: "pill ok" }, "Working");
-  if (p.key.configured) return el("span", { class: "pill ok" }, p.needs_key ? "Key saved" : "Ready");
+  if (p.key.configured) return p.needs_key ? el("span", { class: "pill ok" }, "Key saved") : null; // the card says "Found on this computer"
   return el("span", { class: "pill" }, p.needs_key ? "No key yet" : "Not installed");
 }
 
@@ -119,7 +119,8 @@ function keyBox(p, cap, { getModel, manage = false, testOnly = false, onChange }
     onChange?.();
   };
   const buttons = el("div", { class: "controls" });
-  const test = el("button", { type: "button", class: "btn primary" }, "Check key");
+  // Nothing to check but a key; a provider without one (Claude or Codex) is looked for again.
+  const test = el("button", { type: "button", class: p.needs_key ? "btn primary" : "btn" }, p.needs_key ? "Check key" : "Check again");
   test.addEventListener("click", async () => {
     test.disabled = true;
     result.replaceChildren(el("span", { class: "pill" }, "Checking…"));
@@ -321,7 +322,7 @@ function renderProviders() {
     const caps = Object.keys(CAPS).filter((c) => p.models[c]);
     const pill = el("span", {}, statusPill(p));
     const changed = () => {
-      pill.replaceChildren(statusPill(provider(p.vendor)));
+      pill.replaceChildren(...[statusPill(provider(p.vendor))].filter(Boolean));
       renderSummary();
     };
     const inUse = caps.some((c) => settings[c].vendor === p.vendor);
