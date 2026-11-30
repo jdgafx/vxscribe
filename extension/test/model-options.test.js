@@ -31,11 +31,12 @@ test('every model is an option, grouped by capability, the picked capability fir
   assert.deepEqual(r.groups.map((g) => g.cap), ['stt', 'tts', 'other']);
   assert.equal(labels(r).length, 5, 'nothing hidden');
   assert.deepEqual(r.groups[0].options.map((o) => o.value), ['gemini-3-pro-preview', 'gemini-2.5-flash'], 'newest first');
-  assert.match(r.groups[0].options[0].label, /\[notes, speech-to-text\] · newest$/);
-  assert.match(r.groups[2].options[0].label, /\[other \/ unclassified\]$/);
+  assert.equal(r.groups[0].options[0].label, 'Gemini 3 Pro Preview · recommended', 'a model reads by its name');
+  assert.equal(r.groups[2].label, 'Other models');
   assert.equal(r.groups[0].options[0].selected, true);
   assert.deepEqual(r.notices, []);
-  assert.match(r.status, /^Live from https:\/\/generativelanguage.googleapis.com\/v1beta\/models · 5 models, 2 unclassified · fetched at 2026/);
+  assert.equal(r.status, '5 models · up to date (checked at 2026-11-29T23:00:00Z)');
+  assert.doesNotMatch(r.status, /https?:|unclassified|endpoint/, 'no internals in the status line');
 });
 
 test('no key: the error is inside the box, and the saved model stays an option', () => {
@@ -44,7 +45,7 @@ test('no key: the error is inside the box, and the saved model stays an option',
   const r = modelOptions(none, 'stt', 'gemini-2.5-flash', fmt);
   assert.deepEqual(r.notices, ['⚠ No API key saved (GEMINI_API_KEY). Add one under Providers, then press Refresh.']);
   assert.deepEqual(r.groups.map((g) => g.cap), ['saved']);
-  assert.equal(r.groups[0].options[0].label, 'gemini-2.5-flash (saved; not in this list)');
+  assert.equal(r.groups[0].options[0].label, 'gemini-2.5-flash (current choice)');
   // Even with nothing saved the box is not empty: it holds the error.
   const bare = modelOptions(none, 'stt', '', fmt);
   assert.equal(bare.notices.length + bare.groups.length, 1);
@@ -53,8 +54,8 @@ test('no key: the error is inside the box, and the saved model stays an option',
 test('a cached list says so, with when, and why the live call failed', () => {
   const cached = { ...gemini, source: 'cache', error: 'gemini returned HTTP 503' };
   const r = modelOptions(cached, 'llm', 'gemini-2.5-flash', fmt);
-  assert.deepEqual(r.notices, ['Cached list from at 2026-11-29T23:00:00Z (not live)', '⚠ gemini returned HTTP 503']);
-  assert.match(r.status, /^Cached list from at 2026-11-29T23:00:00Z \(not live\) · 5 models, 2 unclassified · Live fetch failed: gemini returned HTTP 503$/);
+  assert.deepEqual(r.notices, ['List from at 2026-11-29T23:00:00Z', '⚠ gemini returned HTTP 503']);
+  assert.equal(r.status, "5 models · last checked at 2026-11-29T23:00:00Z; couldn't check again just now (gemini returned HTTP 503)");
   assert.equal(r.groups[0].cap, 'llm');
 });
 
@@ -63,15 +64,24 @@ test('a list that is not live (no API lists AssemblyAI speech models) is labelle
     note: 'AssemblyAI has no API that lists its speech-to-text models, so this list is not live.', models: [
       { model_id: 'assemblyai-stt-3-7', display_name: 'AssemblyAI-STT-3.7', capabilities: ['stt'], recommended_for: ['stt'] }] };
   const r = modelOptions(docs, 'stt', 'universal-2', fmt);
-  assert.match(r.notices[0], /^Not live: no API lists this provider's speech-to-text models/);
+  assert.match(r.notices[0], /^This provider doesn't publish a live list/);
   assert.equal(r.status, 'AssemblyAI has no API that lists its speech-to-text models, so this list is not live.');
   assert.deepEqual(labels(r), ['universal-2', 'assemblyai-stt-3-7']);
 });
 
 test('while the first list loads the box says so', () => {
   const r = modelOptions(null, 'stt', 'nova-3', fmt);
-  assert.deepEqual(r.notices, ['Loading the live model list…']);
+  assert.deepEqual(r.notices, ['Loading models…']);
   assert.deepEqual(labels(r), ['nova-3']);
+});
+
+test('two models with the same name are told apart by their id', () => {
+  const twins = { ...gemini, models: [
+    { model_id: 'gemini-2.5-flash', display_name: 'Gemini 2.5 Flash', capabilities: ['stt'], recommended_for: [] },
+    { model_id: 'gemini-2.5-flash-001', display_name: 'Gemini 2.5 Flash', capabilities: ['stt'], recommended_for: [] },
+    { model_id: 'nova-3', display_name: null, capabilities: ['stt'], recommended_for: [] }] };
+  const all = modelOptions(twins, 'stt', '', fmt).groups.flatMap((g) => g.options.map((o) => o.label));
+  assert.deepEqual(all.sort(), ['Gemini 2.5 Flash (gemini-2.5-flash)', 'Gemini 2.5 Flash (gemini-2.5-flash-001)', 'nova-3']);
 });
 
 test('families A–Z, newest version first inside each family', () => {

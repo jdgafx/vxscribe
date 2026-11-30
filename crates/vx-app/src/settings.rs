@@ -240,18 +240,18 @@ pub fn readiness(state: &AppState, config: &AppConfig, secrets: &SecretStore) ->
         ));
     }
     if !drive && !google_app {
-        missing.push("Google sign-in app (Settings › Sign-in apps): this copy of VXScribe was built without one, so Connect Google cannot work until one is added; then a Google account for Drive".to_string());
+        missing.push("A Google sign-in app, so you can connect Google Drive (Settings › Advanced › Sign-in apps), then a Google account for Drive".to_string());
     } else if !drive {
         missing.push("Google account for Drive (Connect Google)".to_string());
     }
     let recording_now = if !stt {
-        "A recording made now is kept on this computer and waits; it is transcribed and finished by itself once the transcript key is saved."
+        "Until then, each recording is kept on this computer and finishes by itself once the key is added."
     } else if !llm {
-        "A recording made now is transcribed, then waits for the notes key; it finishes by itself once that is saved."
+        "Until then, each recording gets its transcript, and the notes follow by themselves once the key is added."
     } else if !drive {
-        "A recording made now is transcribed and summarised, but saved on this computer only: it is not uploaded to Google Drive."
+        "Until then, recordings get a transcript and notes but stay on this computer (not uploaded to Google Drive)."
     } else {
-        "A recording made now is transcribed, summarised and uploaded to Google Drive."
+        "Recordings get a transcript and notes, and are saved to Google Drive."
     };
     Ok(json!({
         "ready": missing.is_empty(),

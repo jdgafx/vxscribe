@@ -68,7 +68,8 @@ async function loadHealth() {
   const badge = $("status-badge");
   try {
     const data = await api("/api/health");
-    badge.textContent = (data.stt_key_ready ?? data.deepgram_key_ready) ? "Ready" : "Set up a speech-to-text key";
+    badge.textContent = (data.stt_key_ready ?? data.deepgram_key_ready) ? "Ready" : "Needs setup";
+    badge.dataset.state = (data.stt_key_ready ?? data.deepgram_key_ready) ? "ok" : "warn";
     setRecording(data.recording_active);
     showDeskLight(data.recording_active ? data.active_session_id : null);
     if (data.caller === "device") {
@@ -76,11 +77,12 @@ async function loadHealth() {
       showDevice(data);
     }
   } catch (err) {
+    badge.dataset.state = "warn";
     if (android || !onLoopback) badge.textContent = token
-      ? (err.status ? `Desktop refused · ${err.message}` : "Offline · recordings wait on this device")
-      : "Not paired · scan the pairing QR from the desktop";
-    else if (err.status === 401) badge.textContent = "Locked · open VXScribe from its tray icon or run `vxscribe open`";
-    else badge.textContent = `Offline · ${err.message}`;
+      ? (err.status ? `Can't connect · ${err.message}` : "Offline · recordings are kept on this phone")
+      : "Not connected · scan the code shown on your computer";
+    else if (err.status === 401) badge.textContent = "Locked · open VX Scribe from its tray icon";
+    else badge.textContent = "VX Scribe isn't running";
   }
 }
 
@@ -112,8 +114,8 @@ function showDevice(health) {
   $("btn-unpair-self").hidden = !!android;
   $("device-paired").textContent = `Paired with VX Scribe on ${location.host} as "${health.device_name || "this phone"}".`;
   const rows = [
-    ["Speech to text", (health.stt_key_ready ?? health.deepgram_key_ready) ? `Ready (${health.stt_vendor || "deepgram"})` : "Not set up on the computer yet"],
-    ["Google Drive", health.drive_accounts ? `${health.drive_accounts} account${health.drive_accounts === 1 ? "" : "s"} upload meetings` : "No Drive account connected"],
+    ["Speech to text", (health.stt_key_ready ?? health.deepgram_key_ready) ? `Ready (${health.stt_vendor || "deepgram"})` : "Not set up on your computer yet"],
+    ["Google Drive", health.drive_accounts ? `Notes saved to ${health.drive_accounts} account${health.drive_accounts === 1 ? "" : "s"}` : "Not connected"],
     ["VX Scribe", `Version ${health.version}`],
   ];
   $("device-desktop").replaceChildren(...rows.flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)]));
@@ -130,38 +132,34 @@ async function loadMeetings() {
     list.replaceChildren(
       ...(items.length
         ? items.map((m) => {
-            const li = row(` · ${statusText(m)}`);
+            const li = el("li", { class: "meeting-row" });
             const title = document.createElement("a");
             title.href = `#meeting=${encodeURIComponent(m.id)}`;
             title.className = "meeting-link";
             title.textContent = m.title;
-            li.prepend(title);
+            const when = m.started_at ? new Date(m.started_at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "";
+            li.append(title, el("span", { class: "meeting-meta" }, [when, statusText(m)].filter(Boolean).join(" · ")));
             if (m.drive_folder_url?.startsWith("https://")) {
-              const link = document.createElement("a");
-              link.href = m.drive_folder_url;
-              link.textContent = " · Drive";
-              link.rel = "noopener";
-              link.target = "_blank";
-              li.append(link);
+              li.append(el("a", { href: m.drive_folder_url, rel: "noopener", target: "_blank", class: "drive-link" }, "Open in Drive"));
             }
             return li;
           })
-        : [row("No meetings recorded yet.", "muted")])
+        : [row("No meetings yet. Press Start recording, or add a recording file.", "muted empty")])
     );
   } catch (err) {
-    list.replaceChildren(row(`Unable to load meetings: ${err.message}`, "muted"));
+    list.replaceChildren(row(`Couldn't load your meetings: ${err.message}`, "muted"));
   }
 }
 
 async function recordAction(path, init = {}) {
   const status = $("recorder-status");
-  status.textContent = "…";
+  status.textContent = "One moment…";
   $("mic-warning").hidden = true;
   try {
     const data = await api(path, { method: "POST", ...init });
     status.textContent = data.session_id
       ? `${data.kind === "think" ? "Thinking out loud (microphone only)" : "Recording"} · ${data.session_id}`
-      : `Saved: ${data.title}. ${(data.source || "").includes("think") ? "The write-up follows the transcript." : ""}`;
+      : `Saved: ${data.title}. Your transcript and notes are on the way; they appear in the Meeting Library below.`;
   } catch (err) {
     status.textContent = err.message;
   }
@@ -197,8 +195,8 @@ $("btn-pair-qr").addEventListener("click", async () => {
     box.innerHTML = data.qr_svg;
     $("qr-web").hidden = false;
     $("qr-link").textContent = data.web_url
-      ? "Phone web app: scan with the phone camera. It opens VX Scribe in Chrome, paired as this phone, no sign-in. Then Chrome's menu › Install app (or Add to Home screen)."
-      : "Android app (APK): install it with Download APK, then scan this code with the phone camera.";
+      ? "Scan this with your phone's camera. VX Scribe opens in Chrome, already connected. To keep it on your home screen, use Chrome's menu › Add to Home screen."
+      : "Android app: install it first (Get the Android app), then scan this code with your phone's camera.";
     $("qr-app").hidden = !data.app_qr_svg;
     if (data.app_qr_svg) $("qr-app-container").innerHTML = data.app_qr_svg;
     loadDevices();
@@ -224,7 +222,7 @@ async function loadDevices() {
   list.replaceChildren(...(items.length
     ? items.map((d) => el("li", { class: "device" },
         el("span", { class: "grow" }, el("strong", {}, d.device_name), " ",
-          el("span", { class: "muted small" }, `paired ${when(d.created_at)} · last seen ${when(d.last_seen_at)}`)),
+          el("span", { class: "muted small" }, `added ${when(d.created_at)} · last used ${when(d.last_seen_at)}`)),
         el("button", { type: "button", class: "btn ghost", onclick: async (e) => {
           const btn = e.currentTarget;
           if (!btn.dataset.armed) {
@@ -240,7 +238,7 @@ async function loadDevices() {
             btn.textContent = err.message;
           }
         } }, "Unpair")))
-    : [row("No phone paired yet.", "muted")]));
+    : [row("No phones connected yet.", "muted")]));
 }
 
 const KIND_TEXT = { google_personal: "Google", google_workspace: "Google Workspace", microsoft365: "Microsoft" };
@@ -262,7 +260,7 @@ async function renderAccounts(list, note) {
   if (list.dataset.sig === sig) return;
   list.dataset.sig = sig;
   if (!items.length) {
-    list.replaceChildren(el("li", { class: "muted" }, "No accounts connected yet."));
+    list.replaceChildren(el("li", { class: "muted" }, "No accounts connected yet. You can record without one; your notes then stay on this computer."));
     return;
   }
   list.replaceChildren(...items.map((a) => {
@@ -287,13 +285,13 @@ async function renderAccounts(list, note) {
     const google = a.kind !== "microsoft365"; // the API (serde) spelling, not the DB one
     const profile = el("select", { class: "input", "aria-label": `Meetings from ${a.email} are`,
       onchange: (e) => change({ profile: e.target.value }) },
-      ...[["work", "Work meetings"], ["personal", "Personal meetings"]]
+      ...[["work", "Work account"], ["personal", "Personal account"]]
         .map(([v, t]) => el("option", { value: v, selected: a.profile === v }, t)));
     const remove = el("button", { type: "button", class: "btn ghost", onclick: async (e) => {
       const btn = e.currentTarget;
       if (!btn.dataset.armed) {
         btn.dataset.armed = "1";
-        btn.textContent = "Click again to remove from VXScribe";
+        btn.textContent = "Click again to remove";
         return;
       }
       try {
@@ -304,15 +302,17 @@ async function renderAccounts(list, note) {
         status.textContent = err.message;
       }
     } }, "Remove");
-    // Signed in before VXScribe asked only for its own Drive files (`drive.file`).
-    const older = a.full_drive_access ? el("p", { class: "muted" },
-      "Signed in with an older VXScribe that could see all of your Drive. It keeps working. Reconnect to limit VXScribe to the files and folders it created.") : null;
+    // Signed in before VXScribe asked only for its own Drive files (`drive.file`): it works as it
+    // is; reconnecting narrows access. Said as an optional tip, not a warning.
+    const older = a.full_drive_access ? el("p", { class: "help tip" },
+      "Optional: reconnect so VX Scribe can only see the files it creates. ",
+      el("button", { type: "button", class: "btn ghost small-btn", onclick: () => connectAccount("google", status) }, "Reconnect")) : null;
     return el("li", { class: "account" },
       el("div", { class: "account-head" }, el("strong", {}, a.email), " ",
-        el("span", { class: "muted" }, KIND_TEXT[a.kind] || a.kind)), older,
+        el("span", { class: "muted small" }, KIND_TEXT[a.kind] || a.kind)), older,
       el("div", { class: "account-controls" },
-        toggle("calendar_enabled", "Read calendar"),
-        google ? toggle("drive_enabled", "Upload meetings to Drive") : el("span", { class: "muted" }, "No Drive uploads"),
+        toggle("calendar_enabled", "Use my calendar"),
+        google ? toggle("drive_enabled", "Save notes to Drive") : null,
         profile, remove, status));
   }));
 }
@@ -321,7 +321,7 @@ async function renderAccounts(list, note) {
 function showAdminLink(status, text, link) {
   status.replaceChildren(text, " ");
   if (link?.startsWith("https://login.microsoftonline.com/")) {
-    status.append(el("a", { href: link, target: "_blank", rel: "noopener" }, "Admin approval link"));
+    status.append(el("a", { href: link, target: "_blank", rel: "noopener" }, "Link for your admin"));
   }
 }
 
@@ -383,10 +383,10 @@ async function connectAccount(provider, status) {
     if (tab) {
       tab.opener = null;
       showWaiting(status, admin_link
-        ? "Finish signing in in the new tab, then come back here. If Microsoft says an admin of your organisation must approve VXScribe, nothing is connected: send an admin this link."
+        ? "Finish signing in in the new tab, then come back here. If Microsoft says your organisation's admin must approve VX Scribe, send them this link."
         : "Finish signing in in the new tab, then come back here.", admin_link);
     } else {
-      showWaiting(status, "Popup blocked:");
+      showWaiting(status, "Your browser blocked the sign-in window:");
       status.firstChild.after(" ", el("a", { href: auth_url, target: "_blank", rel: "noopener" }, "open the sign-in page"));
     }
   } catch (err) {
@@ -445,21 +445,21 @@ $("btn-unpair-self").addEventListener("click", async (event) => {
   const btn = event.currentTarget;
   if (!btn.dataset.armed) {
     btn.dataset.armed = "1";
-    btn.textContent = "Tap again to unpair: recordings still waiting here stay on the phone";
+    btn.textContent = "Tap again to unpair (recordings not sent yet stay on this phone)";
     return;
   }
   try {
     await api("/api/devices/self", { method: "DELETE" });
     tokenStore.set("");
     try { localStorage.removeItem(OWNER_KEY); } catch {}
-    $("device-status").textContent = "Unpaired. Scan a new pairing QR from your computer to pair again.";
+    $("device-status").textContent = "Unpaired. To connect again, scan the code shown on your computer.";
     btn.hidden = true;
   } catch (err) {
     $("device-status").textContent = err.message;
   }
 });
 
-const STATE_TEXT = { recording: "Recording", queued: "Waiting to upload", done: "Uploaded", failed: "Not uploaded" };
+const STATE_TEXT = { recording: "Recording", queued: "Waiting to upload", done: "Sent to your computer", failed: "Not sent" };
 const sizeText = (b) => (b > 1e6 ? `${(b / 1e6).toFixed(1)} MB` : `${Math.round((b || 0) / 1e3)} kB`);
 
 async function renderHere() {
@@ -471,11 +471,11 @@ async function renderHere() {
   const live = $("here-live");
   live.hidden = !active;
   $("here-level").hidden = !active;
-  if (active) live.textContent = `${active.kind === "think" ? "Thinking out loud" : "Recording"} · ${clock(active.seconds)} · saved on this device as it goes${active.liveWords ? ` · ${active.liveWords}` : ""}`;
+  if (active) live.textContent = `${active.kind === "think" ? "Thinking out loud" : "Recording"} · ${clock(active.seconds)} · kept on this phone as it goes${active.liveWords ? ` · ${active.liveWords}` : ""}`;
   if (!recorder.supported()) {
     $("here-status").textContent = window.isSecureContext
       ? "This browser cannot record audio."
-      : "Recording needs this app's https:// address (browsers allow the microphone only there).";
+      : "To record, open VX Scribe from the link on your computer's pairing code (browsers only allow the microphone on secure addresses).";
   }
   const recs = await recorder.list().catch(() => []);
   $("here-list").replaceChildren(...(recs.length
@@ -490,7 +490,7 @@ async function renderHere() {
         if (r.error && r.state !== "done") text.append(el("br"), el("span", { class: "muted small" }, r.error));
         li.append(text);
         if (r.state === "queued" || r.state === "failed") {
-          li.append(el("button", { class: "btn", type: "button", onclick: () => recorder.retry(r.id).then(renderHere) }, "Upload now"));
+          li.append(el("button", { class: "btn", type: "button", onclick: () => recorder.retry(r.id).then(renderHere) }, "Send now"));
           li.append(el("button", { class: "btn", type: "button", onclick: () => recorder.download(r.id) }, "Save file"));
         }
         if (r.state === "done" || r.state === "failed") {
@@ -498,7 +498,7 @@ async function renderHere() {
         }
         return li;
       })
-    : [row("Nothing recorded on this device yet.", "muted")]));
+    : [row("Nothing recorded on this phone yet.", "muted")]));
 }
 
 async function startHere(kind) {
@@ -507,7 +507,7 @@ async function startHere(kind) {
     await recorder.start(kind);
   } catch (err) {
     $("here-status").textContent = err.name === "NotAllowedError"
-      ? "The microphone is blocked for this app. Allow it in the browser's site settings (the lock icon), then try again."
+      ? "VX Scribe isn't allowed to use the microphone. Tap the lock icon next to the address, allow the microphone, then try again."
       : err.message;
   }
   renderHere();
@@ -519,7 +519,7 @@ if (recorder) {
   $("btn-here-stop").addEventListener("click", async () => {
     $("here-status").textContent = "Saving…";
     const rec = await recorder.stop().catch((err) => ($("here-status").textContent = err.message, null));
-    if (rec) $("here-status").textContent = `Saved on this device: ${rec.title}. It uploads to the desktop when it can be reached.`;
+    if (rec) $("here-status").textContent = `Saved on this device: ${rec.title}. It goes to your computer as soon as it can reach it.`;
     renderHere();
   });
   recorder.onChange(() => { renderHere(); loadMeetings(); });
@@ -529,7 +529,7 @@ if (recorder) {
   }, 100);
   const shared = new URLSearchParams(location.search).get("shared");
   if (shared) {
-    $("here-status").textContent = `${shared} shared file${shared === "1" ? "" : "s"} added; uploading when the desktop can be reached.`;
+    $("here-status").textContent = `${shared} shared file${shared === "1" ? "" : "s"} added. ${shared === "1" ? "It goes" : "They go"} to your computer as soon as it can reach it.`;
     history.replaceState(null, "", location.pathname + location.hash);
   }
 }
@@ -542,8 +542,8 @@ if (recorder && !android) recorder.recover().then(() => recorder.sync());
 // ---------- Meeting page (#meeting=<id>) ----------
 
 const STATUS_TEXT = {
-  recording: "Recording", captured: "Queued for transcription", transcribing: "Transcribing",
-  summarizing: "Writing notes", publishing: "Uploading to Drive", completed: "Done", failed: "Failed",
+  recording: "Recording", captured: "Waiting to transcribe", transcribing: "Transcribing",
+  summarizing: "Writing notes", publishing: "Saving to Drive", completed: "Done", failed: "Didn't finish",
   no_speech: "No speech heard",
 };
 // "Done" only once it is in Drive; a meeting kept on this computer says so (the reason is in error_message).
@@ -557,9 +557,15 @@ const waitingForKey = (m) => m.status !== "completed" && m.status !== "failed"
   && /^Waiting for (?:the|a) (.+?) (?:API )?key/.exec(m.error_message || "")?.[1];
 const statusText = (m) => (halfDeleted(m) ? "Delete did not finish"
   : waitingForKey(m) ? (m.status === "summarizing"
-    ? `Transcript ready · notes wait for the ${waitingForKey(m)} API key (Settings › Providers)`
-    : `Waiting for the ${waitingForKey(m)} API key (Settings › Providers)`)
-  : localOnly(m) ? "Saved on this computer only, not uploaded" : STATUS_TEXT[m.status] || m.status);
+    ? `Transcript ready · notes need a ${waitingForKey(m)} key (add it in Settings)`
+    : `Needs a ${waitingForKey(m)} key (add it in Settings)`)
+  : localOnly(m) ? "Done · on this computer only" : STATUS_TEXT[m.status] || m.status);
+// The same words the transcript header uses (vx-providers transcript_doc.rs source_label).
+const sourceText = (s = "") => s === "chrome-extension:think" ? "Think out loud (browser)"
+  : s === "desktop:think" ? "Think out loud (this computer)" : s === "think:upload" ? "Think out loud (added file)"
+  : s.startsWith("think:") ? "Think out loud (phone)" : s === "chrome-extension:meeting" ? "Chrome tab and your microphone"
+  : s === "chrome-extension:dictation" ? "Dictation" : s === "desktop" ? "This computer"
+  : s === "upload" ? "Added file" : s.startsWith("android") || s.startsWith("phone:") ? "Phone" : s;
 const clock = (sec) => {
   const s = Math.max(0, Math.round(sec || 0));
   const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = String(s % 60).padStart(2, "0");
@@ -572,7 +578,7 @@ const speakerOf = (seg) => speakerLabels[seg.speaker_id] || seg.speaker_name || 
 // Markdown from the notes step, shown as headings, bullets and paragraphs via textContent only.
 function renderNotes(md) {
   const box = $("meeting-summary");
-  if (!md) return box.replaceChildren(Object.assign(document.createElement("p"), { className: "muted", textContent: "No notes yet." }));
+  if (!md) return box.replaceChildren(Object.assign(document.createElement("p"), { className: "muted", textContent: "No notes yet. They appear here once the transcript is done." }));
   const out = [];
   let list = null;
   for (const raw of md.split("\n")) {
@@ -615,7 +621,7 @@ async function showMeeting(id) {
   try {
     ({ data: m, offline } = await apiCached(`/api/meetings/${encodeURIComponent(id)}`));
   } catch (err) {
-    $("meeting-title").textContent = `Unable to load this meeting: ${err.message}`;
+    $("meeting-title").textContent = `Couldn't open this meeting: ${err.message}`;
     return;
   }
   if (location.hash !== `#meeting=${encodeURIComponent(id)}`) return; // navigated away meanwhile
@@ -631,9 +637,9 @@ async function showMeeting(id) {
     ["Date", started.toLocaleString([], { dateStyle: "medium", timeStyle: "short" })],
     ["Length", duration ? clock(duration) : "—"],
     ["Status", statusText(m)],
-    ["Calendar", m.calendar_event_id ? "Matched a calendar event" : "No calendar match"],
-    ["Drive", m.drive_folder_url ? "Published" : m.target_account_id ? "Not uploaded yet" : "Local only"],
-    ["Source", m.source],
+    ["Calendar", m.calendar_event_id ? "Linked to a calendar event" : "Not on your calendar"],
+    ["Drive", m.drive_folder_url ? "Saved to Drive" : m.target_account_id ? "Not saved to Drive yet" : "Not connected"],
+    ["Recorded on", sourceText(m.source)],
   ];
   $("meeting-facts").replaceChildren(...facts.flatMap(([k, v]) => {
     const dt = document.createElement("dt"), dd = document.createElement("dd");
@@ -643,6 +649,8 @@ async function showMeeting(id) {
   }));
   const problem = offline ? offlineNote(offline) : m.error_message;
   $("meeting-error").hidden = !problem;
+  // A real failure reads as one; "kept on this computer" or "waiting for a key" is just information.
+  $("meeting-error").className = `note ${m.status === "failed" || halfDeleted(m) ? "bad" : offline ? "" : "warn"}`;
   $("meeting-error").textContent = problem || "";
   for (const f of ["md", "txt", "copy"]) {
     const id = f === "copy" ? "meeting-copy" : `meeting-export-${f}`;
@@ -656,7 +664,7 @@ async function showMeeting(id) {
   if (!drive.hidden) drive.href = m.drive_folder_url;
   const noWriteUp = m.status === "completed" && (m.summary_md || "").includes("## No write-up");
   $("meeting-retry").hidden = halfDeleted(m) || !(m.status === "failed" || localOnly(m) || noWriteUp);
-  $("meeting-retry").textContent = noWriteUp ? "Write it up now" : localOnly(m) ? "Upload to Drive" : "Retry";
+  $("meeting-retry").textContent = noWriteUp ? "Write the notes now" : localOnly(m) ? "Upload to Drive" : "Try again";
   $("meeting-retry").dataset.id = m.id;
   // The 5 s refresh re-renders this page; an open confirmation for the same meeting stays open.
   const del = $("meeting-delete");
@@ -675,7 +683,7 @@ async function showMeeting(id) {
   }
   $("meeting-speakers").replaceChildren(...(counts.size
     ? [...counts].sort((a, b) => b[1].sec - a[1].sec)
-        .map(([name, c]) => row(`${name} · ${c.lines} lines · ${clock(c.sec)} talking`))
+        .map(([name, c]) => row(`${name} · talked for ${clock(c.sec)} (${c.lines} line${c.lines === 1 ? "" : "s"})`))
     : [row("No transcript yet.", "muted")]));
   renderNotes(m.summary_md);
   $("meeting-transcript").replaceChildren(...(segments.length
@@ -696,10 +704,10 @@ async function showMeeting(id) {
 $("meeting-retry").addEventListener("click", async (event) => {
   const btn = event.currentTarget;
   btn.disabled = true;
-  $("meeting-retry-status").textContent = "Queuing…";
+  $("meeting-retry-status").textContent = "Starting…";
   try {
     await api(`/api/meetings/${encodeURIComponent(btn.dataset.id)}/retry`, { method: "POST" });
-    $("meeting-retry-status").textContent = "Queued. This page updates as it runs.";
+    $("meeting-retry-status").textContent = "Started. This page updates as it goes.";
     await route();
   } catch (err) {
     $("meeting-retry-status").textContent = err.message;
@@ -733,7 +741,7 @@ async function exportTranscript(id, format, { copy = false } = {}) {
     store?.cachePut(key, text).catch(() => {});
   } catch (err) {
     const hit = err.status ? null : await store?.cacheGet(key).catch(() => null);
-    if (!hit) return (status.textContent = `Export failed: ${err.message}`);
+    if (!hit) return (status.textContent = `Couldn't download the transcript: ${err.message}`);
     text = hit.value;
   }
   if (copy) {
@@ -741,7 +749,7 @@ async function exportTranscript(id, format, { copy = false } = {}) {
       await navigator.clipboard.writeText(text);
       status.textContent = "Transcript copied to the clipboard.";
     } catch (err) {
-      status.textContent = `Copy failed (${err.message}); use Transcript .md instead.`;
+      status.textContent = `Couldn't copy (${err.message}). Use Download transcript instead.`;
     }
     return;
   }
@@ -779,15 +787,15 @@ $("meeting-delete").addEventListener("click", async (event) => {
   try {
     const copy = await api(`/api/meetings/${encodeURIComponent(id)}/drive-copy`);
     if (copy.exists && copy.can_trash) {
-      note.textContent = "A copy of this meeting is in Google Drive. It stays there unless you tick the box.";
+      note.textContent = "There's also a copy in Google Drive. It stays there unless you tick the box.";
       choice.hidden = false;
     } else if (copy.exists) {
-      note.textContent = `A copy of this meeting is in Google Drive and stays there. ${copy.why || ""}`;
+      note.textContent = `There's also a copy in Google Drive, and it stays there. ${copy.why || ""}`;
     } else {
       note.textContent = copy.why || "There is no copy of this meeting in Google Drive.";
     }
   } catch (err) {
-    note.textContent = `Could not check Google Drive (${err.message}). Any Drive copy stays there.`;
+    note.textContent = `Couldn't check Google Drive (${err.message}). Any copy there stays.`;
   }
 });
 
@@ -806,7 +814,7 @@ $("meeting-delete-yes").addEventListener("click", async (event) => {
     const done = await api(`/api/meetings/${encodeURIComponent(id)}${trashDrive ? "?drive=trash" : ""}`, { method: "DELETE" });
     const drive = { trashed: " Its Drive copy is in Drive's trash.", kept: " Its Drive copy was kept." }[done.drive] || "";
     closeDeleteConfirm();
-    $("library-status").textContent = `Moved "${title}" to this computer's trash.${drive}`;
+    $("library-status").textContent = `Moved “${title}” to this computer's trash.${drive}`;
     location.hash = "";
   } catch (err) {
     $("meeting-delete-status").textContent = err.message;
@@ -855,10 +863,10 @@ $("import-file").addEventListener("change", async (event) => {
   if (!file) return;
   const body = new FormData();
   body.append("file", file, file.name);
-  status.textContent = `Importing ${file.name}…`;
+  status.textContent = `Adding ${file.name}…`;
   try {
     const meeting = await api("/api/upload", { method: "POST", body });
-    status.textContent = `Imported: ${meeting.title}. It is being transcribed.`;
+    status.textContent = `Added “${meeting.title}”. The transcript is on its way.`;
     loadMeetings();
   } catch (err) {
     status.textContent = err.message;

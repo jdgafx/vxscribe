@@ -33,7 +33,7 @@
   async function start(kind) {
     if (live) throw new Error("Already recording. Stop it first.");
     if (!navigator.mediaDevices?.getUserMedia) {
-      throw new Error(root.isSecureContext ? "This browser cannot record audio." : "Recording needs the app's https:// address (browsers allow the microphone only there).");
+      throw new Error(root.isSecureContext ? "This browser cannot record audio." : "To record, open VX Scribe from the link on your computer's pairing code (browsers only allow the microphone on secure addresses).");
     }
     const mime = pickMime();
     if (mime === null) throw new Error("This browser cannot record audio (no MediaRecorder).");
@@ -167,7 +167,7 @@
       // No answer (offline, desktop asleep): try again later. 409: the same upload is still
       // being received. Any other refusal is final and shown; the audio stays on the phone.
       if (!err.status || err.status === 409 || err.status >= 500) {
-        await S.updateRec(rec.id, { error: `Waiting to upload: ${err.status ? err.message : "the desktop is not reachable"}` });
+        await S.updateRec(rec.id, { error: `Waiting to upload: ${err.status ? err.message : "can't reach your computer"}` });
       } else {
         await S.updateRec(rec.id, { state: "failed", error: err.message });
       }

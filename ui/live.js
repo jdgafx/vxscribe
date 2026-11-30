@@ -175,7 +175,7 @@
     box.hidden = sessions.size === 0;
     const list = document.getElementById("live-sessions");
     const status = document.getElementById("live-status");
-    if (status) status.textContent = connected ? "" : "Reconnecting to the desktop…";
+    if (status) status.textContent = connected ? "" : "Reconnecting to your computer…";
     const ordered = [...sessions].sort((a, b) => (a[1].ended - b[1].ended) || String(b[1].info.started_at).localeCompare(String(a[1].info.started_at)));
     const update = (id, s) => {
       const old = list.querySelector(`[data-session="${CSS.escape(id)}"]`);

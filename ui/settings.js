@@ -2,6 +2,7 @@
 // Uses `api`, `$`, `el`, `android`, `connectAccount`, `renderAccounts`, `loadSignIn` from app.js. Every API string goes in via textContent.
 
 const CAPS = { stt: "Speech-to-text", llm: "Meeting notes" };
+const CAP_HELP = { stt: "Turns the recording into a transcript", llm: "Writes the summary, to-dos and title" };
 let settings = null;
 
 const jsonPost = (path, body, method = "POST") =>
@@ -15,29 +16,29 @@ async function loadSettings() {
 const provider = (vendor) => settings.providers.find((p) => p.vendor === vendor);
 const label = (vendor) => provider(vendor)?.label || vendor;
 
+// Where a key comes from stays out of sight unless it matters (Remove key says it).
 function keyLine(p) {
   const k = p.key;
-  if (p.vendor === "local_cli") return k.configured ? `Found: ${k.detail}` : "Neither claude nor codex was found";
+  if (p.vendor === "local_cli") return k.configured ? `Uses ${k.detail} on this computer` : "Claude or Codex isn't installed on this computer";
   if (!p.needs_key) return "No key needed";
-  if (!k.configured) return "No key yet";
+  if (!k.configured) return `Paste a key from your ${p.label} account to use it.`;
   if (k.source === "saved") return `Key saved ${k.masked}`;
-  if (k.source === "detected") return `Found in ${k.path} ${k.masked}`;
-  return `From the environment ${k.masked}`;
+  return `Key found on this computer ${k.masked}`;
 }
 
 function testLine(result) {
   if (!result) return null;
   return el("span", { class: result.ok ? "pill ok" : "pill bad" },
-    `${result.ok ? "Test passed" : "Test failed"} · ${result.message}`);
+    `${result.ok ? "Working" : "Didn't work"} · ${result.message}`);
 }
 
 function statusPill(p) {
   if (p.unavailable) return el("span", { class: "pill" }, "Not available");
   const tests = Object.values(p.tests || {});
-  if (tests.some((t) => !t.ok)) return el("span", { class: "pill bad" }, "Test failed");
-  if (tests.some((t) => t.ok)) return el("span", { class: "pill ok" }, "Test passed");
-  if (p.key.configured) return el("span", { class: "pill" }, p.needs_key ? "Key set" : "Ready");
-  return el("span", { class: "pill warn" }, p.needs_key ? "Key missing" : "Not found");
+  if (tests.some((t) => !t.ok)) return el("span", { class: "pill bad" }, "Not working");
+  if (tests.some((t) => t.ok)) return el("span", { class: "pill ok" }, "Working");
+  if (p.key.configured) return el("span", { class: "pill ok" }, p.needs_key ? "Key saved" : "Ready");
+  return el("span", { class: "pill" }, p.needs_key ? "No key yet" : "Not installed");
 }
 
 // ---------- Model lists, live from each provider's models endpoint ----------
@@ -68,7 +69,7 @@ function modelPicker(vendor, cap, value, onChange) {
   let current = value;
   let attached = false;
   const select = el("select", { class: "input model-select", "aria-label": `${CAPS[cap]} model (${label(vendor)})` });
-  const refresh = el("button", { type: "button", class: "btn ghost model-refresh", title: `Fetch ${label(vendor)}'s model list again, live` }, "Refresh");
+  const refresh = el("button", { type: "button", class: "btn ghost model-refresh", "aria-label": `Refresh ${label(vendor)}'s model list` }, "Refresh");
   const status = el("small", { class: "muted model-status", role: "status" });
   const wrap = el("span", { class: "model-field" }, el("span", { class: "model-row" }, select, refresh), status);
   const draw = () => {
@@ -120,7 +121,7 @@ function keyBox(p, cap, { getModel, manage = false, testOnly = false, onChange }
   const test = el("button", { type: "button", class: "btn primary" }, "Test");
   test.addEventListener("click", async () => {
     test.disabled = true;
-    result.replaceChildren(el("span", { class: "pill" }, "Testing with a real tiny request…"));
+    result.replaceChildren(el("span", { class: "pill" }, "Checking…"));
     try {
       const body = { capability: cap, vendor: p.vendor, model: getModel?.() || null };
       if (input?.value.trim()) body.api_key = input.value.trim();
@@ -143,7 +144,7 @@ function keyBox(p, cap, { getModel, manage = false, testOnly = false, onChange }
       try {
         const data = await jsonPost("/api/providers/key", { vendor: p.vendor, api_key: input.value.trim() });
         input.value = "";
-        result.replaceChildren(el("span", { class: "pill" }, "Key saved (not tested yet)"));
+        result.replaceChildren(el("span", { class: "pill" }, "Key saved. Press Test to check it works."));
         await refresh(data);
       } catch (err) {
         result.replaceChildren(el("span", { class: "pill bad" }, err.message));
@@ -156,7 +157,7 @@ function keyBox(p, cap, { getModel, manage = false, testOnly = false, onChange }
         await refresh(data);
         const k = provider(p.vendor).key;
         result.replaceChildren(el("span", { class: "pill" }, k.configured
-          ? `Removed from secrets.json, but a key is still found ${k.path ? `in ${k.path}` : "in the environment"}. Remove it there to stop using it.`
+          ? `Removed here, but VX Scribe still finds another copy of this key on this computer (${k.path || "in a system setting"}). Remove that one too to stop using it.`
           : "Key removed."));
       } catch (err) {
         result.replaceChildren(el("span", { class: "pill bad" }, err.message));
@@ -176,7 +177,7 @@ function keyBox(p, cap, { getModel, manage = false, testOnly = false, onChange }
 
 // OAuth app ("client") a Connect button signs in with. Saved values come back masked only.
 const CLIENT_LABEL = { google: "Google", microsoft: "Microsoft" };
-const CLIENT_SOURCE = { environment: "from the environment", saved: "saved", built_in: "built into this app" };
+const CLIENT_SOURCE = { environment: "set on this computer", saved: "saved", built_in: "built in" };
 const clientState = (s) => (!s?.configured ? "not set" : `${CLIENT_SOURCE[s.source] || s.source}${s.masked ? ` ${s.masked}` : ""}`);
 
 function clientBox(c, onChange) {
@@ -206,7 +207,7 @@ function clientBox(c, onChange) {
         { provider: c.provider, client_id: id.value.trim(), client_secret: secret?.value.trim() || null });
       id.value = "";
       if (secret) secret.value = "";
-      done(data, `Saved. Connect ${name} now works.`);
+      done(data, `Saved. You can now use Connect ${name}.`);
     } catch (err) {
       result.replaceChildren(el("span", { class: "pill bad" }, err.message));
     }
@@ -239,93 +240,107 @@ function renderDefaults() {
     let model = current.model;
     const select = el("select", { class: "input", "aria-label": `${CAPS[cap]} provider` },
       ...options.map((p) => el("option", { value: p.vendor, selected: p.vendor === current.vendor }, p.label)));
-    const field = el("span");
-    const status = el("span", { class: "muted", role: "status" });
+    const field = el("span", { class: "row-model" });
+    const status = el("span", { class: "muted small row-status", role: "status" });
     const persist = async () => {
       try {
         settings = await jsonPost("/api/settings", { [cap]: { vendor: select.value, model } });
-        status.textContent = `Saved. The next recording uses ${label(select.value)} (${settings[cap].model}).`;
+        const p = provider(select.value);
+        status.textContent = `Saved. Your next recording uses ${label(select.value)}.` +
+          (p?.needs_key && !p.key.configured ? ` Add a ${label(select.value)} key under AI providers below.` : "");
         renderProviders();
         renderSummary();
       } catch (err) {
         status.textContent = err.message;
       }
     };
-    // Picking a model saves it at once; a new provider is saved with Save (or by picking).
-    const drawModel = () => field.replaceChildren(modelPicker(select.value, cap, model, (v) => {
+    // Picking a service or a model saves at once.
+    const drawModel = () => field.replaceChildren(el("span", { class: "field-label" }, "Model"), modelPicker(select.value, cap, model, (v) => {
       model = v;
       persist();
     }));
     select.addEventListener("change", () => {
       model = select.value === saved().vendor ? saved().model : provider(select.value).models[cap];
       drawModel();
+      persist();
     });
     drawModel();
-    const save = el("button", { type: "button", class: "btn primary" }, "Save");
-    save.addEventListener("click", persist);
-    return el("div", { class: "default-row" }, el("strong", {}, CAPS[cap]), select, field, save, status);
-  }), hostNameRow(), autoDetectRow());
+    return el("div", { class: "default-row" },
+      el("div", { class: "row-label" }, el("strong", {}, CAPS[cap]), el("span", { class: "muted small" }, CAP_HELP[cap])),
+      el("label", { class: "row-provider" }, el("span", { class: "field-label" }, "Service"), select), field, status);
+  }), el("hr", { class: "rule" }), hostNameRow(), autoDetectRow());
 }
 
 // Record a meeting without a press when one starts; stop when it ends.
 function autoDetectRow() {
   const box = el("input", { type: "checkbox", id: "auto-detect", checked: !!settings.auto_detect_meetings });
-  const status = el("span", { class: "muted", role: "status" });
+  const status = el("span", { class: "muted small row-status", role: "status" });
   box.addEventListener("change", async () => {
     try {
       settings = await jsonPost("/api/settings", { auto_detect_meetings: box.checked });
       status.textContent = settings.auto_detect_meetings
-        ? "On. A Zoom, Teams, Meet or Webex call that starts is recorded, and stops when it ends."
-        : "Off. Press Start Recording yourself.";
+        ? "On. Calls are recorded from start to end by themselves."
+        : "Off. Press Start recording yourself.";
     } catch (err) {
       box.checked = !box.checked;
       status.textContent = err.message;
     }
   });
-  return el("div", { class: "default-row" }, el("strong", {}, "Record meetings automatically"),
-    el("label", { class: "check" }, box, " When a call starts"), el("span"), el("span"), status);
+  return el("div", { class: "default-row" },
+    el("div", { class: "row-label" }, el("strong", {}, "Record calls automatically"), el("span", { class: "muted small" }, "Zoom, Teams, Google Meet and Webex")),
+    el("label", { class: "check row-provider" }, box, " Start and stop with the call"), el("span"), status);
 }
 
 // What notes call the person recording (Channel 0). Empty: "the host".
 function hostNameRow() {
   const input = el("input", { class: "input", type: "text", maxlength: "80", value: settings.host_name || "",
     placeholder: "Your first name", "aria-label": "Your name in meeting notes" });
-  const status = el("span", { class: "muted", role: "status" });
-  const save = el("button", { type: "button", class: "btn primary", onclick: async () => {
+  const status = el("span", { class: "muted small row-status", role: "status" });
+  const save = el("button", { type: "button", class: "btn", onclick: async () => {
     try {
       settings = await jsonPost("/api/settings", { host_name: input.value });
-      status.textContent = settings.host_name ? `Saved. Notes call you ${settings.host_name}.` : "Saved. Notes call you the host.";
+      status.textContent = settings.host_name ? `Saved. Notes call you ${settings.host_name}.` : "Saved. Notes call you “the host”.";
     } catch (err) {
       status.textContent = err.message;
     }
-  } }, "Save");
-  // Same columns as the provider rows above: label, field, (no model), Save, status.
-  return el("div", { class: "default-row" }, el("strong", {}, "Your name in notes"), input, el("span"), save, status);
+  } }, "Save name");
+  input.addEventListener("keydown", (e) => e.key === "Enter" && save.click());
+  // Same columns as the provider rows above: label, field, (button), status.
+  return el("div", { class: "default-row" },
+    el("div", { class: "row-label" }, el("strong", {}, "Your name"), el("span", { class: "muted small" }, "How the notes refer to you")),
+    input, el("span", { class: "row-model" }, save), status);
 }
 
+// The providers in use, or with a key, come first; the rest wait under "More providers".
+const shownFirst = (p) => !p.unavailable && (Object.keys(CAPS).some((c) => settings[c].vendor === p.vendor) || p.key.configured);
+
 function renderProviders() {
-  $("providers-list").replaceChildren(...settings.providers.map((p) => {
+  const wasOpen = $("providers-list").querySelector("details.more-providers")?.open;
+  const cards = settings.providers.map((p) => {
     const caps = Object.keys(CAPS).filter((c) => p.models[c]);
     const pill = el("span", {}, statusPill(p));
     const changed = () => {
       pill.replaceChildren(statusPill(provider(p.vendor)));
       renderSummary();
     };
-    const card = el("article", { class: "provider" },
+    const inUse = caps.some((c) => settings[c].vendor === p.vendor);
+    const card = el("article", { class: `provider${inUse ? " in-use" : ""}` },
       el("div", { class: "provider-head" },
         el("h3", {}, p.label), pill,
-        el("span", { class: "tags" }, ...caps.map((c) => el("span", { class: "tag" },
-          CAPS[c], settings[c].vendor === p.vendor ? " · default" : "")))));
+        el("span", { class: "tags" }, ...caps.map((c) => el("span", { class: `tag${settings[c].vendor === p.vendor ? " on" : ""}` },
+          CAPS[c], settings[c].vendor === p.vendor ? " · in use" : "")))));
     if (p.unavailable) {
-      card.append(el("p", { class: "muted" }, p.unavailable));
+      card.append(el("p", { class: "muted small" }, p.unavailable));
       return card;
     }
+    const models = el("details", { class: "models" }, el("summary", {}, "Models"));
+    const boxes = [];
     caps.forEach((cap, i) => {
       const isDefault = settings[cap].vendor === p.vendor;
       const picker = modelPicker(p.vendor, cap, isDefault ? settings[cap].model : p.models[cap]);
       const getModel = () => picker.model();
       const status = el("span", { class: "muted", role: "status" });
-      const use = el("button", { type: "button", class: "btn", title: `Use this provider and model for ${CAPS[cap]}` }, "Use as default");
+      const use = el("button", { type: "button", class: "btn ghost" }, `Use for ${CAPS[cap].toLowerCase()}`);
       use.addEventListener("click", async () => {
         try {
           settings = await jsonPost("/api/settings", { [cap]: { vendor: p.vendor, model: getModel() } });
@@ -336,23 +351,34 @@ function renderProviders() {
           status.textContent = err.message;
         }
       });
-      card.append(el("p", { class: "cap-label" }, `${CAPS[cap]} model`), picker,
+      models.append(el("p", { class: "cap-label" }, `${CAPS[cap]} model`), picker,
         el("div", { class: "controls" }, use, status));
       // One key box per provider manages the key; extra capabilities only get their own Test.
-      card.append(keyBox(p, cap, { getModel, manage: i === 0, testOnly: i > 0, onChange: () => {
+      const box = keyBox(p, cap, { getModel, manage: i === 0, testOnly: i > 0, onChange: () => {
         changed();
         fetchModelList(p.vendor, true); // a new key: fetch its list
-      } }));
+      } });
+      if (i === 0) boxes.push(box);
+      else models.append(box);
     });
+    card.append(...boxes, models);
     return card;
-  }));
+  });
+  const first = cards.filter((_, i) => shownFirst(settings.providers[i]));
+  const rest = cards.filter((_, i) => !shownFirst(settings.providers[i]));
+  $("providers-list").replaceChildren(...first, ...(rest.length
+    ? [el("details", { class: "more-providers", open: wasOpen },
+        el("summary", {}, `More providers (${rest.length})`),
+        el("div", { class: "providers" }, ...rest))]
+    : []));
 }
 
 function renderSummary() {
   if (!settings) return;
   const s = settings;
-  $("providers-summary").textContent =
-    `Speech: ${label(s.stt.vendor)} (${s.stt.model}) · Notes: ${label(s.llm.vendor)} (${s.llm.model})`;
+  $("providers-summary").replaceChildren(
+    el("span", { class: "summary-line" }, el("span", { class: "muted" }, "Transcripts "), label(s.stt.vendor)),
+    el("span", { class: "summary-line" }, el("span", { class: "muted" }, "Notes "), label(s.llm.vendor)));
   renderReadiness(s.readiness);
 }
 
@@ -378,6 +404,8 @@ async function showSettings() {
   renderDefaults();
   renderProviders();
   renderClients();
+  // Readiness points at Settings › Sign-in apps when Connect Google cannot start: show it open.
+  if (settings.readiness?.google_sign_in_app === false) $("settings-advanced").open = true;
 }
 
 function showHome() {
@@ -390,9 +418,9 @@ function showHome() {
 }
 
 async function refreshModels(status) {
-  status.textContent = "Fetching every provider's live model list…";
+  status.textContent = "Refreshing…";
   const answers = await refreshAllLists();
-  const line = (l) => `${label(l.vendor)}: ${l.source === "live" ? `${l.models.length} live` : l.source === "cache" ? `cached (${l.error || "not live"})` : l.source === "documented" ? `${l.models.length} from docs` : l.source === "fixed" ? "fixed" : l.error}`;
+  const line = (l) => `${label(l.vendor)}: ${l.source === "live" ? `${l.models.length} models` : l.source === "cache" ? "couldn't refresh, kept the last list" : l.source === "documented" ? `${l.models.length} models` : l.source === "fixed" ? "up to date" : l.error}`;
   status.textContent = answers.map(line).join(" · ");
 }
 
@@ -420,10 +448,10 @@ function providerStep(cap, intro) {
       renderWizard();
     }));
   const model = modelPicker(pick.vendor, cap, pick.model, (v) => (wizard[cap].model = v));
-  const row = el("div", { class: "field" }, el("span", { class: "field-label" }, "Model"), model);
+  const row = el("details", { class: "models" }, el("summary", {}, "Model (optional)"), model);
   const box = keyBox(p, cap, { getModel: () => wizard[cap].model, onChange: () => fetchModelList(pick.vendor, true) });
   wizard.boxes[cap] = box;
-  body.append(row, box);
+  body.append(box, row);
   return body;
 }
 
@@ -442,9 +470,9 @@ async function accountsStep() {
   refresh();
   const btn = (provider, text) => el("button", { type: "button", class: "btn", onclick: () => connectAccount(provider, status) }, text);
   return el("div", {},
-    el("p", { class: "muted" }, "Connect your calendars and Drives: as many Google and Microsoft accounts as you use. You can skip this and connect later from the Recorder page."),
+    el("p", { class: "muted" }, "Connect Google or Microsoft so meetings get their names from your calendar and your notes are saved to Google Drive. Add as many accounts as you use, or skip this and do it later from the Recorder page."),
     settings?.readiness?.google_sign_in_app === false
-      ? el("p", { class: "pill warn" }, "This copy of VXScribe was built without a Google sign-in app, so Connect Google cannot start yet. Add one in Settings › Sign-in apps (a Client ID and Client secret), then connect.")
+      ? el("p", { class: "note warn" }, "Connect Google isn't set up in this copy of VX Scribe yet. Add a Google sign-in app in Settings › Advanced › Sign-in apps, then connect.")
       : null,
     el("div", { class: "controls" }, btn("google", "Connect Google"), btn("microsoft", "Connect Microsoft")),
     status, list);
@@ -456,39 +484,40 @@ function routingStep() {
       onchange: () => (wizard.profile = value) }),
     el("span", {}, el("strong", {}, title), el("small", { class: "muted" }, text)));
   const domains = el("input", { type: "text", class: "input", value: wizard.domains, spellcheck: "false",
-    "aria-label": "Work email domains", placeholder: "example.com",
+    "aria-label": "Work email domains", placeholder: "yourcompany.com",
     oninput: (e) => (wizard.domains = e.target.value) });
   return el("div", {},
-    el("p", { class: "muted" }, "Where should meetings go when nothing else decides? Meetings with people from your work domains always go to Work."),
+    el("p", { class: "muted" }, "When VX Scribe can't tell from your calendar, where should a meeting's notes go?"),
     el("div", { class: "choices" },
-      opt("work", "Work Drive", "Default for meetings with no calendar match."),
-      opt("personal", "Personal Drive", "Default for meetings with no calendar match.")),
-    el("div", { class: "field" }, el("span", { class: "field-label" }, "Work email domains (comma-separated)"), domains));
+      opt("personal", "Personal account", "Most meetings are personal."),
+      opt("work", "Work account", "Most meetings are for work.")),
+    el("label", { class: "field" }, el("span", { class: "field-label" }, "Your work email domain (optional)"), domains,
+      el("small", { class: "muted" }, "Meetings with people from these domains always count as work. Separate several with commas.")));
 }
 
 async function finishStep() {
-  const route = wizard.profile === "personal" ? "Personal Drive" : "Work Drive";
+  const route = wizard.profile === "personal" ? "Your personal account" : "Your work account";
   await loadSettings(); // keys and accounts saved in the earlier steps
   const r = settings.readiness;
   return el("div", {},
-    el("p", { class: "muted" }, "Click Finish to save. You can change any of this later in Settings."),
-    el("ul", { class: "list" },
-      el("li", {}, `Speech-to-text: ${label(wizard.stt.vendor)} (${wizard.stt.model})`),
-      el("li", {}, `Meeting notes: ${label(wizard.llm.vendor)} (${wizard.llm.model})`),
-      el("li", {}, `Meetings go to: ${route}`)),
+    el("p", { class: "muted" }, "Press Finish to save. You can change any of this later in Settings."),
+    el("dl", { class: "facts" },
+      el("dt", {}, "Transcripts"), el("dd", {}, label(wizard.stt.vendor)),
+      el("dt", {}, "Notes"), el("dd", {}, label(wizard.llm.vendor)),
+      el("dt", {}, "Notes go to"), el("dd", {}, route)),
     ...(r && !r.ready
-      ? [el("p", {}, el("strong", {}, "Still missing:")),
-        el("ul", { class: "list" }, ...r.missing.map((m) => el("li", {}, m))),
-        el("p", { class: "pill warn" }, r.recording_now)]
-      : [el("p", { class: "pill" }, r?.recording_now || "")]));
+      ? [el("p", {}, el("strong", {}, "Still to do:")),
+        el("ul", { class: "list checklist" }, ...r.missing.map((m) => el("li", {}, m))),
+        el("p", { class: "note warn" }, r.recording_now)]
+      : [el("p", { class: "note ok" }, r?.recording_now || "")]));
 }
 
 const STEPS = [
-  ["Pick speech-to-text", () => providerStep("stt", "Turns your recordings into text. Deepgram is the default and uses your existing credits.")],
-  ["Pick meeting notes", () => providerStep("llm", "Writes the summary, action items and folder name.")],
-  ["Connect accounts", accountsStep],
-  ["Where meetings go", routingStep],
-  ["Finish", finishStep],
+  ["Who writes the transcript?", () => providerStep("stt", "VX Scribe sends your recording to one of these services to turn speech into text. Pick one you have a key for and paste the key below.")],
+  ["Who writes the notes?", () => providerStep("llm", "This service reads the transcript and writes the summary, the to-dos and a title.")],
+  ["Connect your calendar and Drive", accountsStep],
+  ["Work or personal?", routingStep],
+  ["All set", finishStep],
 ];
 
 async function renderWizard() {
