@@ -169,6 +169,9 @@ pub enum ModelCapability {
     Stt,
     Tts,
     Llm,
+    /// Listed by the provider but not sortable into speech, notes or voice (embeddings, image,
+    /// video, moderation, realtime-only, ...). Kept so the picker hides nothing.
+    Other,
 }
 
 impl ModelCapability {
@@ -177,6 +180,7 @@ impl ModelCapability {
             Self::Stt => "stt",
             Self::Tts => "tts",
             Self::Llm => "llm",
+            Self::Other => "other",
         }
     }
 }

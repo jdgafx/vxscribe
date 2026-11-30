@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Json;
-use axum::extract::{Extension, State};
+use axum::extract::{Extension, Path, Query, State};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vx_core::{
@@ -127,7 +127,7 @@ fn default_model(info: &ProviderInfo, cap: ModelCapability) -> Option<&'static s
     match cap {
         ModelCapability::Stt => info.stt,
         ModelCapability::Llm => info.llm,
-        ModelCapability::Tts => None,
+        ModelCapability::Tts | ModelCapability::Other => None,
     }
 }
 
@@ -346,6 +346,7 @@ fn cap_name(cap: ModelCapability) -> &'static str {
         ModelCapability::Stt => "stt",
         ModelCapability::Llm => "llm",
         ModelCapability::Tts => "tts",
+        ModelCapability::Other => "other",
     }
 }
 
@@ -646,7 +647,7 @@ fn current_model(state: &AppState, cap: ModelCapability, vendor: ProviderVendor)
     let (v, m) = match cap {
         ModelCapability::Stt => (c.default_stt_vendor, &c.default_stt_model),
         ModelCapability::Llm => (c.default_llm_vendor, &c.default_llm_model),
-        ModelCapability::Tts => return None,
+        ModelCapability::Tts | ModelCapability::Other => return None,
     };
     (v == vendor).then(|| m.clone())
 }
@@ -707,8 +708,8 @@ async fn run_test(
             let said: String = reply.content.trim().chars().take(40).collect();
             Ok(format!("Model replied: {said}"))
         }
-        ModelCapability::Tts => Err(VxError::InvalidInput(
-            "text-to-speech is not part of VXScribe".into(),
+        ModelCapability::Tts | ModelCapability::Other => Err(VxError::InvalidInput(
+            "only speech-to-text and notes can be tested".into(),
         )),
     }
 }
@@ -724,6 +725,57 @@ fn clean_model(vendor: ProviderVendor, model: &str) -> VxResult<String> {
         vx_providers::llm::cli_argv(model)?;
     }
     Ok(model.to_string())
+}
+
+#[derive(Deserialize)]
+pub struct ModelsQuery {
+    /// Call the provider's live models endpoint now (Settings open, Refresh); otherwise the cache.
+    #[serde(default)]
+    refresh: bool,
+}
+
+/// `GET /api/providers/{vendor}/models`: every model the provider lists, for the Settings picker.
+/// A missing key or failed call comes back as `error` (with the last good list, if any), never as
+/// an empty answer without one.
+pub async fn provider_models(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Path(vendor): Path<ProviderVendor>,
+    Query(query): Query<ModelsQuery>,
+) -> ApiResult<Json<Value>> {
+    require_local_owner(&caller)?;
+    let p = info(vendor)?;
+    if let Some(why) = p.unavailable {
+        return Ok(Json(json!({
+            "vendor": vendor, "source": "none", "endpoint": null, "error": why, "models": [],
+            "unclassified": 0,
+        })));
+    }
+    if vendor == ProviderVendor::LocalCli {
+        let models: Vec<Value> = ["claude", "codex"]
+            .iter()
+            .map(|m| json!({ "model_id": m, "display_name": m, "capabilities": ["llm"], "recommended_for": [] }))
+            .collect();
+        return Ok(Json(json!({
+            "vendor": vendor, "source": "fixed", "endpoint": null, "error": null,
+            "note": "Runs the claude or codex command installed on this computer; there is no model list to fetch.",
+            "models": models, "unclassified": 0,
+        })));
+    }
+    let secrets = SecretStore::load(&state.paths)?;
+    let list = vx_providers::ProviderCatalogManager::new()
+        .provider_models(&state.db, &secrets, vendor, query.refresh)
+        .await?;
+    tracing::info!(
+        vendor = vendor.as_str(),
+        source = ?list.source,
+        models = list.models.len(),
+        unclassified = list.unclassified,
+        pages = ?list.pages,
+        error = list.error.as_deref().unwrap_or(""),
+        "provider model list"
+    );
+    Ok(Json(json!(list)))
 }
 
 #[derive(Deserialize)]

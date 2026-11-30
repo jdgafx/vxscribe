@@ -1,10 +1,13 @@
+use std::collections::HashSet;
+
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
 use reqwest::Client;
+use serde::Serialize;
 use serde_json::{Value, json};
 use vx_core::{
     Database, ModelCapability, ModelCatalogEntry, ModelCatalogRefresher, ModelRefreshReport,
-    ProviderVendor, SecretStore, VxError, VxResult,
+    ProviderVendor, SecretStore, VxError, VxResult, provider_key_name,
 };
 
 use crate::common;
@@ -15,8 +18,21 @@ const OPENAI_MODELS_URL: &str = "https://api.openai.com/v1/models";
 const GROQ_MODELS_URL: &str = "https://api.groq.com/openai/v1/models";
 const GEMINI_MODELS_URL: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 const ELEVENLABS_MODELS_URL: &str = "https://api.elevenlabs.io/v1/models";
+const ANTHROPIC_MODELS_URL: &str = "https://api.anthropic.com/v1/models";
+const ANTHROPIC_VERSION: &str = "2023-06-01";
 
-const PROVIDERS: [ProviderVendor; 7] = [
+/// Largest page Gemini and Anthropic accept; fewer round trips, same result.
+const MAX_PAGE_SIZE: u32 = 1000;
+/// A catalog that keeps handing out page tokens past this is treated as broken, not followed forever.
+const MAX_PAGES: usize = 50;
+
+/// AssemblyAI documents its speech-to-text models but no API lists them (its LLM Gateway and
+/// text-to-speech model lists do not include them).
+pub const ASSEMBLYAI_DOCS_URL: &str =
+    "https://www.assemblyai.com/docs/pre-recorded-audio/select-the-speech-model";
+pub const ASSEMBLYAI_NO_MODELS_API: &str = "AssemblyAI has no API that lists its speech-to-text models, so this list is not live: it is copied from AssemblyAI's docs (select-the-speech-model, checked 2026-11-29).";
+
+const PROVIDERS: [ProviderVendor; 8] = [
     ProviderVendor::Deepgram,
     ProviderVendor::OpenRouter,
     ProviderVendor::OpenAi,
@@ -24,12 +40,112 @@ const PROVIDERS: [ProviderVendor; 7] = [
     ProviderVendor::Gemini,
     ProviderVendor::ElevenLabs,
     ProviderVendor::AssemblyAi,
+    ProviderVendor::Anthropic,
 ];
+
+/// The provider's own "list models" endpoint, `None` when it has none.
+pub fn live_endpoint(vendor: ProviderVendor) -> Option<&'static str> {
+    match vendor {
+        ProviderVendor::Deepgram => Some(DEEPGRAM_MODELS_URL),
+        ProviderVendor::OpenRouter => Some(OPENROUTER_MODELS_URL),
+        ProviderVendor::OpenAi => Some(OPENAI_MODELS_URL),
+        ProviderVendor::Groq => Some(GROQ_MODELS_URL),
+        ProviderVendor::Gemini => Some(GEMINI_MODELS_URL),
+        ProviderVendor::ElevenLabs => Some(ELEVENLABS_MODELS_URL),
+        ProviderVendor::Anthropic => Some(ANTHROPIC_MODELS_URL),
+        ProviderVendor::AssemblyAi | ProviderVendor::LocalWhisper | ProviderVendor::LocalCli => {
+            None
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CatalogRefreshResult {
     pub models: Vec<ModelCatalogEntry>,
     pub reports: Vec<ModelRefreshReport>,
+}
+
+/// Where a provider's model list came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelListSource {
+    /// Fetched from the provider's models endpoint just now.
+    Live,
+    /// The last good live list, saved on this computer (the live call failed or was not made).
+    Cache,
+    /// No API lists the provider's speech-to-text models; the list comes from its documentation.
+    Documented,
+    /// Nothing to show: no key, or the call failed and nothing was ever cached.
+    None,
+}
+
+/// One model, once, with every capability it was sorted into (`other` when none fit).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ProviderModel {
+    pub model_id: String,
+    pub display_name: String,
+    pub capabilities: Vec<ModelCapability>,
+    pub recommended_for: Vec<ModelCapability>,
+}
+
+/// What the Settings model picker shows for one provider.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProviderModelList {
+    pub vendor: ProviderVendor,
+    pub source: ModelListSource,
+    /// The live endpoint used (or that would be used).
+    pub endpoint: Option<&'static str>,
+    /// When the models shown were fetched.
+    pub fetched_at: Option<DateTime<Utc>>,
+    /// Why the live list is not shown (missing key, HTTP error, ...).
+    pub error: Option<String>,
+    pub note: Option<String>,
+    /// Pages fetched for this live list (Gemini/Anthropic paginate).
+    pub pages: Option<usize>,
+    /// Models only labelled `other`: before this list kept everything, these were dropped.
+    pub unclassified: usize,
+    pub models: Vec<ProviderModel>,
+}
+
+/// Collapse catalog rows (one per model and capability) into one entry per model, in order.
+pub fn group_models(entries: &[ModelCatalogEntry]) -> Vec<ProviderModel> {
+    let mut out: Vec<ProviderModel> = Vec::new();
+    for e in entries {
+        let index = match out.iter().position(|m| m.model_id == e.model_id) {
+            Some(i) => i,
+            None => {
+                out.push(ProviderModel {
+                    model_id: e.model_id.clone(),
+                    display_name: e.display_name.clone(),
+                    capabilities: Vec::new(),
+                    recommended_for: Vec::new(),
+                });
+                out.len() - 1
+            }
+        };
+        let m = &mut out[index];
+        if !m.capabilities.contains(&e.capability) {
+            m.capabilities.push(e.capability);
+        }
+        if e.is_recommended_newest && !m.recommended_for.contains(&e.capability) {
+            m.recommended_for.push(e.capability);
+        }
+    }
+    out
+}
+
+fn unclassified(models: &[ProviderModel]) -> usize {
+    models
+        .iter()
+        .filter(|m| m.capabilities == [ModelCapability::Other])
+        .count()
+}
+
+fn missing_key_error(vendor: ProviderVendor) -> String {
+    format!(
+        "No API key saved ({}). Add one under Providers, then press Refresh.",
+        provider_key_name(vendor).unwrap_or("API key")
+    )
 }
 
 pub struct ProviderCatalogManager {
@@ -76,16 +192,18 @@ impl ProviderCatalogManager {
                     selected_tts: None,
                     selected_llm: None,
                     refreshed_at,
-                    error: Some("provider returned no supported models".to_owned()),
+                    error: Some("provider returned no models".to_owned()),
                 }),
                 Ok(entries) => {
-                    db.replace_vendor_models(vendor, &entries)?;
+                    if vendor != ProviderVendor::AssemblyAi {
+                        db.replace_vendor_models(vendor, &entries)?;
+                    }
                     let selected_stt = selected(&entries, ModelCapability::Stt);
                     let selected_tts = selected(&entries, ModelCapability::Tts);
                     let selected_llm = selected(&entries, ModelCapability::Llm);
                     reports.push(ModelRefreshReport {
                         vendor,
-                        models_discovered: entries.len(),
+                        models_discovered: group_models(&entries).len(),
                         selected_stt,
                         selected_tts,
                         selected_llm,
@@ -107,6 +225,96 @@ impl ProviderCatalogManager {
         }
         Ok(CatalogRefreshResult { models, reports })
     }
+
+    /// One provider's models for the Settings picker. `refresh` calls the live endpoint with the
+    /// saved key (and saves a good answer); otherwise, or when that fails, the last good list is
+    /// returned marked as cached, with the error. Never an empty list without an error.
+    pub async fn provider_models(
+        &self,
+        db: &Database,
+        secrets: &SecretStore,
+        vendor: ProviderVendor,
+        refresh: bool,
+    ) -> VxResult<ProviderModelList> {
+        let key = secrets.resolve_provider_key(vendor).map(|(k, _)| k);
+        if vendor == ProviderVendor::AssemblyAi {
+            let entries = documented_assemblyai();
+            let models = group_models(&entries);
+            return Ok(ProviderModelList {
+                vendor,
+                source: ModelListSource::Documented,
+                endpoint: None,
+                fetched_at: None,
+                error: key.is_none().then(|| missing_key_error(vendor)),
+                note: Some(ASSEMBLYAI_NO_MODELS_API.to_owned()),
+                pages: None,
+                unclassified: unclassified(&models),
+                models,
+            });
+        }
+        let Some(endpoint) = live_endpoint(vendor) else {
+            return Err(VxError::InvalidInput(format!(
+                "{} has no models endpoint",
+                vendor.as_str()
+            )));
+        };
+        let cached = |error: Option<String>| -> VxResult<ProviderModelList> {
+            let entries = db.list_vendor_models(vendor)?;
+            let fetched_at = entries.iter().map(|e| e.fetched_at).max();
+            let models = group_models(&entries);
+            let error = match (error, models.is_empty()) {
+                (Some(e), _) => Some(e),
+                (None, true) => Some("No list fetched yet. Press Refresh.".to_owned()),
+                (None, false) => None,
+            };
+            Ok(ProviderModelList {
+                vendor,
+                source: if models.is_empty() {
+                    ModelListSource::None
+                } else {
+                    ModelListSource::Cache
+                },
+                endpoint: Some(endpoint),
+                fetched_at,
+                error,
+                note: None,
+                pages: None,
+                unclassified: unclassified(&models),
+                models,
+            })
+        };
+        if !refresh {
+            return cached(None);
+        }
+        let key = match key {
+            Some(k) => k,
+            // OpenRouter lists its models without a key.
+            None if vendor == ProviderVendor::OpenRouter => String::new(),
+            None => return cached(Some(missing_key_error(vendor))),
+        };
+        let refresher = VendorCatalogRefresher::with_client(vendor, key, self.client.clone());
+        match refresher.fetch_live_catalog().await {
+            Ok((entries, pages)) => {
+                db.replace_vendor_models(vendor, &entries)?;
+                let models = group_models(&entries);
+                Ok(ProviderModelList {
+                    vendor,
+                    source: ModelListSource::Live,
+                    endpoint: Some(endpoint),
+                    fetched_at: entries.iter().map(|e| e.fetched_at).max(),
+                    error: None,
+                    note: None,
+                    pages: Some(pages),
+                    unclassified: unclassified(&models),
+                    models,
+                })
+            }
+            Err(error) => {
+                tracing::warn!(vendor = vendor.as_str(), %error, "live model list failed");
+                cached(Some(error.to_string()))
+            }
+        }
+    }
 }
 
 impl Default for ProviderCatalogManager {
@@ -119,6 +327,9 @@ pub struct VendorCatalogRefresher {
     vendor: ProviderVendor,
     api_key: String,
     client: Client,
+    /// Replaces the provider's models URL (tests point it at a local server).
+    base_url: Option<String>,
+    page_size: u32,
 }
 
 impl VendorCatalogRefresher {
@@ -131,25 +342,56 @@ impl VendorCatalogRefresher {
             vendor,
             api_key: api_key.into(),
             client,
+            base_url: None,
+            page_size: MAX_PAGE_SIZE,
         }
     }
 
-    async fn fetch_json(&self, url: &str) -> VxResult<Value> {
+    /// Ask for smaller pages (Gemini `pageSize`, Anthropic `limit`); the full list is the same.
+    pub fn with_page_size(mut self, page_size: u32) -> Self {
+        self.page_size = page_size.clamp(1, MAX_PAGE_SIZE);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_base_url(mut self, url: impl Into<String>) -> Self {
+        self.base_url = Some(url.into());
+        self
+    }
+
+    fn url(&self) -> VxResult<String> {
+        if let Some(url) = &self.base_url {
+            return Ok(url.clone());
+        }
+        live_endpoint(self.vendor)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                VxError::Config(format!(
+                    "{} has no live model catalog",
+                    self.vendor.as_str()
+                ))
+            })
+    }
+
+    async fn fetch_json(&self, url: &str, query: &[(&str, String)]) -> VxResult<Value> {
+        let request = self.client.get(url).query(query);
         let request = match self.vendor {
-            ProviderVendor::Deepgram => self.client.get(url).header(
+            ProviderVendor::Deepgram => request.header(
                 reqwest::header::AUTHORIZATION,
                 format!("Token {}", self.api_key),
             ),
-            ProviderVendor::OpenRouter if self.api_key.trim().is_empty() => self.client.get(url),
+            ProviderVendor::OpenRouter if self.api_key.trim().is_empty() => request,
             ProviderVendor::OpenRouter | ProviderVendor::OpenAi | ProviderVendor::Groq => {
-                self.client.get(url).bearer_auth(&self.api_key)
+                request.bearer_auth(&self.api_key)
             }
-            ProviderVendor::Gemini => self.client.get(url).header("x-goog-api-key", &self.api_key),
-            ProviderVendor::ElevenLabs => self.client.get(url).header("xi-api-key", &self.api_key),
-            ProviderVendor::AssemblyAi => {
-                self.client.get(url).header("authorization", &self.api_key)
-            }
-            ProviderVendor::Anthropic | ProviderVendor::LocalWhisper | ProviderVendor::LocalCli => {
+            ProviderVendor::Gemini => request.header("x-goog-api-key", &self.api_key),
+            ProviderVendor::ElevenLabs => request.header("xi-api-key", &self.api_key),
+            ProviderVendor::Anthropic => request
+                .header("x-api-key", &self.api_key)
+                .header("anthropic-version", ANTHROPIC_VERSION),
+            ProviderVendor::AssemblyAi
+            | ProviderVendor::LocalWhisper
+            | ProviderVendor::LocalCli => {
                 return Err(VxError::Config(format!(
                     "{} has no live catalog endpoint",
                     self.vendor.as_str()
@@ -162,6 +404,101 @@ impl VendorCatalogRefresher {
             .map_err(|_| common::safe_request_error(self.vendor))?;
         common::response_json(response, self.vendor).await
     }
+
+    /// The provider's whole list, following every page. Returns the merged JSON (same shape as one
+    /// page) and how many pages it took.
+    async fn fetch_all_pages(&self) -> VxResult<(Value, usize)> {
+        let url = self.url()?;
+        let (list_key, mut cursor): (&str, Option<String>) = match self.vendor {
+            ProviderVendor::Gemini => ("models", None),
+            ProviderVendor::Anthropic => ("data", None),
+            _ => return Ok((self.fetch_json(&url, &[]).await?, 1)),
+        };
+        let mut all = Vec::new();
+        let mut seen = HashSet::new();
+        let mut pages = 0;
+        loop {
+            let mut query = Vec::new();
+            match self.vendor {
+                ProviderVendor::Gemini => {
+                    query.push(("pageSize", self.page_size.to_string()));
+                    if let Some(token) = &cursor {
+                        query.push(("pageToken", token.clone()));
+                    }
+                }
+                _ => {
+                    query.push(("limit", self.page_size.to_string()));
+                    if let Some(after) = &cursor {
+                        query.push(("after_id", after.clone()));
+                    }
+                }
+            }
+            let page = self.fetch_json(&url, &query).await?;
+            pages += 1;
+            if !page.is_object() {
+                return Err(malformed_catalog(self.vendor));
+            }
+            // A last page with no models may leave the list out entirely.
+            if let Some(items) = page.get(list_key) {
+                all.extend(
+                    items
+                        .as_array()
+                        .ok_or_else(|| malformed_catalog(self.vendor))?
+                        .iter()
+                        .cloned(),
+                );
+            }
+            let next = match self.vendor {
+                ProviderVendor::Gemini => page
+                    .get("nextPageToken")
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_owned),
+                _ => page
+                    .get("has_more")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    .then(|| {
+                        page.get("last_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .flatten(),
+            };
+            let Some(next) = next else { break };
+            if !seen.insert(next.clone()) || pages >= MAX_PAGES {
+                return Err(VxError::Provider {
+                    provider: self.vendor.as_str().to_owned(),
+                    detail: format!("model list paging did not end after {pages} pages"),
+                });
+            }
+            cursor = Some(next);
+        }
+        Ok((json!({ list_key: all }), pages))
+    }
+
+    /// Every model the provider lists, labelled by capability, and the pages it took.
+    pub async fn fetch_live_catalog(&self) -> VxResult<(Vec<ModelCatalogEntry>, usize)> {
+        if self.api_key.trim().is_empty() && self.vendor != ProviderVendor::OpenRouter {
+            return Err(VxError::MissingCredential {
+                provider: self.vendor.as_str().to_owned(),
+                detail: "API key is not configured".to_owned(),
+            });
+        }
+        if self.vendor == ProviderVendor::AssemblyAi {
+            return Ok((documented_assemblyai(), 0));
+        }
+        let (raw, pages) = self.fetch_all_pages().await?;
+        let mut entries = classify_models(self.vendor, &raw)?;
+        mark_recommended(self.vendor, &mut entries);
+        if entries.is_empty() {
+            return Err(VxError::Provider {
+                provider: self.vendor.as_str().to_owned(),
+                detail: "live model catalog was empty".to_owned(),
+            });
+        }
+        Ok((entries, pages))
+    }
 }
 
 #[async_trait]
@@ -171,41 +508,7 @@ impl ModelCatalogRefresher for VendorCatalogRefresher {
     }
 
     async fn fetch_live_models(&self) -> VxResult<Vec<ModelCatalogEntry>> {
-        if self.api_key.trim().is_empty() && self.vendor != ProviderVendor::OpenRouter {
-            return Err(VxError::MissingCredential {
-                provider: self.vendor.as_str().to_owned(),
-                detail: "API key is not configured".to_owned(),
-            });
-        }
-        if self.vendor == ProviderVendor::AssemblyAi {
-            let mut entries = assemblyai_models();
-            mark_recommended(self.vendor, &mut entries);
-            return Ok(entries);
-        }
-        let url = match self.vendor {
-            ProviderVendor::Deepgram => DEEPGRAM_MODELS_URL,
-            ProviderVendor::OpenRouter => OPENROUTER_MODELS_URL,
-            ProviderVendor::OpenAi => OPENAI_MODELS_URL,
-            ProviderVendor::Groq => GROQ_MODELS_URL,
-            ProviderVendor::Gemini => GEMINI_MODELS_URL,
-            ProviderVendor::ElevenLabs => ELEVENLABS_MODELS_URL,
-            _ => {
-                return Err(VxError::Config(format!(
-                    "{} has no live model catalog",
-                    self.vendor.as_str()
-                )));
-            }
-        };
-        let raw = self.fetch_json(url).await?;
-        let mut entries = classify_models(self.vendor, &raw)?;
-        mark_recommended(self.vendor, &mut entries);
-        if entries.is_empty() {
-            return Err(VxError::Provider {
-                provider: self.vendor.as_str().to_owned(),
-                detail: "live model catalog contained no supported models".to_owned(),
-            });
-        }
-        Ok(entries)
+        Ok(self.fetch_live_catalog().await?.0)
     }
 }
 
@@ -354,6 +657,8 @@ fn classify_models(vendor: ProviderVendor, raw: &Value) -> VxResult<Vec<ModelCat
                 let lower = id.to_ascii_lowercase();
                 let capability = if lower.contains("whisper") || lower.contains("transcribe") {
                     Some(ModelCapability::Stt)
+                } else if lower.contains("tts") {
+                    Some(ModelCapability::Tts)
                 } else if lower.contains("embedding") || lower.contains("moderation") {
                     None
                 } else {
@@ -464,7 +769,28 @@ fn classify_models(vendor: ProviderVendor, raw: &Value) -> VxResult<Vec<ModelCat
                 }
             }
         }
-        ProviderVendor::AssemblyAi => out = assemblyai_models_at(fetched_at),
+        ProviderVendor::Anthropic => {
+            let models = raw
+                .get("data")
+                .and_then(Value::as_array)
+                .ok_or_else(|| malformed_catalog(vendor))?;
+            for model in models {
+                let Some(id) = model.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                out.push(entry(
+                    vendor,
+                    id,
+                    display_name(model, id),
+                    ModelCapability::Llm,
+                    model,
+                    fetched_at,
+                    false,
+                    false,
+                ));
+            }
+        }
+        ProviderVendor::AssemblyAi => out = documented_assemblyai_at(fetched_at),
         _ => {
             return Err(VxError::Config(format!(
                 "{} has no catalog classifier",
@@ -472,38 +798,97 @@ fn classify_models(vendor: ProviderVendor, raw: &Value) -> VxResult<Vec<ModelCat
             )));
         }
     }
+    // Keep everything: a model none of the rules above sorted is listed as `other`, not dropped.
+    let classified: HashSet<String> = out.iter().map(|m| m.model_id.clone()).collect();
+    for (id, model) in listed_models(vendor, raw) {
+        if !classified.contains(id) {
+            out.push(entry(
+                vendor,
+                id,
+                display_name(model, id),
+                ModelCapability::Other,
+                model,
+                fetched_at,
+                false,
+                false,
+            ));
+        }
+    }
     // Catalogs list one entry per version/language; the cache keeps one row per model id.
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     out.retain(|m| seen.insert((m.model_id.clone(), m.capability)));
     Ok(out)
 }
 
-fn assemblyai_models() -> Vec<ModelCatalogEntry> {
-    assemblyai_models_at(Utc::now())
+/// Every model id in a raw catalog response, with its JSON, whatever it can do.
+fn listed_models(vendor: ProviderVendor, raw: &Value) -> Vec<(&str, &Value)> {
+    let list = |key: &str| raw.get(key).and_then(Value::as_array).into_iter().flatten();
+    match vendor {
+        ProviderVendor::Deepgram => list("stt")
+            .chain(list("tts"))
+            .filter_map(|m| {
+                first_string(m, &["canonical_name", "model_id", "name"]).map(|id| (id, m))
+            })
+            .collect(),
+        ProviderVendor::OpenRouter
+        | ProviderVendor::OpenAi
+        | ProviderVendor::Groq
+        | ProviderVendor::Anthropic => list("data")
+            .filter_map(|m| m.get("id").and_then(Value::as_str).map(|id| (id, m)))
+            .collect(),
+        ProviderVendor::Gemini => list("models")
+            .filter_map(|m| {
+                let name = m.get("name").and_then(Value::as_str)?;
+                Some((name.strip_prefix("models/").unwrap_or(name), m))
+            })
+            .collect(),
+        ProviderVendor::ElevenLabs => raw
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(list("models"))
+            .filter_map(|m| {
+                m.get("model_id")
+                    .or_else(|| m.get("id"))
+                    .and_then(Value::as_str)
+                    .map(|id| (id, m))
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
-fn assemblyai_models_at(fetched_at: DateTime<Utc>) -> Vec<ModelCatalogEntry> {
-    ["universal-2", "slam-1", "nano"]
-        .into_iter()
-        .map(|id| ModelCatalogEntry {
-            vendor: ProviderVendor::AssemblyAi,
-            model_id: id.to_owned(),
-            display_name: match id {
-                "universal-2" => "Universal-2",
-                "slam-1" => "SLAM-1",
-                _ => "Nano",
-            }
-            .to_owned(),
-            capability: ModelCapability::Stt,
-            context_length: None,
-            supports_diarization: true,
-            supports_multichannel: true,
-            is_recommended_newest: false,
-            released_at: None,
-            fetched_at,
-            raw_metadata_json: Some(json!({"source":"AssemblyAI documented models"}).to_string()),
-        })
-        .collect()
+fn documented_assemblyai() -> Vec<ModelCatalogEntry> {
+    documented_assemblyai_at(Utc::now())
+}
+
+/// AssemblyAI's pre-recorded `speech_models` values as its docs list them (no API lists them).
+fn documented_assemblyai_at(fetched_at: DateTime<Utc>) -> Vec<ModelCatalogEntry> {
+    [
+        (
+            "assemblyai-stt-3-7",
+            "AssemblyAI-STT-3.7 (recommended)",
+            true,
+        ),
+        ("universal-2", "Universal-2 (99+ languages)", false),
+        ("universal-3-5-pro", "Universal-3.5 Pro (deprecated)", false),
+        ("universal-3-pro", "Universal-3 Pro (deprecated)", false),
+    ]
+    .into_iter()
+    .map(|(id, name, recommended)| ModelCatalogEntry {
+        vendor: ProviderVendor::AssemblyAi,
+        model_id: id.to_owned(),
+        display_name: name.to_owned(),
+        capability: ModelCapability::Stt,
+        context_length: None,
+        supports_diarization: true,
+        supports_multichannel: true,
+        is_recommended_newest: recommended,
+        released_at: None,
+        fetched_at,
+        raw_metadata_json: Some(json!({ "source": ASSEMBLYAI_DOCS_URL }).to_string()),
+    })
+    .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -562,7 +947,7 @@ fn mark_recommended(vendor: ProviderVendor, entries: &mut [ModelCatalogEntry]) {
             let family = match capability {
                 ModelCapability::Stt => Some("nova"),
                 ModelCapability::Tts => Some("aura"),
-                ModelCapability::Llm => None,
+                ModelCapability::Llm | ModelCapability::Other => None,
             };
             if let Some(family) = family {
                 let family_candidates = candidates
@@ -681,10 +1066,11 @@ fn first_string<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
 }
 
 fn display_name<'a>(model: &'a Value, fallback: &'a str) -> &'a str {
+    // Gemini's `name` is the resource path ("models/gemini-2.5-flash"); its label is displayName.
     model
-        .get("name")
-        .or_else(|| model.get("display_name"))
+        .get("display_name")
         .or_else(|| model.get("displayName"))
+        .or_else(|| model.get("name"))
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(fallback)
@@ -805,7 +1191,15 @@ mod tests {
     #[test]
     fn openai_groq_gemini_elevenlabs_and_assemblyai_catalogs_classify_models() {
         let openai = classify_models(ProviderVendor::OpenAi, &json!({"data":[{"id":"whisper-1"},{"id":"gpt-4.1-mini"},{"id":"tts-1"},{"id":"text-embedding-3-small"}]})).unwrap();
-        assert_eq!(openai.len(), 3);
+        assert_eq!(openai.len(), 4);
+        assert_eq!(
+            openai
+                .iter()
+                .find(|m| m.model_id == "text-embedding-3-small")
+                .unwrap()
+                .capability,
+            ModelCapability::Other
+        );
         let groq = classify_models(
             ProviderVendor::Groq,
             &json!({"data":[{"id":"whisper-large-v3-turbo"},{"id":"llama-3.3-70b-versatile"}]}),
@@ -819,7 +1213,268 @@ mod tests {
         assert!(gemini.iter().any(|m| m.capability == ModelCapability::Tts));
         let eleven = classify_models(ProviderVendor::ElevenLabs, &json!({"models":[{"model_id":"eleven_multilingual_v2","name":"Multilingual v2","can_do_text_to_speech":true}]})).unwrap();
         assert_eq!(eleven[0].capability, ModelCapability::Tts);
-        assert_eq!(assemblyai_models().len(), 3);
+        let docs = documented_assemblyai();
+        assert!(docs.iter().all(|m| m.capability == ModelCapability::Stt));
+        assert_eq!(
+            selected(&docs, ModelCapability::Stt).as_deref(),
+            Some("assemblyai-stt-3-7")
+        );
+    }
+
+    #[test]
+    fn every_listed_model_is_kept_and_unsortable_ones_are_labelled_other() {
+        // Shapes as the live Gemini endpoint returns them.
+        let raw = json!({"models":[
+            {"name":"models/gemini-3-pro-preview","displayName":"Gemini 3 Pro Preview","supportedGenerationMethods":["generateContent","countTokens"]},
+            {"name":"models/gemini-2.5-flash-preview-tts","displayName":"Gemini 2.5 Flash TTS","supportedGenerationMethods":["generateContent"]},
+            {"name":"models/gemini-embedding-001","displayName":"Gemini Embedding 001","supportedGenerationMethods":["embedContent"]},
+            {"name":"models/gemma-3-27b-it","displayName":"Gemma 3 27B","supportedGenerationMethods":["generateContent"]},
+            {"name":"models/imagen-4.0-generate-001","displayName":"Imagen 4","supportedGenerationMethods":["predict"]},
+            {"name":"models/veo-3.0-generate-001","displayName":"Veo 3","supportedGenerationMethods":["predictLongRunning"]}
+        ]});
+        let entries = classify_models(ProviderVendor::Gemini, &raw).unwrap();
+        let models = group_models(&entries);
+        let ids: Vec<_> = models.iter().map(|m| m.model_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "gemini-3-pro-preview",
+                "gemini-2.5-flash-preview-tts",
+                "gemini-embedding-001",
+                "gemma-3-27b-it",
+                "imagen-4.0-generate-001",
+                "veo-3.0-generate-001"
+            ],
+            "all six listed models are kept, once each, in the provider's order"
+        );
+        let caps = |id: &str| {
+            models
+                .iter()
+                .find(|m| m.model_id == id)
+                .unwrap()
+                .capabilities
+                .clone()
+        };
+        assert_eq!(
+            caps("gemini-3-pro-preview"),
+            [ModelCapability::Llm, ModelCapability::Stt]
+        );
+        assert_eq!(caps("gemini-2.5-flash-preview-tts"), [ModelCapability::Tts]);
+        for other in [
+            "gemini-embedding-001",
+            "gemma-3-27b-it",
+            "imagen-4.0-generate-001",
+            "veo-3.0-generate-001",
+        ] {
+            assert_eq!(caps(other), [ModelCapability::Other], "{other}");
+        }
+        assert_eq!(unclassified(&models), 4);
+        // displayName, not the "models/..." resource path.
+        assert_eq!(models[0].display_name, "Gemini 3 Pro Preview");
+        // `other` survives the SQLite cache round trip.
+        let db = Database::open_in_memory().unwrap();
+        db.replace_vendor_models(ProviderVendor::Gemini, &entries)
+            .unwrap();
+        assert_eq!(
+            group_models(&db.list_vendor_models(ProviderVendor::Gemini).unwrap()),
+            models
+        );
+    }
+
+    /// A real HTTP server on 127.0.0.1 that serves `pages` in order and records each request line.
+    async fn page_server(
+        pages: Vec<Value>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1beta/models", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            for page in pages {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                log.lock().unwrap().push(head);
+                let body = page.to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        (url, seen)
+    }
+
+    #[tokio::test]
+    async fn gemini_list_follows_next_page_token_until_done() {
+        let (url, seen) = page_server(vec![
+            json!({"models":[{"name":"models/gemini-2.5-flash","supportedGenerationMethods":["generateContent"]}],"nextPageToken":"tok-2"}),
+            json!({"models":[{"name":"models/gemini-3-flash-preview","supportedGenerationMethods":["generateContent"]}],"nextPageToken":"tok-3"}),
+            json!({"models":[{"name":"models/gemini-embedding-001","supportedGenerationMethods":["embedContent"]}]}),
+        ])
+        .await;
+        let (entries, pages) =
+            VendorCatalogRefresher::new(ProviderVendor::Gemini, "test-key-not-real")
+                .with_base_url(url)
+                .with_page_size(1)
+                .fetch_live_catalog()
+                .await
+                .unwrap();
+        assert_eq!(pages, 3);
+        let ids: Vec<_> = group_models(&entries)
+            .into_iter()
+            .map(|m| m.model_id)
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "gemini-2.5-flash",
+                "gemini-3-flash-preview",
+                "gemini-embedding-001"
+            ]
+        );
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            requests[0].starts_with("GET /v1beta/models?pageSize=1 "),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[1].starts_with("GET /v1beta/models?pageSize=1&pageToken=tok-2 "),
+            "{}",
+            requests[1]
+        );
+        assert!(
+            requests[2].starts_with("GET /v1beta/models?pageSize=1&pageToken=tok-3 "),
+            "{}",
+            requests[2]
+        );
+        assert!(
+            requests[0]
+                .to_ascii_lowercase()
+                .contains("x-goog-api-key: test-key-not-real")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_page_token_that_repeats_is_an_error_not_a_loop() {
+        let page = json!({"models":[{"name":"models/gemini-2.5-flash"}],"nextPageToken":"same"});
+        let (url, _) = page_server(vec![page.clone(), page]).await;
+        let err = VendorCatalogRefresher::new(ProviderVendor::Gemini, "test-key-not-real")
+            .with_base_url(url)
+            .fetch_live_catalog()
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("paging did not end"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn anthropic_list_follows_has_more_and_last_id() {
+        let (url, seen) = page_server(vec![
+            json!({"data":[{"id":"claude-opus-4-1","display_name":"Claude Opus 4.1","type":"model"}],"has_more":true,"last_id":"claude-opus-4-1"}),
+            json!({"data":[{"id":"claude-sonnet-4-5","display_name":"Claude Sonnet 4.5","type":"model"}],"has_more":false,"last_id":"claude-sonnet-4-5"}),
+        ])
+        .await;
+        let (entries, pages) =
+            VendorCatalogRefresher::new(ProviderVendor::Anthropic, "test-key-not-real")
+                .with_base_url(url)
+                .with_page_size(1)
+                .fetch_live_catalog()
+                .await
+                .unwrap();
+        assert_eq!(pages, 2);
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|e| e.capability == ModelCapability::Llm));
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            requests[1].starts_with("GET /v1beta/models?limit=1&after_id=claude-opus-4-1 "),
+            "{}",
+            requests[1]
+        );
+        assert!(
+            requests[0]
+                .to_ascii_lowercase()
+                .contains("anthropic-version: 2023-06-01")
+        );
+    }
+
+    #[tokio::test]
+    async fn no_key_or_a_failed_call_comes_back_as_an_error_with_the_cached_list() {
+        let db = Database::open_in_memory().unwrap();
+        let secrets = SecretStore::default().saved_keys_only();
+        let manager = ProviderCatalogManager::new();
+        // Nothing cached and no key: an error, never an empty list without one.
+        let none = manager
+            .provider_models(&db, &secrets, ProviderVendor::Gemini, true)
+            .await
+            .unwrap();
+        assert_eq!(none.source, ModelListSource::None);
+        assert!(none.models.is_empty());
+        assert!(
+            none.error.as_deref().unwrap().contains("GEMINI_API_KEY"),
+            "{:?}",
+            none.error
+        );
+        // A last good list on disk is shown, marked as cached with its time, beside the error.
+        let entries = classify_models(
+            ProviderVendor::Gemini,
+            &json!({"models":[{"name":"models/gemini-2.5-pro","supportedGenerationMethods":["generateContent"]}]}),
+        )
+        .unwrap();
+        db.replace_vendor_models(ProviderVendor::Gemini, &entries)
+            .unwrap();
+        let cached = manager
+            .provider_models(&db, &secrets, ProviderVendor::Gemini, true)
+            .await
+            .unwrap();
+        assert_eq!(cached.source, ModelListSource::Cache);
+        assert_eq!(cached.fetched_at, Some(entries[0].fetched_at));
+        assert_eq!(cached.models[0].model_id, "gemini-2.5-pro");
+        assert!(cached.error.is_some());
+        // A live call that fails (bad key, real endpoint) also falls back to the cache.
+        let mut bad = SecretStore::default().saved_keys_only();
+        bad.set_api_key("GEMINI_API_KEY", "AIza-not-a-real-key");
+        let failed = manager
+            .provider_models(&db, &bad, ProviderVendor::Gemini, true)
+            .await
+            .unwrap();
+        assert_eq!(failed.source, ModelListSource::Cache);
+        assert!(failed.error.is_some());
+        // AssemblyAI says plainly that its list is from the docs, not live.
+        let docs = manager
+            .provider_models(&db, &secrets, ProviderVendor::AssemblyAi, true)
+            .await
+            .unwrap();
+        assert_eq!(docs.source, ModelListSource::Documented);
+        assert!(docs.note.as_deref().unwrap().contains("no API that lists its speech-to-text models"));
+    }
+
+    #[tokio::test]
+    async fn live_gemini_list_is_the_same_in_small_pages_as_in_one() {
+        let Ok(key) = common::api_key(ProviderVendor::Gemini) else {
+            eprintln!("live Gemini model list skipped: GEMINI_API_KEY not configured");
+            return;
+        };
+        let refresher = |size| {
+            VendorCatalogRefresher::new(ProviderVendor::Gemini, key.clone()).with_page_size(size)
+        };
+        let (whole, one_page) = refresher(MAX_PAGE_SIZE).fetch_live_catalog().await.unwrap();
+        let (paged, pages) = refresher(10).fetch_live_catalog().await.unwrap();
+        let ids = |e: &[ModelCatalogEntry]| {
+            group_models(e)
+                .into_iter()
+                .map(|m| m.model_id)
+                .collect::<Vec<_>>()
+        };
+        eprintln!(
+            "live gemini models={} pages(10)={pages} pages(1000)={one_page}",
+            ids(&whole).len()
+        );
+        assert!(pages > 1, "a page size of 10 must need more than one page");
+        assert_eq!(ids(&whole), ids(&paged));
     }
 
     #[tokio::test]
