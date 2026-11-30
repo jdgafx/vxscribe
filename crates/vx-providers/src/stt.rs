@@ -257,6 +257,8 @@ impl SttRouter {
             .await
             .map_err(|_| common::safe_request_error(self.vendor))?;
         let payload: Value = common::response_json(response, self.vendor).await?;
+        let answered_by = payload["modelVersion"].as_str().unwrap_or("");
+        tracing::info!(vendor = "gemini", answered_by, "speech-to-text answered");
         let text = gemini_text(&payload).ok_or_else(|| VxError::Provider {
             provider: self.vendor.as_str().to_owned(),
             detail: "Gemini returned no transcription content".to_owned(),
@@ -289,6 +291,13 @@ impl SttRouter {
             .await
             .map_err(|_| common::safe_request_error(self.vendor))?;
         let payload: Value = common::response_json(response, self.vendor).await?;
+        let answered_by = payload["model"].as_str().unwrap_or("");
+        tracing::info!(
+            vendor = "openrouter",
+            requested = model,
+            answered_by,
+            "speech-to-text answered"
+        );
         let content = payload
             .pointer("/choices/0/message/content")
             .and_then(content_text)
