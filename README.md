@@ -1,6 +1,6 @@
 # VX Scribe
 
-VX Scribe is a botless meeting scribe. It never joins your call. A small local program, the
+VX Scribe (short for Voice Transcribe) is a botless meeting scribe. It never joins your call. A small local program, the
 `vxscribe` daemon, keeps your recordings and transcripts on your computer. A Chrome extension
 records the meeting tab and your microphone and streams them through the daemon to Deepgram
 for a live transcript.
