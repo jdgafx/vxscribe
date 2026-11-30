@@ -306,7 +306,7 @@ async function renderAccounts(list, note) {
     // is; reconnecting narrows access. Said as an optional tip, not a warning.
     const older = a.full_drive_access ? el("p", { class: "help tip" },
       "Optional: reconnect so VX Scribe can only see the files it creates. ",
-      el("button", { type: "button", class: "btn ghost small-btn", onclick: () => connectAccount("google", status) }, "Reconnect")) : null;
+      el("button", { type: "button", class: "btn ghost small-btn", onclick: () => connectAccount("google", note || status) }, "Reconnect")) : null;
     return el("li", { class: "account" },
       el("div", { class: "account-head" }, el("strong", {}, a.email), " ",
         el("span", { class: "muted small" }, KIND_TEXT[a.kind] || a.kind)), older,
