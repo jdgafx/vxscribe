@@ -52,8 +52,8 @@ const PROVIDERS: &[ProviderInfo] = &[
     p(
         ProviderVendor::Gemini,
         "Google Gemini",
-        Some("gemini-2.5-flash"),
-        Some("gemini-2.5-flash"),
+        Some("gemini-4-hydrogen"),
+        Some("gemini-4-hydrogen"),
     ),
     p(
         ProviderVendor::OpenRouter,
