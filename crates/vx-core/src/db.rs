@@ -466,6 +466,27 @@ impl Database {
         Ok(())
     }
 
+    /// The last good live list saved for one provider, in the order it was stored.
+    pub fn list_vendor_models(&self, vendor: ProviderVendor) -> VxResult<Vec<ModelCatalogEntry>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT vendor, model_id, display_name, capability, context_length,
+                   supports_diarization, supports_multichannel, is_recommended_newest,
+                   released_at, fetched_at, raw_metadata_json
+            FROM model_catalog
+            WHERE vendor = ?1
+            ORDER BY rowid ASC
+            "#,
+        )?;
+        let rows = stmt.query_map(params![vendor.as_str()], row_to_model)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     pub fn list_cached_models(
         &self,
         capability: Option<ModelCapability>,
@@ -762,7 +783,8 @@ fn parse_capability(s: &str) -> ModelCapability {
     match s {
         "stt" => ModelCapability::Stt,
         "tts" => ModelCapability::Tts,
-        _ => ModelCapability::Llm,
+        "llm" => ModelCapability::Llm,
+        _ => ModelCapability::Other,
     }
 }
 

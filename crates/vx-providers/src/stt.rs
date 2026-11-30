@@ -112,6 +112,23 @@ impl SttRouter {
             .await
             .map_err(|_| common::safe_request_error(self.vendor))?;
         let payload: Value = common::response_json(response, self.vendor).await?;
+        // metadata.model_info: {uuid: {name, version, arch}} for each model that ran.
+        let answered_by = payload
+            .pointer("/metadata/model_info")
+            .and_then(Value::as_object)
+            .map(|info| {
+                info.values()
+                    .filter_map(|m| m["name"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        tracing::info!(
+            vendor = "deepgram",
+            requested = model,
+            answered_by,
+            "speech-to-text answered"
+        );
         parse_deepgram_response(payload, self.vendor, model, layout)
     }
 
@@ -246,6 +263,8 @@ impl SttRouter {
         }
         let body = gemini_stt_request_body(&request, prompt, &bytes);
         let url = format!("{GEMINI_API_ROOT}/{}:generateContent", url_component(model));
+        // The key travels in a header, never in the URL, so the URL is safe to log.
+        tracing::info!(vendor = "gemini", model, %url, "sending speech-to-text request");
         let response = self
             .client
             .post(url)
@@ -255,6 +274,8 @@ impl SttRouter {
             .await
             .map_err(|_| common::safe_request_error(self.vendor))?;
         let payload: Value = common::response_json(response, self.vendor).await?;
+        let answered_by = payload["modelVersion"].as_str().unwrap_or("");
+        tracing::info!(vendor = "gemini", answered_by, "speech-to-text answered");
         let text = gemini_text(&payload).ok_or_else(|| VxError::Provider {
             provider: self.vendor.as_str().to_owned(),
             detail: "Gemini returned no transcription content".to_owned(),
@@ -287,6 +308,13 @@ impl SttRouter {
             .await
             .map_err(|_| common::safe_request_error(self.vendor))?;
         let payload: Value = common::response_json(response, self.vendor).await?;
+        let answered_by = payload["model"].as_str().unwrap_or("");
+        tracing::info!(
+            vendor = "openrouter",
+            requested = model,
+            answered_by,
+            "speech-to-text answered"
+        );
         let content = payload
             .pointer("/choices/0/message/content")
             .and_then(content_text)
@@ -341,6 +369,7 @@ impl SttProvider for SttRouter {
         if model.is_empty() {
             return Err(VxError::Config("STT model cannot be empty".to_owned()));
         }
+        tracing::info!(vendor = self.vendor.as_str(), model = %model, "transcribing");
         self.transcribe_with_model(request, &model).await
     }
 }

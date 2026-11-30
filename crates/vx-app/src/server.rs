@@ -200,6 +200,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(settings::save_key).delete(settings::remove_key),
         )
         .route("/api/providers/test", post(settings::test_provider))
+        .route(
+            "/api/providers/{vendor}/models",
+            get(settings::provider_models),
+        )
         .route("/api/providers/verify", post(settings::verify_key))
         .route(
             "/api/upload",
@@ -1996,6 +2000,7 @@ pub(crate) mod tests {
                 "/api/providers/test",
                 br#"{"capability":"stt","vendor":"deepgram"}"#,
             ),
+            ("GET", "/api/providers/gemini/models?refresh=true", &b""[..]),
         ] {
             assert_eq!(
                 send(addr, method, path, &auth, body).await.0,
@@ -2003,6 +2008,74 @@ pub(crate) mod tests {
                 "{method} {path}"
             );
         }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn every_provider_model_picker_gets_models_or_an_error_never_nothing() {
+        let (addr, _state, root) = spawn_app().await;
+        for vendor in [
+            "deepgram",
+            "open_ai",
+            "groq",
+            "assembly_ai",
+            "gemini",
+            "open_router",
+            "anthropic",
+            "local_cli",
+            "local_whisper",
+        ] {
+            let path = format!("/api/providers/{vendor}/models?refresh=true");
+            let (status, body) = send(addr, "GET", &path, LOCAL, b"").await;
+            assert_eq!(status, 200, "{vendor}: {body}");
+            let list = json_of(&body);
+            let models = list["models"].as_array().unwrap();
+            let error = list["error"].as_str().unwrap_or("");
+            assert!(
+                !models.is_empty() || !error.is_empty(),
+                "{vendor}: empty with no error"
+            );
+            for m in models {
+                assert!(
+                    !m["capabilities"].as_array().unwrap().is_empty(),
+                    "{vendor}: {m}"
+                );
+            }
+            eprintln!(
+                "{vendor}: source={} models={} unclassified={} error={error:?}",
+                list["source"],
+                models.len(),
+                list["unclassified"]
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_picked_model_is_saved_survives_a_restart_and_is_the_one_transcription_uses() {
+        let (addr, state, root) = spawn_app().await;
+        let local = format!("{LOCAL}Content-Type: application/json\r\n");
+        let pick = br#"{"stt":{"vendor":"gemini","model":"gemini-3-pro-preview"}}"#;
+        let (status, body) = send(addr, "POST", "/api/settings", &local, pick).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(json_of(&body)["stt"]["model"], "gemini-3-pro-preview");
+        // A restart reads config.json again.
+        let reloaded = AppConfig::load_or_default(&state.paths).unwrap();
+        assert_eq!(reloaded.default_stt_vendor, vx_core::ProviderVendor::Gemini);
+        assert_eq!(reloaded.default_stt_model, "gemini-3-pro-preview");
+        *state.config.write().unwrap() = reloaded;
+        let (_, body) = send(addr, "GET", "/api/settings", LOCAL, b"").await;
+        assert_eq!(json_of(&body)["stt"]["model"], "gemini-3-pro-preview");
+        let pipeline = crate::pipeline::Pipeline {
+            state: state.clone(),
+            stt: None,
+            llm: None,
+            calendar: None,
+            drive: None,
+        };
+        let stt = pipeline.stt();
+        assert_eq!(stt.vendor(), vx_core::ProviderVendor::Gemini);
+        assert_eq!(stt.default_model(), "gemini-3-pro-preview");
         let _ = std::fs::remove_dir_all(root);
     }
 
