@@ -10,7 +10,12 @@ const MODEL_GROUP_LABEL = {
 };
 const MODEL_CAP_ORDER = ["stt", "llm", "tts", "other"];
 
-const byNewestId = (a, b) => b.model_id.localeCompare(a.model_id, undefined, { numeric: true });
+// A–Z by family (the id up to its first digit: "gemini-", "openai/gpt-"), newest version first
+// within a family ("gemini-3-pro" before "gemini-2.5-flash").
+const modelFamily = (id) => id.toLowerCase().split(/\d/)[0];
+const byNewestId = (a, b) =>
+  modelFamily(a.model_id).localeCompare(modelFamily(b.model_id)) ||
+  b.model_id.localeCompare(a.model_id, undefined, { numeric: true });
 
 // One line on where the list came from: live (and when), cached (and when), docs, or the error.
 function modelListStatus(list, fmt) {
@@ -41,7 +46,7 @@ function modelOptions(list, cap, saved, fmt = (iso) => new Date(iso).toLocaleStr
   const notices = [];
   if (!list) notices.push("Loading the live model list…");
   else if (list.source === "cache") notices.push(`Cached list from ${list.fetched_at ? fmt(list.fetched_at) : "earlier"} (not live)`);
-  else if (list.source === "documented") notices.push("Not live: this provider has no models API (list from its docs)");
+  else if (list.source === "documented") notices.push("Not live: no API lists this provider's speech-to-text models (copied from its docs)");
   if (list?.error) notices.push(`⚠ ${list.error}`);
   const models = list?.models || [];
   const order = [cap, ...MODEL_CAP_ORDER.filter((c) => c !== cap)];

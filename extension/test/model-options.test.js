@@ -58,13 +58,13 @@ test('a cached list says so, with when, and why the live call failed', () => {
   assert.equal(r.groups[0].cap, 'llm');
 });
 
-test('a list that is not live (AssemblyAI has no models API) is labelled as such', () => {
+test('a list that is not live (no API lists AssemblyAI speech models) is labelled as such', () => {
   const docs = { vendor: 'assemblyai', source: 'documented', endpoint: null, fetched_at: null, error: null, unclassified: 0,
-    note: 'AssemblyAI has no models API, so this list is not live.', models: [
+    note: 'AssemblyAI has no API that lists its speech-to-text models, so this list is not live.', models: [
       { model_id: 'assemblyai-stt-3-7', display_name: 'AssemblyAI-STT-3.7', capabilities: ['stt'], recommended_for: ['stt'] }] };
   const r = modelOptions(docs, 'stt', 'universal-2', fmt);
-  assert.match(r.notices[0], /^Not live: this provider has no models API/);
-  assert.equal(r.status, 'AssemblyAI has no models API, so this list is not live.');
+  assert.match(r.notices[0], /^Not live: no API lists this provider's speech-to-text models/);
+  assert.equal(r.status, 'AssemblyAI has no API that lists its speech-to-text models, so this list is not live.');
   assert.deepEqual(labels(r), ['universal-2', 'assemblyai-stt-3-7']);
 });
 
@@ -72,4 +72,11 @@ test('while the first list loads the box says so', () => {
   const r = modelOptions(null, 'stt', 'nova-3', fmt);
   assert.deepEqual(r.notices, ['Loading the live model list…']);
   assert.deepEqual(labels(r), ['nova-3']);
+});
+
+test('families A–Z, newest version first inside each family', () => {
+  const ids = ['openai/gpt-4.1-mini', 'anthropic/claude-sonnet-4.5', 'openai/gpt-5', 'anthropic/claude-opus-4.1', 'google/gemini-3-pro-preview', 'google/gemini-2.5-flash'];
+  const list = { ...gemini, models: ids.map((id) => ({ model_id: id, display_name: id, capabilities: ['llm'], recommended_for: [] })) };
+  assert.deepEqual(labels(modelOptions(list, 'llm', '', fmt)), [
+    'anthropic/claude-opus-4.1', 'anthropic/claude-sonnet-4.5', 'google/gemini-3-pro-preview', 'google/gemini-2.5-flash', 'openai/gpt-5', 'openai/gpt-4.1-mini']);
 });

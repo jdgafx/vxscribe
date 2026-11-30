@@ -112,6 +112,23 @@ impl SttRouter {
             .await
             .map_err(|_| common::safe_request_error(self.vendor))?;
         let payload: Value = common::response_json(response, self.vendor).await?;
+        // metadata.model_info: {uuid: {name, version, arch}} for each model that ran.
+        let answered_by = payload
+            .pointer("/metadata/model_info")
+            .and_then(Value::as_object)
+            .map(|info| {
+                info.values()
+                    .filter_map(|m| m["name"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        tracing::info!(
+            vendor = "deepgram",
+            requested = model,
+            answered_by,
+            "speech-to-text answered"
+        );
         parse_deepgram_response(payload, self.vendor, model, layout)
     }
 

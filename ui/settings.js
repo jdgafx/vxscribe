@@ -234,6 +234,7 @@ function renderDefaults() {
   const form = $("defaults-form");
   form.replaceChildren(...Object.keys(CAPS).map((cap) => {
     const current = settings[cap];
+    const saved = () => settings[cap]; // the latest save, not the one this row was drawn with
     const options = settings.providers.filter((p) => p.models[cap] && !p.unavailable);
     let model = current.model;
     const select = el("select", { class: "input", "aria-label": `${CAPS[cap]} provider` },
@@ -256,7 +257,7 @@ function renderDefaults() {
       persist();
     }));
     select.addEventListener("change", () => {
-      model = select.value === current.vendor ? current.model : provider(select.value).models[cap];
+      model = select.value === saved().vendor ? saved().model : provider(select.value).models[cap];
       drawModel();
     });
     drawModel();

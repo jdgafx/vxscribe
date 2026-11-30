@@ -26,10 +26,11 @@ const MAX_PAGE_SIZE: u32 = 1000;
 /// A catalog that keeps handing out page tokens past this is treated as broken, not followed forever.
 const MAX_PAGES: usize = 50;
 
-/// AssemblyAI documents its speech models but has no API that lists them.
+/// AssemblyAI documents its speech-to-text models but no API lists them (its LLM Gateway and
+/// text-to-speech model lists do not include them).
 pub const ASSEMBLYAI_DOCS_URL: &str =
     "https://www.assemblyai.com/docs/pre-recorded-audio/select-the-speech-model";
-pub const ASSEMBLYAI_NO_MODELS_API: &str = "AssemblyAI has no models API, so this list is not live: it is copied from AssemblyAI's docs (select-the-speech-model, checked 2026-11-29).";
+pub const ASSEMBLYAI_NO_MODELS_API: &str = "AssemblyAI has no API that lists its speech-to-text models, so this list is not live: it is copied from AssemblyAI's docs (select-the-speech-model, checked 2026-11-29).";
 
 const PROVIDERS: [ProviderVendor; 8] = [
     ProviderVendor::Deepgram,
@@ -72,7 +73,7 @@ pub enum ModelListSource {
     Live,
     /// The last good live list, saved on this computer (the live call failed or was not made).
     Cache,
-    /// The provider has no models API; the list comes from its documentation.
+    /// No API lists the provider's speech-to-text models; the list comes from its documentation.
     Documented,
     /// Nothing to show: no key, or the call failed and nothing was ever cached.
     None,
@@ -861,7 +862,7 @@ fn documented_assemblyai() -> Vec<ModelCatalogEntry> {
     documented_assemblyai_at(Utc::now())
 }
 
-/// AssemblyAI's pre-recorded `speech_models` values as its docs list them (no models API exists).
+/// AssemblyAI's pre-recorded `speech_models` values as its docs list them (no API lists them).
 fn documented_assemblyai_at(fetched_at: DateTime<Utc>) -> Vec<ModelCatalogEntry> {
     [
         (
@@ -1448,7 +1449,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(docs.source, ModelListSource::Documented);
-        assert!(docs.note.as_deref().unwrap().contains("no models API"));
+        assert!(docs.note.as_deref().unwrap().contains("no API that lists its speech-to-text models"));
     }
 
     #[tokio::test]
