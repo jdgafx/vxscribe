@@ -2,7 +2,8 @@
 // Uses `api`, `$`, `el`, `android`, `connectAccount`, `renderAccounts`, `loadSignIn` from app.js. Every API string goes in via textContent.
 
 const CAPS = { stt: "Speech-to-text", llm: "Meeting notes" };
-const CAP_HELP = { stt: "Turns the recording into a transcript", llm: "Writes the summary, to-dos and title" };
+const CAP_TITLE = { stt: "Transcripts", llm: "Notes" };
+const CAP_HELP = { stt: "Turns each recording into text", llm: "Writes the summary, to-dos and title" };
 let settings = null;
 
 const jsonPost = (path, body, method = "POST") =>
@@ -118,7 +119,7 @@ function keyBox(p, cap, { getModel, manage = false, testOnly = false, onChange }
     onChange?.();
   };
   const buttons = el("div", { class: "controls" });
-  const test = el("button", { type: "button", class: "btn primary" }, "Test");
+  const test = el("button", { type: "button", class: "btn primary" }, "Check key");
   test.addEventListener("click", async () => {
     test.disabled = true;
     result.replaceChildren(el("span", { class: "pill" }, "Checking…"));
@@ -144,7 +145,7 @@ function keyBox(p, cap, { getModel, manage = false, testOnly = false, onChange }
       try {
         const data = await jsonPost("/api/providers/key", { vendor: p.vendor, api_key: input.value.trim() });
         input.value = "";
-        result.replaceChildren(el("span", { class: "pill" }, "Key saved. Press Test to check it works."));
+        result.replaceChildren(el("span", { class: "pill" }, "Key saved. Press Check key to make sure it works."));
         await refresh(data);
       } catch (err) {
         result.replaceChildren(el("span", { class: "pill bad" }, err.message));
@@ -266,7 +267,7 @@ function renderDefaults() {
     });
     drawModel();
     return el("div", { class: "default-row" },
-      el("div", { class: "row-label" }, el("strong", {}, CAPS[cap]), el("span", { class: "muted small" }, CAP_HELP[cap])),
+      el("div", { class: "row-label" }, el("strong", {}, CAP_TITLE[cap]), el("span", { class: "muted small" }, CAP_HELP[cap])),
       el("label", { class: "row-provider" }, el("span", { class: "field-label" }, "Service"), select), field, status);
   }), el("hr", { class: "rule" }), hostNameRow(), autoDetectRow());
 }
@@ -328,7 +329,7 @@ function renderProviders() {
       el("div", { class: "provider-head" },
         el("h3", {}, p.label), pill,
         el("span", { class: "tags" }, ...caps.map((c) => el("span", { class: `tag${settings[c].vendor === p.vendor ? " on" : ""}` },
-          CAPS[c], settings[c].vendor === p.vendor ? " · in use" : "")))));
+          CAP_TITLE[c], settings[c].vendor === p.vendor ? " · in use" : "")))));
     if (p.unavailable) {
       card.append(el("p", { class: "muted small" }, p.unavailable));
       return card;
@@ -340,7 +341,7 @@ function renderProviders() {
       const picker = modelPicker(p.vendor, cap, isDefault ? settings[cap].model : p.models[cap]);
       const getModel = () => picker.model();
       const status = el("span", { class: "muted", role: "status" });
-      const use = el("button", { type: "button", class: "btn ghost" }, `Use for ${CAPS[cap].toLowerCase()}`);
+      const use = el("button", { type: "button", class: "btn ghost" }, `Use for ${CAP_TITLE[cap].toLowerCase()}`);
       use.addEventListener("click", async () => {
         try {
           settings = await jsonPost("/api/settings", { [cap]: { vendor: p.vendor, model: getModel() } });
@@ -351,7 +352,7 @@ function renderProviders() {
           status.textContent = err.message;
         }
       });
-      models.append(el("p", { class: "cap-label" }, `${CAPS[cap]} model`), picker,
+      models.append(el("p", { class: "cap-label" }, `Model for ${CAP_TITLE[cap].toLowerCase()}`), picker,
         el("div", { class: "controls" }, use, status));
       // One key box per provider manages the key; extra capabilities only get their own Test.
       const box = keyBox(p, cap, { getModel, manage: i === 0, testOnly: i > 0, onChange: () => {
@@ -383,11 +384,23 @@ function renderSummary() {
 }
 
 // What a recording made now still lacks, and what happens to it meanwhile.
+// What fixes each missing item (matched on settings.rs readiness wording).
+function fixFor(m) {
+  if (/sign-in app/.test(m)) return ["Open sign-in settings", async () => { await showSettings(); $("settings-advanced").open = true; $("settings-advanced").scrollIntoView({ block: "start" }); }];
+  if (/Google account/.test(m)) return ["Connect Google", () => connectAccount("google", $("accounts-status"))];
+  if (/API key/.test(m)) return ["Add the key", showSettings];
+  return null;
+}
+
 function renderReadiness(r) {
   const panel = $("readiness-panel");
-  panel.hidden = !r || r.ready || android;
+  panel.hidden = !r || r.ready || android || isDevice;
   if (panel.hidden) return;
-  $("readiness-missing").replaceChildren(...r.missing.map((m) => el("li", {}, m)));
+  $("readiness-missing").replaceChildren(...r.missing.map((m) => {
+    const fix = fixFor(m);
+    return el("li", {}, el("span", { class: "grow" }, m),
+      fix ? el("button", { type: "button", class: "btn small-btn", onclick: fix[1] }, fix[0]) : null);
+  }));
   $("readiness-now").textContent = r.recording_now;
 }
 

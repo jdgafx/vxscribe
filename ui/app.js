@@ -144,7 +144,7 @@ async function loadMeetings() {
             }
             return li;
           })
-        : [row("No meetings yet. Press Start recording, or add a recording file.", "muted empty")])
+        : [row("No meetings yet. Press Start recording, or upload a recording you already have.", "muted empty")])
     );
   } catch (err) {
     list.replaceChildren(row(`Couldn't load your meetings: ${err.message}`, "muted"));
@@ -562,10 +562,10 @@ const statusText = (m) => (halfDeleted(m) ? "Delete did not finish"
   : localOnly(m) ? "Done · on this computer only" : STATUS_TEXT[m.status] || m.status);
 // The same words the transcript header uses (vx-providers transcript_doc.rs source_label).
 const sourceText = (s = "") => s === "chrome-extension:think" ? "Think out loud (browser)"
-  : s === "desktop:think" ? "Think out loud (this computer)" : s === "think:upload" ? "Think out loud (added file)"
+  : s === "desktop:think" ? "Think out loud (this computer)" : s === "think:upload" ? "Think out loud (uploaded file)"
   : s.startsWith("think:") ? "Think out loud (phone)" : s === "chrome-extension:meeting" ? "Chrome tab and your microphone"
   : s === "chrome-extension:dictation" ? "Dictation" : s === "desktop" ? "This computer"
-  : s === "upload" ? "Added file" : s.startsWith("android") || s.startsWith("phone:") ? "Phone" : s;
+  : s === "upload" ? "Uploaded file" : s.startsWith("android") || s.startsWith("phone:") ? "Phone" : s;
 const clock = (sec) => {
   const s = Math.max(0, Math.round(sec || 0));
   const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = String(s % 60).padStart(2, "0");
@@ -863,10 +863,10 @@ $("import-file").addEventListener("change", async (event) => {
   if (!file) return;
   const body = new FormData();
   body.append("file", file, file.name);
-  status.textContent = `Adding ${file.name}…`;
+  status.textContent = `Uploading ${file.name}…`;
   try {
     const meeting = await api("/api/upload", { method: "POST", body });
-    status.textContent = `Added “${meeting.title}”. The transcript is on its way.`;
+    status.textContent = `Uploaded “${meeting.title}”. The transcript is on its way.`;
     loadMeetings();
   } catch (err) {
     status.textContent = err.message;

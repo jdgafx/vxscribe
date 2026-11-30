@@ -347,3 +347,27 @@ details.more-providers > .providers { margin-top: 0.5rem; }
 @media (max-width: 640px) {
   .default-row .check.row-provider, .default-row .row-status { grid-column: 1; }
 }
+
+/* Design pass: each missing setup item carries its own fix; the guide sits floating above the page. */
+.card.attention .list li { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; }
+.card.attention .list li .grow { flex: 1 1 18rem; min-width: 0; }
+.card.attention #readiness-now { margin: 0.75rem 0 0; }
+dialog#wizard { box-shadow: 0 2px 4px rgb(0 0 0 / 0.3), 0 24px 48px rgb(0 0 0 / 0.45); }
+summary:focus-visible { outline: 2px solid var(--vx-accent); outline-offset: 2px; border-radius: var(--vx-radius); }
+@media (max-width: 640px) {
+  .btn { min-height: 2.75rem; }
+  .small-btn { min-height: 2.5rem; }
+}
+
+/* Accessibility pass (axe WCAG 2.1 AA, dark and light). */
+.topbar h1 .mark { color: var(--vx-link); }                 /* ember-deep on the light paper: 5.9:1 */
+.choice:has(input:checked) small { color: var(--vx-text-2); } /* 4.1:1 on the selected tint before */
+.meeting-link { display: inline-block; padding-block: 0.15rem; } /* a 24px+ target */
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) .pill.ok,
+  :root:not([data-theme="dark"]) .pill.warn { color: var(--vx-text); }
+  :root:not([data-theme="dark"]) .provider :is(.muted, .cap-label, .model-status, .field-label, summary),
+  :root:not([data-theme="dark"]) .key-box .controls .btn.ghost { color: var(--vx-text-2); }
+}
+:root[data-theme="light"] .pill.ok, :root[data-theme="light"] .pill.warn { color: var(--vx-text); }
+:root[data-theme="light"] .provider :is(.muted, .cap-label, .model-status, .field-label, summary) { color: var(--vx-text-2); }

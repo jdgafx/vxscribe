@@ -24,9 +24,9 @@
       <section class="card attention" id="readiness-panel" aria-labelledby="readiness-title" hidden>
         <h2 id="readiness-title">A few things left to set up</h2>
         <ul id="readiness-missing" class="list checklist"></ul>
-        <p id="readiness-now" class="note warn"></p>
+        <p id="readiness-now" class="muted"></p>
         <div class="controls">
-          <button type="button" id="btn-readiness-setup" class="btn primary">Finish setup</button>
+          <button type="button" id="btn-readiness-setup" class="btn">Open the setup guide</button>
           <button type="button" id="btn-readiness-settings" class="btn">Open Settings</button>
         </div>
       </section>
@@ -96,8 +96,8 @@
         <div class="card-head">
           <h2 id="library-title">Meeting Library</h2>
           <div class="head-actions">
-            <button type="button" id="btn-import" class="btn">Add a recording</button>
-            <input type="file" id="import-file" accept=".flac,.wav,.ogg,.opus,.m4a,.mp4,.webm" aria-label="Audio or video file to add" hidden />
+            <button type="button" id="btn-import" class="btn">Upload a recording</button>
+            <input type="file" id="import-file" accept=".flac,.wav,.ogg,.opus,.m4a,.mp4,.webm" aria-label="Audio or video file to upload" hidden />
           </div>
         </div>
         <p id="import-status" class="muted small" role="status"></p>
@@ -177,7 +177,7 @@
         </div>
         <div class="controls export-row" role="group" aria-label="Download or copy">
           <button type="button" id="meeting-export-md" class="btn">Download transcript</button>
-          <button type="button" id="meeting-export-txt" class="btn ghost">Plain text (.txt)</button>
+          <button type="button" id="meeting-export-txt" class="btn ghost">Download as text</button>
           <button type="button" id="meeting-copy" class="btn ghost">Copy transcript</button>
           <button type="button" id="meeting-export-summary" class="btn ghost" hidden>Download notes</button>
         </div>
@@ -192,7 +192,7 @@
           <label id="meeting-delete-drive-choice" class="check" hidden><input type="checkbox" id="meeting-delete-drive-trash" /> Also move the Drive copy to Drive's trash</label>
           <div class="controls">
             <button type="button" id="meeting-delete-yes" class="btn danger">Move to trash</button>
-            <button type="button" id="meeting-delete-no" class="btn">Cancel</button>
+            <button type="button" id="meeting-delete-no" class="btn">Keep meeting</button>
           </div>
           <p id="meeting-delete-status" class="muted" role="status"></p>
         </div>
