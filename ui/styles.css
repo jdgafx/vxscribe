@@ -104,6 +104,9 @@ body {
 .default-row { display: grid; grid-template-columns: 9rem 12rem minmax(0, 1fr) auto; gap: 0.5rem; align-items: center; }
 .default-row > .muted { grid-column: 1 / -1; }
 .model-field { display: block; min-width: 0; }
+.model-row { display: flex; gap: 0.4rem; align-items: center; min-width: 0; }
+.model-select { flex: 1 1 auto; min-width: 0; width: 100%; }
+.model-status { display: block; margin-top: 0.2rem; overflow-wrap: anywhere; }
 
 .providers { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 0.75rem; }
 .provider { border: 1px solid var(--border); border-radius: var(--vx-radius-card); padding: 0.75rem 1rem; background: var(--vx-raised); min-width: 0; }

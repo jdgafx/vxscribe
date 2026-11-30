@@ -246,6 +246,8 @@ impl SttRouter {
         }
         let body = gemini_stt_request_body(&request, prompt, &bytes);
         let url = format!("{GEMINI_API_ROOT}/{}:generateContent", url_component(model));
+        // The key travels in a header, never in the URL, so the URL is safe to log.
+        tracing::info!(vendor = "gemini", model, %url, "sending speech-to-text request");
         let response = self
             .client
             .post(url)
@@ -341,6 +343,7 @@ impl SttProvider for SttRouter {
         if model.is_empty() {
             return Err(VxError::Config("STT model cannot be empty".to_owned()));
         }
+        tracing::info!(vendor = self.vendor.as_str(), model = %model, "transcribing");
         self.transcribe_with_model(request, &model).await
     }
 }

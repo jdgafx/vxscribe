@@ -3,7 +3,6 @@
 
 const CAPS = { stt: "Speech-to-text", llm: "Meeting notes" };
 let settings = null;
-let catalog = [];
 
 const jsonPost = (path, body, method = "POST") =>
   api(path, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -11,14 +10,6 @@ const jsonPost = (path, body, method = "POST") =>
 async function loadSettings() {
   settings = await api("/api/settings");
   return settings;
-}
-
-async function loadCatalog() {
-  try {
-    catalog = await api("/api/models");
-  } catch {
-    catalog = [];
-  }
 }
 
 const provider = (vendor) => settings.providers.find((p) => p.vendor === vendor);
@@ -49,23 +40,61 @@ function statusPill(p) {
   return el("span", { class: "pill warn" }, p.needs_key ? "Key missing" : "Not found");
 }
 
-function modelsFor(vendor, cap) {
-  return catalog.filter((m) => m.vendor === vendor && m.capability === cap)
-    .sort((a, b) => (b.is_recommended_newest - a.is_recommended_newest) || a.model_id.localeCompare(b.model_id));
+// ---------- Model lists, live from each provider's models endpoint ----------
+// lists[vendor]: the last answer of /api/providers/{vendor}/models (see model-options.js).
+const lists = {};
+const listLoads = {};
+const listWatchers = {};
+
+function fetchModelList(vendor, refresh = true) {
+  if (listLoads[vendor]) return listLoads[vendor];
+  listLoads[vendor] = api(`/api/providers/${encodeURIComponent(vendor)}/models?refresh=${refresh}`)
+    .catch((err) => ({ vendor, source: "none", endpoint: null, error: err.message, models: [], unclassified: 0 }))
+    .then((list) => {
+      lists[vendor] = list;
+      delete listLoads[vendor];
+      listWatchers[vendor]?.forEach((draw) => draw());
+      return list;
+    });
+  listWatchers[vendor]?.forEach((draw) => draw());
+  return listLoads[vendor];
 }
 
-let listSeq = 0;
-function modelInput(vendor, cap, value, onChange) {
-  const id = `models-${++listSeq}`;
-  const list = el("datalist", { id });
-  const fill = () => list.replaceChildren(...modelsFor(vendor, cap).map((m) =>
-    el("option", { value: m.model_id }, m.is_recommended_newest ? "newest" : null)));
-  fill();
-  if (vendor === "local_cli") list.replaceChildren(el("option", { value: "claude" }), el("option", { value: "codex" }));
-  const input = el("input", { type: "text", class: "input", list: id, value, "aria-label": `${CAPS[cap]} model`,
-    spellcheck: "false", autocomplete: "off", oninput: (e) => onChange?.(e.target.value.trim()) });
-  input.refill = fill;
-  return el("span", { class: "model-field" }, input, list);
+const listedVendors = () => settings.providers.filter((p) => (p.models.stt || p.models.llm) && !p.unavailable).map((p) => p.vendor);
+const refreshAllLists = () => Promise.all(listedVendors().map((v) => fetchModelList(v, true)));
+
+// A real <select> of every model the provider lists, with Refresh and where the list came from.
+function modelPicker(vendor, cap, value, onChange) {
+  let current = value;
+  let attached = false;
+  const select = el("select", { class: "input model-select", "aria-label": `${CAPS[cap]} model (${label(vendor)})` });
+  const refresh = el("button", { type: "button", class: "btn ghost model-refresh", title: `Fetch ${label(vendor)}'s model list again, live` }, "Refresh");
+  const status = el("small", { class: "muted model-status", role: "status" });
+  const wrap = el("span", { class: "model-field" }, el("span", { class: "model-row" }, select, refresh), status);
+  const draw = () => {
+    if (!wrap.isConnected && attached) return listWatchers[vendor].delete(draw);
+    if (wrap.isConnected) attached = true;
+    const loading = !!listLoads[vendor];
+    const { status: text, notices, groups } = modelOptions(lists[vendor] ?? null, cap, current);
+    select.replaceChildren(
+      ...notices.map((n) => el("option", { value: "", disabled: true }, n)),
+      ...groups.map((g) => el("optgroup", { label: `${g.label} (${g.options.length})` },
+        ...g.options.map((o) => el("option", { value: o.value, selected: o.selected }, o.label)))));
+    if (current) select.value = current;
+    else select.selectedIndex = 0;
+    status.textContent = loading && lists[vendor] ? `Refreshing… · ${text}` : text;
+    refresh.disabled = loading;
+  };
+  select.addEventListener("change", () => {
+    current = select.value;
+    onChange?.(current);
+  });
+  refresh.addEventListener("click", () => fetchModelList(vendor, true));
+  (listWatchers[vendor] ||= new Set()).add(draw);
+  if (lists[vendor] === undefined && !listLoads[vendor]) fetchModelList(vendor, true);
+  draw();
+  wrap.model = () => current;
+  return wrap;
 }
 
 // Key box with Test (and Save/Remove in Settings). A typed key is tested as-is and saved only if it passes.
@@ -211,23 +240,28 @@ function renderDefaults() {
       ...options.map((p) => el("option", { value: p.vendor, selected: p.vendor === current.vendor }, p.label)));
     const field = el("span");
     const status = el("span", { class: "muted", role: "status" });
-    const drawModel = () => field.replaceChildren(modelInput(select.value, cap, model, (v) => (model = v)));
-    select.addEventListener("change", () => {
-      model = provider(select.value).models[cap];
-      drawModel();
-    });
-    drawModel();
-    const save = el("button", { type: "button", class: "btn primary" }, "Save");
-    save.addEventListener("click", async () => {
+    const persist = async () => {
       try {
         settings = await jsonPost("/api/settings", { [cap]: { vendor: select.value, model } });
-        status.textContent = `Saved. The next recording uses ${label(select.value)} (${model}).`;
+        status.textContent = `Saved. The next recording uses ${label(select.value)} (${settings[cap].model}).`;
         renderProviders();
         renderSummary();
       } catch (err) {
         status.textContent = err.message;
       }
+    };
+    // Picking a model saves it at once; a new provider is saved with Save (or by picking).
+    const drawModel = () => field.replaceChildren(modelPicker(select.value, cap, model, (v) => {
+      model = v;
+      persist();
+    }));
+    select.addEventListener("change", () => {
+      model = select.value === current.vendor ? current.model : provider(select.value).models[cap];
+      drawModel();
     });
+    drawModel();
+    const save = el("button", { type: "button", class: "btn primary" }, "Save");
+    save.addEventListener("click", persist);
     return el("div", { class: "default-row" }, el("strong", {}, CAPS[cap]), select, field, save, status);
   }), hostNameRow(), autoDetectRow());
 }
@@ -286,10 +320,28 @@ function renderProviders() {
       return card;
     }
     caps.forEach((cap, i) => {
-      const getModel = () => (settings[cap].vendor === p.vendor ? settings[cap].model : p.models[cap]);
-      if (caps.length > 1) card.append(el("p", { class: "cap-label" }, `Test ${CAPS[cap]}`));
+      const isDefault = settings[cap].vendor === p.vendor;
+      const picker = modelPicker(p.vendor, cap, isDefault ? settings[cap].model : p.models[cap]);
+      const getModel = () => picker.model();
+      const status = el("span", { class: "muted", role: "status" });
+      const use = el("button", { type: "button", class: "btn", title: `Use this provider and model for ${CAPS[cap]}` }, "Use as default");
+      use.addEventListener("click", async () => {
+        try {
+          settings = await jsonPost("/api/settings", { [cap]: { vendor: p.vendor, model: getModel() } });
+          renderDefaults();
+          renderProviders();
+          renderSummary();
+        } catch (err) {
+          status.textContent = err.message;
+        }
+      });
+      card.append(el("p", { class: "cap-label" }, `${CAPS[cap]} model`), picker,
+        el("div", { class: "controls" }, use, status));
       // One key box per provider manages the key; extra capabilities only get their own Test.
-      card.append(keyBox(p, cap, { getModel, manage: i === 0, testOnly: i > 0, onChange: changed }));
+      card.append(keyBox(p, cap, { getModel, manage: i === 0, testOnly: i > 0, onChange: () => {
+        changed();
+        fetchModelList(p.vendor, true); // a new key: fetch its list
+      } }));
     });
     return card;
   }));
@@ -319,7 +371,9 @@ async function showSettings() {
   $("view-settings").hidden = false;
   $("nav-home").removeAttribute("aria-current");
   $("nav-settings").setAttribute("aria-current", "page");
-  await Promise.all([loadSettings(), loadCatalog()]);
+  await loadSettings();
+  // Every time Settings opens, each provider's list is fetched live (pickers show it as it lands).
+  refreshAllLists();
   renderDefaults();
   renderProviders();
   renderClients();
@@ -335,16 +389,10 @@ function showHome() {
 }
 
 async function refreshModels(status) {
-  status.textContent = "Refreshing live model lists…";
-  try {
-    const reports = await api("/api/models/refresh", { method: "POST" });
-    await loadCatalog();
-    const ok = reports.filter((r) => !r.error).map((r) => `${label(r.vendor)} ${r.models_discovered}`);
-    const bad = reports.filter((r) => r.error).map((r) => `${label(r.vendor)}: ${r.error}`);
-    status.textContent = [ok.length ? `Updated: ${ok.join(", ")}` : "", ...bad].filter(Boolean).join(" · ") || "No providers with keys to refresh.";
-  } catch (err) {
-    status.textContent = err.message;
-  }
+  status.textContent = "Fetching every provider's live model list…";
+  const answers = await refreshAllLists();
+  const line = (l) => `${label(l.vendor)}: ${l.source === "live" ? `${l.models.length} live` : l.source === "cache" ? `cached (${l.error || "not live"})` : l.source === "documented" ? `${l.models.length} from docs` : l.source === "fixed" ? "fixed" : l.error}`;
+  status.textContent = answers.map(line).join(" · ");
 }
 
 // ---------- Setup wizard ----------
@@ -370,20 +418,9 @@ function providerStep(cap, intro) {
       wizard[cap] = { vendor: v, model: v === settings[cap].vendor ? settings[cap].model : provider(v).models[cap] };
       renderWizard();
     }));
-  const model = modelInput(pick.vendor, cap, pick.model, (v) => (wizard[cap].model = v));
+  const model = modelPicker(pick.vendor, cap, pick.model, (v) => (wizard[cap].model = v));
   const row = el("div", { class: "field" }, el("span", { class: "field-label" }, "Model"), model);
-  if (cap === "llm") {
-    const status = el("span", { class: "muted", role: "status" });
-    const refresh = el("button", { type: "button", class: "btn" }, "Refresh to Newest");
-    refresh.addEventListener("click", async () => {
-      refresh.disabled = true;
-      await refreshModels(status);
-      model.querySelector("input").refill();
-      refresh.disabled = false;
-    });
-    row.append(el("div", { class: "controls" }, refresh, status));
-  }
-  const box = keyBox(p, cap, { getModel: () => wizard[cap].model, onChange: () => {} });
+  const box = keyBox(p, cap, { getModel: () => wizard[cap].model, onChange: () => fetchModelList(pick.vendor, true) });
   wizard.boxes[cap] = box;
   body.append(row, box);
   return body;
@@ -463,7 +500,7 @@ async function renderWizard() {
 }
 
 async function openWizard() {
-  await Promise.all([loadSettings(), loadCatalog()]);
+  await loadSettings();
   Object.assign(wizard, {
     step: 0,
     stt: { ...settings.stt },
@@ -515,10 +552,7 @@ if (!android) {
   $("btn-run-setup").addEventListener("click", openWizard);
   $("btn-readiness-setup").addEventListener("click", openWizard);
   $("btn-readiness-settings").addEventListener("click", showSettings);
-  $("btn-refresh-models").addEventListener("click", async () => {
-    await refreshModels($("refresh-status"));
-    renderDefaults();
-  });
+  $("btn-refresh-models").addEventListener("click", () => refreshModels($("refresh-status")));
   loadSettings()
     .then((s) => {
       renderSummary();
