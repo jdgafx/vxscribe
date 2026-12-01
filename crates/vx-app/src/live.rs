@@ -1363,6 +1363,17 @@ async fn serve_extension(state: Arc<AppState>, mut socket: WebSocket, caller: Ca
             return;
         }
     };
+    if held == 0 && !meta.mirror && meta.origin.is_none() {
+        let meetings_dir = state.paths.data_dir.join("meetings");
+        crate::notify::notify_recording_started(&crate::notify::RecordingToast {
+            title: &meta.title,
+            trigger: "Chrome Extension",
+            engine_label: "Live • Auto-Transcribe",
+            target_path: &session.dir,
+            transcripts_dir: &meetings_dir,
+            think_out_loud: meta.mode == LiveMode::Think,
+        });
+    }
     let ready = json!({
         "type": "ready", "session_id": session.id, "next_seq": held,
         "status": meta.status, "meeting_id": meta.meeting_id, "finals": pieces,

@@ -11,7 +11,9 @@ pub mod oauth;
 pub mod router;
 
 pub use calendar::NativeCalendarAggregator;
-pub use credentials::{CredentialSource, SecretStoreCredentials};
+pub use credentials::{
+    CALDAV_PASSWORD_KEY, CALDAV_URL_KEY, CredentialSource, ICS_URL_KEY, SecretStoreCredentials,
+};
 pub use google_drive::{
     NativeGoogleDrivePublisher, recording_name, remove_local_index_entry,
     write_local_meeting_folder,

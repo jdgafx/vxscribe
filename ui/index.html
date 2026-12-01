@@ -43,6 +43,14 @@
           <button id="btn-think" class="btn big" aria-describedby="think-help">Think out loud</button>
           <button id="btn-stop" class="btn danger big" disabled>Stop</button>
         </div>
+        <div class="auto-bar" id="auto-record-bar">
+          <button type="button" id="btn-auto-record" class="btn auto-off" aria-pressed="false">Auto-Record Meetings: OFF</button>
+          <label class="check small" title="Transcribe desktop &amp; auto-recorded meetings free on-device with Local Whisper">
+            <input type="checkbox" id="chk-free-local" checked />
+            Auto-transcribe with Free Local Whisper
+          </label>
+          <span id="auto-record-note" class="muted small"></span>
+        </div>
         <p id="think-help" class="help">Think out loud records only your microphone, for as long as you like, and turns it into tidy notes: ideas, decisions and to-dos.</p>
         <div class="meters">
           <label>Your microphone <progress id="meter-left" max="1" value="0"></progress></label>
@@ -106,11 +114,14 @@
       </section>
 
       <section class="card" id="accounts-panel" aria-labelledby="accounts-title">
-        <h2 id="accounts-title">Calendar &amp; Drive accounts</h2>
-        <p class="muted">Connect Google or Microsoft so meetings get their names from your calendar, and your notes are saved to Google Drive.</p>
-        <div class="controls">
-          <button id="btn-connect-google" class="btn" data-provider="google">Connect Google</button>
-          <button id="btn-connect-microsoft" class="btn" data-provider="microsoft">Connect Microsoft</button>
+        <h2 id="accounts-title">Connected Services &amp; Calendars</h2>
+        <p class="muted">One click to connect Google, Microsoft 365, Zoom, Apple iCloud, or ICS calendars so meetings auto-title and notes save to Drive.</p>
+        <div id="connectors-grid" class="connector-grid">
+          <div class="controls">
+            <button id="btn-connect-google" class="btn" data-provider="google">Connect Google</button>
+            <button id="btn-connect-microsoft" class="btn" data-provider="microsoft">Connect Microsoft</button>
+            <button id="btn-connect-zoom" class="btn" data-provider="zoom">Connect Zoom</button>
+          </div>
         </div>
         <p id="accounts-status" class="muted small" role="status"></p>
         <ul id="accounts-list" class="list"></ul>

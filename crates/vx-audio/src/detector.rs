@@ -171,10 +171,26 @@ fn same_app(a: &PulseAudioClient, b: &PulseAudioClient) -> bool {
     !name(a).is_empty() && name(a) == name(b)
 }
 
-/// Streams that never make a meeting: VXScribe's own, and a voice assistant's (talking to the
-/// Claude or ChatGPT desktop app holds the mic and plays audio, like a call, but it is not one).
+/// Streams that never make a meeting: VXScribe's own, desktop audio settings/alerts, and a
+/// voice assistant's (talking to the Claude or ChatGPT desktop app holds the mic and plays audio,
+/// like a call, but it is not one).
 fn is_ignored(client: &PulseAudioClient) -> bool {
-    is_vxscribe(client) || is_voice_assistant(client)
+    is_vxscribe(client) || is_voice_assistant(client) || is_desktop_shell_audio(client)
+}
+
+fn is_desktop_shell_audio(client: &PulseAudioClient) -> bool {
+    let binary = client.process_binary.as_deref().unwrap_or_default();
+    let app = client.application_name.as_deref().unwrap_or_default();
+    let stream = client.stream_name.as_str();
+    [binary, app, stream].iter().any(|v| {
+        let low = v.to_ascii_lowercase();
+        low.contains("plasmashell")
+            || low.contains("org.kde.plasma-pa")
+            || low.contains("pavucontrol")
+            || low.contains("canberra")
+            || low.contains("systemsettings")
+            || low.contains("mictest-playback")
+    })
 }
 
 fn is_voice_assistant(client: &PulseAudioClient) -> bool {
@@ -198,7 +214,7 @@ fn is_vxscribe(client: &PulseAudioClient) -> bool {
     .flatten()
     .any(|value| {
         let value = value.to_ascii_lowercase();
-        value.contains("vxscribe") || value.contains("vx-audio")
+        value.contains("vxscribe") || value.contains("vx-audio") || value.contains("copilot")
     })
 }
 
@@ -212,6 +228,11 @@ fn display_client_name(client: &PulseAudioClient) -> String {
         .to_string()
 }
 
+/// Classify a browser tab title + URL as a meeting platform when recognized.
+pub fn classify_browser_tab(title: &str, url: &str) -> Option<&'static str> {
+    classify_meeting_app(&format!("{title} {url}"))
+}
+
 fn classify_meeting_app(value: &str) -> Option<&'static str> {
     let value = value.to_ascii_lowercase();
     // Native clients' PulseAudio process binaries; exact, since "zoom" is a common substring.
@@ -220,7 +241,7 @@ fn classify_meeting_app(value: &str) -> Option<&'static str> {
         "teams" | "teams-for-linux" => return Some("Microsoft Teams"),
         _ => {}
     }
-    let indicators: [(&[&str], &str); 7] = [
+    let indicators: [(&[&str], &str); 9] = [
         (&["google meet", "meet.google.com", "gmeet"], "Google Meet"),
         (
             &[
@@ -229,11 +250,12 @@ fn classify_meeting_app(value: &str) -> Option<&'static str> {
                 "zoom webinar",
                 "zoommtg",
                 "zoom voiceengine",
+                "app.zoom.us",
             ],
             "Zoom",
         ),
         (
-            &["microsoft teams", "teams.microsoft.com", "teams call"],
+            &["microsoft teams", "teams.microsoft.com", "teams.live.com", "teams call"],
             "Microsoft Teams",
         ),
         (&["webex", "cisco meeting"], "Webex"),
@@ -241,7 +263,9 @@ fn classify_meeting_app(value: &str) -> Option<&'static str> {
             &["slack huddle", "slack call", "app.slack.com/huddle"],
             "Slack Huddle",
         ),
-        (&["discord", "discord.com/app"], "Discord"),
+        (&["discord", "discord.com/app", "discord.com/channels"], "Discord"),
+        (&["whereby.com", "meet.jit.si", "chime.aws", "ringcentral"], "Video Call"),
+        (&["nhep", "nhep call", "nhep meeting"], "NHEP"),
         (&["huddle"], "Huddle"),
     ];
     indicators.iter().find_map(|(needles, app)| {

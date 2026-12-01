@@ -793,6 +793,7 @@ fn parse_account_kind(s: &str) -> CloudAccountKind {
         "google_workspace" => CloudAccountKind::GoogleWorkspace,
         "google_personal" => CloudAccountKind::GooglePersonal,
         "microsoft_365" => CloudAccountKind::Microsoft365,
+        "zoom" => CloudAccountKind::Zoom,
         "apple_icloud_caldav" => CloudAccountKind::AppleIcloudCaldav,
         _ => CloudAccountKind::GenericIcsFeed,
     }

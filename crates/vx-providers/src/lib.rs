@@ -10,6 +10,7 @@ mod common;
 pub mod keycheck;
 pub mod live;
 pub mod llm;
+pub mod local_whisper;
 pub mod notes;
 pub mod stt;
 pub mod think;

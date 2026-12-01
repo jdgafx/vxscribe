@@ -21,6 +21,7 @@ const label = (vendor) => provider(vendor)?.label || vendor;
 function keyLine(p) {
   const k = p.key;
   if (p.vendor === "local_cli") return k.configured ? "Found on this computer" : "Claude or Codex isn't installed on this computer";
+  if (p.vendor === "local_whisper") return k.configured ? `Ready offline (${k.detail || "faster-whisper"})` : "Install Python faster-whisper to run offline";
   if (!p.needs_key) return "No key needed";
   if (!k.configured) return `Paste a key from your ${p.label} account to use it.`;
   if (k.source === "saved") return `Key saved ${k.masked}`;
@@ -178,7 +179,7 @@ function keyBox(p, cap, { getModel, manage = false, testOnly = false, onChange }
 }
 
 // OAuth app ("client") a Connect button signs in with. Saved values come back masked only.
-const CLIENT_LABEL = { google: "Google", microsoft: "Microsoft" };
+const CLIENT_LABEL = { google: "Google", microsoft: "Microsoft", zoom: "Zoom" };
 const CLIENT_SOURCE = { environment: "set on this computer", saved: "saved", built_in: "built in" };
 const clientState = (s) => (!s?.configured ? "not set" : `${CLIENT_SOURCE[s.source] || s.source}${s.masked ? ` ${s.masked}` : ""}`);
 
@@ -283,6 +284,7 @@ function autoDetectRow() {
       status.textContent = settings.auto_detect_meetings
         ? "On. Calls are recorded from start to end by themselves."
         : "Off. Press Start recording yourself.";
+      if (typeof renderAutoRecordBar === "function") renderAutoRecordBar(settings);
     } catch (err) {
       box.checked = !box.checked;
       status.textContent = err.message;

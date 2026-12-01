@@ -317,6 +317,7 @@ pub enum CloudAccountKind {
     GoogleWorkspace,
     GooglePersonal,
     Microsoft365,
+    Zoom,
     AppleIcloudCaldav,
     GenericIcsFeed,
 }
@@ -327,6 +328,7 @@ impl CloudAccountKind {
             Self::GoogleWorkspace => "google_workspace",
             Self::GooglePersonal => "google_personal",
             Self::Microsoft365 => "microsoft_365",
+            Self::Zoom => "zoom",
             Self::AppleIcloudCaldav => "apple_icloud_caldav",
             Self::GenericIcsFeed => "generic_ics_feed",
         }

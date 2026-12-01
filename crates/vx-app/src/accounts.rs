@@ -96,8 +96,14 @@ pub fn provider_config(provider: &str, state: &AppState) -> VxResult<OAuthProvid
                 .or_else(|| builtin("MS_CLIENT_ID"))
                 .ok_or_else(|| missing("Microsoft", "Client ID"))?,
         )),
+        "zoom" => {
+            let id = get("ZOOM_CLIENT_ID")
+                .ok_or_else(|| missing("Zoom", "Client ID and Client secret"))?;
+            let secret = get("ZOOM_CLIENT_SECRET");
+            Ok(OAuthProviderConfig::zoom(id, secret))
+        }
         other => Err(VxError::InvalidInput(format!(
-            "unknown provider {other:?}; expected google or microsoft"
+            "unknown provider {other:?}; expected google, microsoft, or zoom"
         ))),
     }
 }
@@ -175,6 +181,7 @@ pub fn sign_in_status(state: &AppState) -> serde_json::Value {
 fn provider_label(kind: CloudAccountKind) -> &'static str {
     match kind {
         CloudAccountKind::Microsoft365 => "Microsoft",
+        CloudAccountKind::Zoom => "Zoom",
         _ => "Google",
     }
 }
@@ -248,6 +255,7 @@ async fn save_account(
     let domain = email.rsplit('@').next().unwrap_or_default().to_owned();
     let kind = match config.kind {
         CloudAccountKind::Microsoft365 => CloudAccountKind::Microsoft365,
+        CloudAccountKind::Zoom => CloudAccountKind::Zoom,
         _ if matches!(domain.as_str(), "gmail.com" | "googlemail.com") => {
             CloudAccountKind::GooglePersonal
         }
@@ -290,7 +298,10 @@ async fn save_account(
             drive_root_folder_id: None,
             drive_root_folder_name: None,
             calendar_enabled: true,
-            drive_enabled: kind != CloudAccountKind::Microsoft365,
+            drive_enabled: matches!(
+                kind,
+                CloudAccountKind::GooglePersonal | CloudAccountKind::GoogleWorkspace
+            ),
             mail_invite_lookup_enabled: false,
             connected_at: Utc::now(),
         },
@@ -336,11 +347,126 @@ pub async fn remove_account(state: &AppState, id: Uuid) -> VxResult<String> {
             "Removed {} from VXScribe on this computer. Microsoft still lists VXScribe as allowed until you remove it from that account's app permissions.",
             account.email
         ),
+        CloudAccountKind::Zoom => format!(
+            "Removed {} from VXScribe on this computer. You can revoke VX Scribe anytime in your Zoom App Marketplace settings.",
+            account.email
+        ),
+        CloudAccountKind::AppleIcloudCaldav | CloudAccountKind::GenericIcsFeed => {
+            format!("Removed {} from VXScribe on this computer.", account.email)
+        }
         _ => format!(
             "Removed {} from VXScribe on this computer. Google still lists VXScribe as allowed until you remove it at https://myaccount.google.com/connections",
             account.email
         ),
     })
+}
+
+/// Connect an Apple iCloud / CalDAV calendar after verifying credentials live.
+pub async fn connect_caldav(
+    state: &AppState,
+    email: &str,
+    password: &str,
+    caldav_url: Option<&str>,
+) -> VxResult<ConnectedAccount> {
+    let email = email.trim().to_ascii_lowercase();
+    if !email.contains('@') || password.trim().is_empty() {
+        return Err(VxError::InvalidInput(
+            "Apple ID email and app-specific password are required".into(),
+        ));
+    }
+    vx_cloud::calendar::verify_caldav_credentials(&email, password.trim(), caldav_url).await?;
+
+    let existing = state
+        .db
+        .list_accounts()?
+        .into_iter()
+        .find(|a| a.kind == CloudAccountKind::AppleIcloudCaldav && a.email.eq_ignore_ascii_case(&email));
+    let account = match existing {
+        Some(prev) => ConnectedAccount {
+            connected_at: Utc::now(),
+            calendar_enabled: true,
+            ..prev
+        },
+        None => ConnectedAccount {
+            id: Uuid::new_v4(),
+            label: email.clone(),
+            email: email.clone(),
+            kind: CloudAccountKind::AppleIcloudCaldav,
+            profile: AccountProfile::Personal,
+            drive_root_folder_id: None,
+            drive_root_folder_name: None,
+            calendar_enabled: true,
+            drive_enabled: false,
+            mail_invite_lookup_enabled: false,
+            connected_at: Utc::now(),
+        },
+    };
+    {
+        let _guard = SECRETS_WRITE.lock().await;
+        let mut store = SecretStore::load(&state.paths)?;
+        store.set_api_key(
+            format!("{}:{}", vx_cloud::CALDAV_PASSWORD_KEY, account.id),
+            password.trim().to_owned(),
+        );
+        if let Some(url) = caldav_url.map(str::trim).filter(|s| !s.is_empty()) {
+            store.set_api_key(
+                format!("{}:{}", vx_cloud::CALDAV_URL_KEY, account.id),
+                url.to_owned(),
+            );
+        }
+        store.save(&state.paths)?;
+        if let Ok(mut snapshot) = state.secrets.write() {
+            *snapshot = store;
+        }
+    }
+    state.db.upsert_account(&account)?;
+    Ok(account)
+}
+
+/// Connect a generic `.ics` calendar feed after verifying it resolves to a valid VCALENDAR feed.
+pub async fn connect_ics(
+    state: &AppState,
+    label: Option<&str>,
+    feed_url: &str,
+) -> VxResult<ConnectedAccount> {
+    let feed_url = feed_url.trim();
+    if feed_url.is_empty() {
+        return Err(VxError::InvalidInput("ICS calendar feed URL is required".into()));
+    }
+    let host = vx_cloud::calendar::verify_ics_url(feed_url).await?;
+
+    let display = label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or(host);
+    let account = ConnectedAccount {
+        id: Uuid::new_v4(),
+        label: display.clone(),
+        email: display,
+        kind: CloudAccountKind::GenericIcsFeed,
+        profile: AccountProfile::Personal,
+        drive_root_folder_id: None,
+        drive_root_folder_name: None,
+        calendar_enabled: true,
+        drive_enabled: false,
+        mail_invite_lookup_enabled: false,
+        connected_at: Utc::now(),
+    };
+    {
+        let _guard = SECRETS_WRITE.lock().await;
+        let mut store = SecretStore::load(&state.paths)?;
+        store.set_api_key(
+            format!("{}:{}", vx_cloud::ICS_URL_KEY, account.id),
+            feed_url.to_owned(),
+        );
+        store.save(&state.paths)?;
+        if let Ok(mut snapshot) = state.secrets.write() {
+            *snapshot = store;
+        }
+    }
+    state.db.upsert_account(&account)?;
+    Ok(account)
 }
 
 #[cfg(test)]

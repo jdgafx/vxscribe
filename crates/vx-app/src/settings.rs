@@ -73,15 +73,12 @@ const PROVIDERS: &[ProviderInfo] = &[
         None,
         Some("claude"),
     ),
-    ProviderInfo {
-        unavailable: Some("Local whisper.cpp is not built into this version yet."),
-        ..p(
-            ProviderVendor::LocalWhisper,
-            "Local whisper.cpp",
-            Some("large-v3-turbo"),
-            None,
-        )
-    },
+    p(
+        ProviderVendor::LocalWhisper,
+        "Local Whisper (free, on-device)",
+        Some("small.en"),
+        None,
+    ),
 ];
 
 const fn p(
@@ -131,6 +128,11 @@ fn default_model(info: &ProviderInfo, cap: ModelCapability) -> Option<&'static s
     }
 }
 
+/// Default speech-to-text model for a vendor.
+pub fn default_stt_model_for(vendor: ProviderVendor) -> Option<&'static str> {
+    PROVIDERS.iter().find(|p| p.vendor == vendor).and_then(|p| p.stt)
+}
+
 /// Last four characters at most, and nothing for short keys, so a saved key is never shown whole.
 pub fn mask_key(key: &str) -> String {
     let chars: Vec<char> = key.chars().collect();
@@ -150,6 +152,16 @@ fn key_status(secrets: &SecretStore, vendor: ProviderVendor) -> Value {
             .filter(|b| vx_providers::llm::find_cli(b).is_some())
             .collect();
         return json!({ "configured": !found.is_empty(), "source": "cli", "detail": found.join(", ") });
+    }
+    if vendor == ProviderVendor::LocalWhisper {
+        let ready = vx_providers::local_whisper::available();
+        let cached = vx_providers::local_whisper::cached_models();
+        let detail = if cached.is_empty() {
+            "faster-whisper".to_owned()
+        } else {
+            format!("faster-whisper ({})", cached.join(", "))
+        };
+        return json!({ "configured": ready, "source": "local", "detail": detail });
     }
     if provider_key_name(vendor).is_none() {
         return json!({ "configured": false, "source": null });
@@ -172,6 +184,7 @@ fn key_status(secrets: &SecretStore, vendor: ProviderVendor) -> Value {
 const OAUTH_CLIENTS: &[(&str, &str, Option<&str>)] = &[
     ("google", "GOOGLE_CLIENT_ID", Some("GOOGLE_CLIENT_SECRET")),
     ("microsoft", "MS_CLIENT_ID", None),
+    ("zoom", "ZOOM_CLIENT_ID", Some("ZOOM_CLIENT_SECRET")),
 ];
 
 fn oauth_client(provider: &str) -> VxResult<(&'static str, Option<&'static str>)> {
@@ -181,7 +194,7 @@ fn oauth_client(provider: &str) -> VxResult<(&'static str, Option<&'static str>)
         .map(|(_, id, secret)| (*id, *secret))
         .ok_or_else(|| {
             VxError::InvalidInput(format!(
-                "unknown provider {provider:?}; expected google or microsoft"
+                "unknown provider {provider:?}; expected google, microsoft, or zoom"
             ))
         })
 }
@@ -209,7 +222,9 @@ pub fn readiness(state: &AppState, config: &AppConfig, secrets: &SecretStore) ->
             .map_or("", |p| p.label)
     };
     let has_key = |v: ProviderVendor| {
-        (provider_key_name(v).is_none() && v != ProviderVendor::LocalCli)
+        (provider_key_name(v).is_none()
+            && v != ProviderVendor::LocalCli
+            && v != ProviderVendor::LocalWhisper)
             || key_status(secrets, v)["configured"] == true
     };
     let stt = has_key(config.default_stt_vendor);
@@ -320,6 +335,7 @@ fn view(state: &AppState) -> VxResult<Value> {
     out["work_domains"] = json!(config.work_domains);
     out["host_name"] = json!(config.host_name);
     out["auto_detect_meetings"] = json!(config.auto_detect_meetings);
+    out["auto_transcribe_local"] = json!(config.auto_transcribe_local);
     out["readiness"] = readiness(state, &config, &secrets)?;
     out["providers"] = json!(providers);
     let builtin = &state.oauth_builtin;
@@ -724,6 +740,9 @@ fn clean_model(vendor: ProviderVendor, model: &str) -> VxResult<String> {
     if vendor == ProviderVendor::LocalCli {
         vx_providers::llm::cli_argv(model)?;
     }
+    if vendor == ProviderVendor::LocalWhisper {
+        vx_providers::local_whisper::validate_model_id(model)?;
+    }
     Ok(model.to_string())
 }
 
@@ -762,6 +781,43 @@ pub async fn provider_models(
             "models": models, "unclassified": 0,
         })));
     }
+    if vendor == ProviderVendor::LocalWhisper {
+        let cached = vx_providers::local_whisper::cached_models();
+        let models: Vec<Value> = vx_providers::local_whisper::KNOWN_MODELS
+            .iter()
+            .map(|m| {
+                let is_cached = cached.iter().any(|c| c == m);
+                let label = if is_cached {
+                    format!("{m} (downloaded)")
+                } else {
+                    (*m).to_owned()
+                };
+                let rec = if *m == vx_providers::local_whisper::DEFAULT_MODEL {
+                    vec!["stt"]
+                } else {
+                    Vec::new()
+                };
+                json!({
+                    "model_id": m,
+                    "display_name": label,
+                    "capabilities": ["stt"],
+                    "recommended_for": rec,
+                })
+            })
+            .collect();
+        let note = if cached.is_empty() {
+            "Free on-device Whisper models via faster-whisper (downloads on first use).".to_owned()
+        } else {
+            format!(
+                "Free on-device Whisper models (ready offline: {}).",
+                cached.join(", ")
+            )
+        };
+        return Ok(Json(json!({
+            "vendor": vendor, "source": "fixed", "endpoint": null, "error": null,
+            "note": note, "models": models, "unclassified": 0,
+        })));
+    }
     let secrets = SecretStore::load(&state.paths)?;
     let list = vx_providers::ProviderCatalogManager::new()
         .provider_models(&state.db, &secrets, vendor, query.refresh)
@@ -793,9 +849,25 @@ pub struct SettingsUpdate {
     /// Empty clears it.
     host_name: Option<String>,
     auto_detect_meetings: Option<bool>,
+    auto_transcribe_local: Option<bool>,
 }
 
 static CONFIG_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Persist `auto_detect_meetings` to `config.json` and live `AppState` (shared by Tray, Dashboard, and Extension).
+pub async fn set_auto_detect_meetings(state: &AppState, on: bool) -> VxResult<bool> {
+    let _guard = CONFIG_WRITE.lock().await;
+    let mut disk = AppConfig::load_or_default(&state.paths)?;
+    disk.auto_detect_meetings = on;
+    disk.save(&state.paths)?;
+    let mut live = state
+        .config
+        .write()
+        .map_err(|_| VxError::Config("config lock poisoned".into()))?;
+    live.auto_detect_meetings = on;
+    tracing::info!(auto_detect_meetings = on, "auto-record toggle updated");
+    Ok(on)
+}
 
 type Apply = Box<dyn Fn(&mut AppConfig) + Send>;
 
@@ -846,6 +918,9 @@ pub async fn update_settings(
     }
     if let Some(on) = req.auto_detect_meetings {
         changes.push(Box::new(move |cfg| cfg.auto_detect_meetings = on));
+    }
+    if let Some(on) = req.auto_transcribe_local {
+        changes.push(Box::new(move |cfg| cfg.auto_transcribe_local = on));
     }
     if let Some(name) = req.host_name {
         let name: String = name

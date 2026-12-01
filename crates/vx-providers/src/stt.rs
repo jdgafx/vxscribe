@@ -81,6 +81,9 @@ impl SttRouter {
             ProviderVendor::AssemblyAi => self.transcribe_assemblyai(request, model).await,
             ProviderVendor::Gemini => self.transcribe_gemini(request, model).await,
             ProviderVendor::OpenRouter => self.transcribe_openrouter(request, model).await,
+            ProviderVendor::LocalWhisper => {
+                crate::local_whisper::transcribe(&request, model).await
+            }
             _ => Err(VxError::Config(format!(
                 "{} does not provide speech transcription",
                 self.vendor.as_str()

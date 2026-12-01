@@ -68,6 +68,15 @@ async function toggleRecording() {
   }
 }
 
+async function toggleAutoRecord() {
+  const cur = current?.autoDetectMeetings;
+  if (typeof cur !== 'boolean') throw new Error('VX Scribe daemon is not reachable yet.');
+  const res = await send('set-auto-record', { enabled: !cur });
+  notice = res.autoDetectMeetings
+    ? 'Auto-Record Meetings: ON (Free Local Whisper)'
+    : 'Auto-Record Meetings: OFF';
+}
+
 async function toggleCopilot() {
   const tab = await activeTab().catch(() => null);
   copilot = await send('copilot-toggle', {
@@ -196,6 +205,24 @@ function render() {
   );
 
   kids.push(el('div', { class: 'card stack' }, el('div', { class: 'hero-toggles' }, recBtn, copilotBtn)));
+
+  const autoVal = s?.autoDetectMeetings;
+  const autoKnown = typeof autoVal === 'boolean';
+  const autoBtn = el(
+    'button',
+    {
+      class: `auto-sync-btn ${autoKnown ? (autoVal ? 'on' : 'off') : 'off'}`,
+      id: 'auto-record-toggle',
+      disabled: !autoKnown,
+      onclick: () => act(toggleAutoRecord),
+    },
+    autoKnown
+      ? autoVal
+        ? '⚡ Auto-Record Meetings: ON (Free Local)'
+        : '⚡ Auto-Record Meetings: OFF'
+      : '⚡ Auto-Record Meetings: Daemon offline',
+  );
+  kids.push(el('div', { class: 'card stack' }, autoBtn));
 
   if (!active) {
     kids.push(

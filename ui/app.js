@@ -187,11 +187,86 @@ function connectMeters() {
   ws.onclose = () => setTimeout(connectMeters, 3000);
 }
 
-$("btn-record").addEventListener("click", () => recordAction("/api/record/start"));
+let autoRecordOn = false;
+function renderAutoRecordBar(s) {
+  const bar = $("auto-record-bar");
+  const btn = $("btn-auto-record");
+  const chk = $("chk-free-local");
+  const note = $("auto-record-note");
+  if (!bar || !btn || !s) return;
+  autoRecordOn = Boolean(s.auto_detect_meetings);
+  btn.textContent = autoRecordOn ? "Auto-Record Meetings: ON" : "Auto-Record Meetings: OFF";
+  btn.className = `btn ${autoRecordOn ? "auto-on" : "auto-off"}`;
+  btn.setAttribute("aria-pressed", String(autoRecordOn));
+  if (chk && document.activeElement !== chk) {
+    chk.checked = s.auto_transcribe_local !== false;
+  }
+  if (note) {
+    note.textContent = autoRecordOn
+      ? "Watching for Zoom, Meet, Teams, Webex & NHEP calls"
+      : "Press Start recording when you want to capture";
+  }
+}
+
+async function syncDesktopSettings() {
+  if (android || isDevice) return;
+  try {
+    const s = await api("/api/settings");
+    latestSettingsView = s;
+    renderAutoRecordBar(s);
+  } catch {}
+}
+
+$("btn-record").addEventListener("click", () =>
+  recordAction("/api/record/start", {
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ free_local: Boolean($("chk-free-local")?.checked) }),
+  })
+);
 // Think out loud on the desktop: the microphone only (no speaker audio), written up when it stops.
 $("btn-think").addEventListener("click", () =>
-  recordAction("/api/record/start", { headers: { "content-type": "application/json" }, body: JSON.stringify({ kind: "think" }) }));
+  recordAction("/api/record/start", {
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ kind: "think", free_local: Boolean($("chk-free-local")?.checked) }),
+  })
+);
 $("btn-stop").addEventListener("click", () => recordAction("/api/record/stop"));
+
+$("btn-auto-record")?.addEventListener("click", async () => {
+  const btn = $("btn-auto-record");
+  btn.disabled = true;
+  try {
+    const s = await api("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ auto_detect_meetings: !autoRecordOn }),
+    });
+    latestSettingsView = s;
+    renderAutoRecordBar(s);
+    const box = $("auto-detect");
+    if (box) box.checked = Boolean(s.auto_detect_meetings);
+  } catch (err) {
+    $("recorder-status").textContent = err.message;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("chk-free-local")?.addEventListener("change", async (e) => {
+  const checked = e.currentTarget.checked;
+  try {
+    const s = await api("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ auto_transcribe_local: checked }),
+    });
+    latestSettingsView = s;
+    renderAutoRecordBar(s);
+  } catch (err) {
+    e.currentTarget.checked = !checked;
+    $("recorder-status").textContent = err.message;
+  }
+});
 
 $("btn-pair-qr").addEventListener("click", async () => {
   const box = $("qr-container");
@@ -247,7 +322,230 @@ async function loadDevices() {
     : [row("No phones connected yet.", "muted")]));
 }
 
-const KIND_TEXT = { google_personal: "Google", google_workspace: "Google Workspace", microsoft365: "Microsoft" };
+const KIND_TEXT = {
+  google_personal: "Google",
+  google_workspace: "Google Workspace",
+  microsoft365: "Microsoft",
+  zoom: "Zoom",
+  apple_icloud_caldav: "Apple iCloud",
+  generic_ics_feed: "ICS Calendar",
+};
+let latestSettingsView = null;
+
+function connectorStatusBadge(connected, label) {
+  return connected
+    ? el("span", { class: "pill ok" }, label || "Connected ✓")
+    : el("span", { class: "pill" }, "Not connected");
+}
+
+function renderConnectorsGrid(items) {
+  const grid = $("connectors-grid");
+  if (!grid) return;
+  const status = $("accounts-status");
+  const oauthMap = new Map((latestSettingsView?.oauth_clients || []).map((c) => [c.provider, c]));
+  const byKinds = (kinds) => items.filter((a) => kinds.includes(a.kind));
+  const disconnectOne = async (acct) => {
+    try {
+      const res = await api(`/api/accounts/${acct.id}`, { method: "DELETE" });
+      if (status && res.note) status.textContent = res.note;
+      loadAccounts();
+    } catch (err) {
+      if (status) status.textContent = err.message;
+    }
+  };
+
+  const oauthRow = (provider, title, subtitle, kinds, btnId, btnText) => {
+    const matches = byKinds(kinds);
+    const client = oauthMap.get(provider);
+    const configured = !client || client.client_id?.configured;
+    const connected = matches.length > 0;
+    const badgeText = connected ? `Connected ✓ (${matches.map((m) => m.email).join(", ")})` : "Not connected";
+    const info = el(
+      "div",
+      { class: "connector-info" },
+      el("div", { class: "connector-head" }, el("strong", {}, title), connectorStatusBadge(connected, badgeText)),
+      el(
+        "span",
+        { class: "muted small" },
+        !configured
+          ? `${subtitle} · Add ${title} OAuth Client ID in Settings › Advanced › Sign-in apps.`
+          : subtitle,
+      ),
+    );
+    const actions = el("div", { class: "connector-actions" });
+    actions.append(
+      el(
+        "button",
+        {
+          type: "button",
+          id: btnId,
+          class: connected ? "btn small-btn" : "btn primary small-btn",
+          "data-provider": provider,
+          onclick: () => connectAccount(provider, status),
+        },
+        connected ? "Add / Reconnect" : btnText,
+      ),
+    );
+    if (connected) {
+      actions.append(
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn ghost small-btn",
+            onclick: () => disconnectOne(matches[0]),
+          },
+          "Disconnect",
+        ),
+      );
+    }
+    return el("div", { class: "connector-row" }, info, actions);
+  };
+
+  const caldavMatches = byKinds(["apple_icloud_caldav"]);
+  const caldavConnected = caldavMatches.length > 0;
+  const caldavForm = el("div", { class: "connector-inline", hidden: true });
+  const caldavEmail = el("input", { type: "text", class: "input", placeholder: "Apple ID email", autocomplete: "off" });
+  const caldavPass = el("input", { type: "password", class: "input", placeholder: "App-specific password", autocomplete: "off" });
+  const caldavBtn = el("button", { type: "button", class: "btn primary small-btn" }, "Verify & Connect");
+  caldavBtn.addEventListener("click", async () => {
+    caldavBtn.disabled = true;
+    status.textContent = "Verifying Apple iCloud CalDAV…";
+    try {
+      await api("/api/accounts/connect/caldav", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: caldavEmail.value, password: caldavPass.value }),
+      });
+      caldavEmail.value = "";
+      caldavPass.value = "";
+      caldavForm.hidden = true;
+      status.textContent = "Apple iCloud Calendar connected.";
+      loadAccounts();
+    } catch (err) {
+      status.textContent = err.message;
+    } finally {
+      caldavBtn.disabled = false;
+    }
+  });
+  caldavForm.append(
+    el("div", { class: "connector-inline-fields" }, caldavEmail, caldavPass, caldavBtn),
+  );
+  const caldavRow = el(
+    "div",
+    { class: "connector-row" },
+    el(
+      "div",
+      { class: "connector-info" },
+      el(
+        "div",
+        { class: "connector-head" },
+        el("strong", {}, "Apple iCloud Calendar"),
+        connectorStatusBadge(
+          caldavConnected,
+          caldavConnected ? `Connected ✓ (${caldavMatches.map((m) => m.email).join(", ")})` : "Not connected",
+        ),
+      ),
+      el("span", { class: "muted small" }, "CalDAV calendar sync using an Apple app-specific password"),
+    ),
+    el(
+      "div",
+      { class: "connector-actions" },
+      el(
+        "button",
+        {
+          type: "button",
+          id: "btn-connect-caldav",
+          class: caldavConnected ? "btn small-btn" : "btn primary small-btn",
+          onclick: () => {
+            caldavForm.hidden = !caldavForm.hidden;
+            if (!caldavForm.hidden) caldavEmail.focus();
+          },
+        },
+        caldavConnected ? "Add Apple ID" : "Connect iCloud",
+      ),
+      caldavConnected
+        ? el("button", { type: "button", class: "btn ghost small-btn", onclick: () => disconnectOne(caldavMatches[0]) }, "Disconnect")
+        : null,
+    ),
+    caldavForm,
+  );
+
+  const icsMatches = byKinds(["generic_ics_feed"]);
+  const icsConnected = icsMatches.length > 0;
+  const icsForm = el("div", { class: "connector-inline", hidden: true });
+  const icsLabel = el("input", { type: "text", class: "input", placeholder: "Calendar name (optional)", autocomplete: "off" });
+  const icsUrl = el("input", { type: "url", class: "input", placeholder: "https://... or webcal://... .ics URL", autocomplete: "off" });
+  const icsBtn = el("button", { type: "button", class: "btn primary small-btn" }, "Verify & Connect");
+  icsBtn.addEventListener("click", async () => {
+    icsBtn.disabled = true;
+    status.textContent = "Verifying ICS calendar feed…";
+    try {
+      await api("/api/accounts/connect/ics", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ label: icsLabel.value, url: icsUrl.value }),
+      });
+      icsLabel.value = "";
+      icsUrl.value = "";
+      icsForm.hidden = true;
+      status.textContent = "ICS calendar feed connected.";
+      loadAccounts();
+    } catch (err) {
+      status.textContent = err.message;
+    } finally {
+      icsBtn.disabled = false;
+    }
+  });
+  icsForm.append(el("div", { class: "connector-inline-fields" }, icsLabel, icsUrl, icsBtn));
+  const icsRow = el(
+    "div",
+    { class: "connector-row" },
+    el(
+      "div",
+      { class: "connector-info" },
+      el(
+        "div",
+        { class: "connector-head" },
+        el("strong", {}, "ICS Calendar Feed"),
+        connectorStatusBadge(
+          icsConnected,
+          icsConnected ? `Connected ✓ (${icsMatches.map((m) => m.label).join(", ")})` : "Not connected",
+        ),
+      ),
+      el("span", { class: "muted small" }, "Read-only .ics / webcal feed for meeting titles"),
+    ),
+    el(
+      "div",
+      { class: "connector-actions" },
+      el(
+        "button",
+        {
+          type: "button",
+          id: "btn-connect-ics",
+          class: icsConnected ? "btn small-btn" : "btn primary small-btn",
+          onclick: () => {
+            icsForm.hidden = !icsForm.hidden;
+            if (!icsForm.hidden) icsUrl.focus();
+          },
+        },
+        icsConnected ? "Add Feed" : "Connect ICS",
+      ),
+      icsConnected
+        ? el("button", { type: "button", class: "btn ghost small-btn", onclick: () => disconnectOne(icsMatches[0]) }, "Disconnect")
+        : null,
+    ),
+    icsForm,
+  );
+
+  grid.replaceChildren(
+    oauthRow("google", "Google", "Google Calendar + Google Drive notes upload", ["google_personal", "google_workspace"], "btn-connect-google", "Connect Google"),
+    oauthRow("microsoft", "Microsoft 365", "Outlook Calendar meeting matching", ["microsoft365"], "btn-connect-microsoft", "Connect Microsoft"),
+    oauthRow("zoom", "Zoom", "Zoom scheduled meetings & identity", ["zoom"], "btn-connect-zoom", "Connect Zoom"),
+    caldavRow,
+    icsRow,
+  );
+}
 
 // One row per connected account: read its calendar, upload meetings to its Drive (Google
 // only), Work or Personal, Remove. Shared with the setup wizard (settings.js). `note` shows
@@ -259,6 +557,12 @@ async function renderAccounts(list, note) {
   } catch (err) {
     list.replaceChildren(el("li", { class: "muted" }, err.message));
     return;
+  }
+  const gridSig = JSON.stringify([items, latestSettingsView?.oauth_clients || null]);
+  const grid = $("connectors-grid");
+  if (grid && list.id === "accounts-list" && grid.dataset.sig !== gridSig) {
+    grid.dataset.sig = gridSig;
+    renderConnectorsGrid(items);
   }
   // Polled every few seconds: redraw only when something changed, so a half-done Remove or an
   // open menu is not reset.
@@ -288,7 +592,7 @@ async function renderAccounts(list, note) {
     const toggle = (field, text) => el("label", { class: "check" },
       el("input", { type: "checkbox", checked: a[field], onchange: (e) => change({ [field]: e.target.checked }) }),
       text);
-    const google = a.kind !== "microsoft365"; // the API (serde) spelling, not the DB one
+    const google = a.kind === "google_personal" || a.kind === "google_workspace";
     const profile = el("select", { class: "input", "aria-label": `Meetings from ${a.email} are`,
       onchange: (e) => change({ profile: e.target.value }) },
       ...[["work", "Work account"], ["personal", "Personal account"]]
@@ -371,7 +675,7 @@ function showWaiting(status, text, adminLink) {
 }
 
 // Consent pages we are willing to open; anything else from the API is shown, not followed.
-const CONSENT_HOSTS = ["accounts.google.com", "login.microsoftonline.com"];
+const CONSENT_HOSTS = ["accounts.google.com", "login.microsoftonline.com", "zoom.us"];
 
 // Shared with the setup wizard (settings.js). The tab opens only once the server has a sign-in
 // page for it; if sign-in cannot start, the reason shows here and no tab opens.
@@ -400,11 +704,7 @@ async function connectAccount(provider, status) {
   }
 }
 
-for (const id of ["btn-connect-google", "btn-connect-microsoft"]) {
-  $(id).addEventListener("click", (event) =>
-    connectAccount(event.currentTarget.dataset.provider, $("accounts-status"))
-  );
-}
+// Static connector buttons are rendered dynamically in #connectors-grid.
 
 if (android) {
   // A phone cannot mint pairing codes or sign in cloud accounts; it records natively instead.
@@ -868,8 +1168,12 @@ if ("serviceWorker" in navigator) {
 }
 
 loadHealth();
+syncDesktopSettings();
 // Recordings also start and stop from the tray, the extension and auto-detection.
-setInterval(loadHealth, 3000);
+setInterval(() => {
+  loadHealth();
+  syncDesktopSettings();
+}, 3000);
 loadMeetings();
 route();
 // Live transcript of every recording running now (this computer, the extension, a phone).

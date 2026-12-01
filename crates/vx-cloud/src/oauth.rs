@@ -18,6 +18,9 @@ const MS_TOKEN: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/tok
 const MS_ADMIN_CONSENT: &str = "https://login.microsoftonline.com/organizations/v2.0/adminconsent";
 const GOOGLE_USERINFO: &str = "https://openidconnect.googleapis.com/v1/userinfo";
 const MS_USERINFO: &str = "https://graph.microsoft.com/v1.0/me";
+const ZOOM_AUTH: &str = "https://zoom.us/oauth/authorize";
+const ZOOM_TOKEN: &str = "https://zoom.us/oauth/token";
+const ZOOM_USERINFO: &str = "https://api.zoom.us/v2/users/me";
 
 /// OAuth 2.0 + PKCE endpoints, scopes and provider quirks for one native cloud integration.
 #[derive(Clone)]
@@ -103,6 +106,23 @@ impl OAuthProviderConfig {
             .to_vec(),
             extra_auth_params: vec![("response_mode".into(), "query".into())],
             // Registered as `http://127.0.0.1/callback` (plus the older `http://localhost/callback`).
+            loopback_host: "127.0.0.1".into(),
+        }
+    }
+
+    /// Zoom OAuth 2.0 + PKCE (user identity & scheduled meetings list).
+    pub fn zoom(client_id: impl Into<String>, client_secret: Option<String>) -> Self {
+        Self {
+            kind: CloudAccountKind::Zoom,
+            client_id: client_id.into(),
+            client_secret,
+            auth_endpoint: ZOOM_AUTH.into(),
+            token_endpoint: ZOOM_TOKEN.into(),
+            userinfo_endpoint: ZOOM_USERINFO.into(),
+            scopes: ["user:read:user", "meeting:read:list_meetings"]
+                .map(String::from)
+                .to_vec(),
+            extra_auth_params: Vec::new(),
             loopback_host: "127.0.0.1".into(),
         }
     }

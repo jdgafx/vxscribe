@@ -27,6 +27,15 @@ use crate::{pairing, recording, settings};
 #[folder = "../../ui/"]
 struct EmbeddedUi;
 
+/// Active meeting tab reported by the Chrome extension (bridges browsers without DevTools CDP).
+#[derive(Debug, Clone)]
+pub struct BrowserMeetingHint {
+    pub app_name: String,
+    pub tab_title: String,
+    pub audible: bool,
+    pub updated_at: std::time::Instant,
+}
+
 pub struct AppState {
     pub paths: XdgPaths,
     pub config: RwLock<AppConfig>,
@@ -37,6 +46,11 @@ pub struct AppState {
     pub owner_token: String,
     /// Serializes start/stop so two clicks (UI + tray) cannot race the capturer.
     pub record_lock: tokio::sync::Mutex<()>,
+    /// Per-recording STT vendor overrides (e.g. `local_whisper` for 1-click tray & auto-record).
+    pub recording_stt_overrides:
+        std::sync::Mutex<std::collections::HashMap<Uuid, vx_core::ProviderVendor>>,
+    /// Latest browser meeting tab hint sent by the Chrome extension.
+    pub browser_meeting_hint: std::sync::Mutex<Option<BrowserMeetingHint>>,
     /// Last Settings "Test" result per provider and capability (memory only; never holds keys).
     /// Idempotent upload ids being written right now (a retry racing its original gets 409).
     pub uploads_in_flight: std::sync::Mutex<std::collections::HashSet<Uuid>>,
@@ -78,6 +92,8 @@ impl AppState {
             db,
             capturer,
             record_lock: tokio::sync::Mutex::new(()),
+            recording_stt_overrides: Default::default(),
+            browser_meeting_hint: Default::default(),
             provider_tests: Default::default(),
             uploads_in_flight: Default::default(),
             sign_in_problem: Default::default(),
@@ -171,6 +187,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/meetings/{id}/retry", post(retry_meeting_handler))
         .route("/api/record/start", post(record_start_handler))
         .route("/api/record/stop", post(record_stop_handler))
+        .route("/api/autodetect/browser", post(browser_meeting_hint_handler))
         .route("/api/models", get(list_models_handler))
         .route("/api/models/refresh", post(refresh_models_handler))
         .route("/api/pairing/qr", post(create_pairing_qr_handler))
@@ -183,6 +200,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .get(sign_in_status_handler)
                 .delete(cancel_connect_handler),
         )
+        .route("/api/accounts/connect/caldav", post(connect_caldav_handler))
+        .route("/api/accounts/connect/ics", post(connect_ics_handler))
         .route(
             "/api/accounts/{id}",
             post(update_account_handler).delete(remove_account_handler),
@@ -470,6 +489,9 @@ struct RecordStart {
     /// `"think"`: Think out loud (microphone only, written up as ideas and tasks).
     #[serde(default)]
     kind: Option<String>,
+    /// Use free local Whisper transcription for this recording.
+    #[serde(default)]
+    free_local: Option<bool>,
 }
 
 async fn record_start_handler(
@@ -477,17 +499,25 @@ async fn record_start_handler(
     body: axum::body::Bytes,
 ) -> ApiResult<Response> {
     // No body (the tray, older UIs) starts an ordinary recording.
-    let kind = if body.iter().all(u8::is_ascii_whitespace) {
-        None
+    let parsed = if body.iter().all(u8::is_ascii_whitespace) {
+        RecordStart::default()
     } else {
         serde_json::from_slice::<RecordStart>(&body)
             .map_err(|e| VxError::InvalidInput(format!("bad record request: {e}")))?
-            .kind
     };
-    let session_id = match kind.as_deref() {
-        None | Some("" | "meeting") => recording::start_recording(&state).await?,
-        Some("think") => recording::start_think_out_loud(&state).await?,
-        Some(other) => {
+    let kind = parsed.kind;
+    let use_local = parsed.free_local == Some(true);
+    let session_id = match (kind.as_deref(), use_local) {
+        (None | Some("" | "meeting"), true) => {
+            recording::start_recording_local(&state, "Dashboard (Free Local)").await?
+        }
+        (None | Some("" | "meeting"), false) => recording::start_recording(&state).await?,
+        (Some("think"), true) => {
+            recording::start_think_out_loud_local(&state, "Dashboard Think Out Loud (Free Local)")
+                .await?
+        }
+        (Some("think"), false) => recording::start_think_out_loud(&state).await?,
+        (Some(other), _) => {
             return Err(VxError::InvalidInput(format!(
                 "unknown recording kind {other:?}: use \"think\" or leave it out"
             ))
@@ -498,6 +528,49 @@ async fn record_start_handler(
         Json(json!({ "session_id": session_id, "kind": kind.unwrap_or_else(|| "meeting".into()) }))
             .into_response(),
     )
+}
+
+#[derive(serde::Deserialize)]
+struct BrowserTabHint {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    audible: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct BrowserHintRequest {
+    #[serde(default)]
+    tabs: Vec<BrowserTabHint>,
+}
+
+async fn browser_meeting_hint_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Json(req): Json<BrowserHintRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_local_owner(&caller)?;
+    let matched = req.tabs.into_iter().find_map(|tab| {
+        let app = vx_audio::detector::classify_browser_tab(&tab.title, &tab.url)?;
+        Some((app.to_owned(), tab))
+    });
+    if let Ok(mut slot) = state.browser_meeting_hint.lock() {
+        *slot = matched.as_ref().map(|(app, tab)| BrowserMeetingHint {
+            app_name: app.clone(),
+            tab_title: if tab.title.trim().is_empty() {
+                app.clone()
+            } else {
+                tab.title.trim().to_owned()
+            },
+            audible: tab.audible,
+            updated_at: std::time::Instant::now(),
+        });
+    }
+    Ok(Json(json!({
+        "detected": matched.as_ref().map(|(app, _)| app),
+    })))
 }
 
 async fn record_stop_handler(State(state): State<Arc<AppState>>) -> ApiResult<Json<MeetingRecord>> {
@@ -633,6 +706,49 @@ struct ConnectRequest {
 }
 
 /// Starts a PKCE loopback sign-in and returns the provider's consent URL for the UI to open.
+#[derive(serde::Deserialize)]
+struct ConnectCaldavRequest {
+    email: String,
+    password: String,
+    #[serde(default)]
+    caldav_url: Option<String>,
+}
+
+async fn connect_caldav_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Json(req): Json<ConnectCaldavRequest>,
+) -> ApiResult<Json<vx_core::ConnectedAccount>> {
+    require_local_owner(&caller)?;
+    let acct = crate::accounts::connect_caldav(
+        &state,
+        &req.email,
+        &req.password,
+        req.caldav_url.as_deref(),
+    )
+    .await?;
+    tracing::info!(account_id = %acct.id, "Apple iCloud / CalDAV account connected");
+    Ok(Json(acct))
+}
+
+#[derive(serde::Deserialize)]
+struct ConnectIcsRequest {
+    #[serde(default)]
+    label: Option<String>,
+    url: String,
+}
+
+async fn connect_ics_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Json(req): Json<ConnectIcsRequest>,
+) -> ApiResult<Json<vx_core::ConnectedAccount>> {
+    require_local_owner(&caller)?;
+    let acct = crate::accounts::connect_ics(&state, req.label.as_deref(), &req.url).await?;
+    tracing::info!(account_id = %acct.id, "ICS calendar feed connected");
+    Ok(Json(acct))
+}
+
 async fn connect_account_handler(
     State(state): State<Arc<AppState>>,
     Extension(caller): Extension<Caller>,
@@ -1927,7 +2043,7 @@ pub(crate) mod tests {
 
         for bad in [
             &br#"{"stt":{"vendor":"eleven_labs","model":"x"}}"#[..],
-            br#"{"stt":{"vendor":"local_whisper","model":"large-v3-turbo"}}"#,
+            br#"{"stt":{"vendor":"local_whisper","model":"--bad"}}"#,
             br#"{"llm":{"vendor":"eleven_labs","model":"eleven_multilingual_v2"}}"#,
             br#"{"llm":{"vendor":"local_cli","model":"bash"}}"#,
             br#"{"llm":{"vendor":"open_router","model":"  "}}"#,
@@ -1945,7 +2061,7 @@ pub(crate) mod tests {
         for bad in [
             &br#"{"capability":"llm","vendor":"deepgram"}"#[..],
             br#"{"capability":"stt","vendor":"deepgram","api_key":"has space"}"#,
-            br#"{"capability":"stt","vendor":"local_whisper"}"#,
+            br#"{"capability":"llm","vendor":"local_whisper"}"#,
             br#"{"capability":"tts","vendor":"open_ai"}"#,
             br#"{"capability":"tts","vendor":"eleven_labs"}"#,
         ] {
@@ -2200,11 +2316,14 @@ pub(crate) mod tests {
         assert_eq!(serde_json::to_value(sb.profile).unwrap(), "work");
         assert_eq!(sb.drive_root_folder_id.as_deref(), Some("folder-1"));
 
-        // The account list UI keys Microsoft rows on the API's spelling of the kind.
+        // The account list UI keys account kinds on the API's serde spelling.
         let (_, list) = send(addr, "GET", "/api/accounts", LOCAL, b"").await;
         assert!(list.contains(r#""kind":"microsoft365""#), "{list}");
         let (_, js) = send(addr, "GET", "/app.js", LOCAL, b"").await;
-        assert!(js.contains(r#"a.kind !== "microsoft365""#));
+        assert!(
+            js.contains(r#"a.kind === "google_personal" || a.kind === "google_workspace""#)
+                && js.contains("microsoft365")
+        );
 
         // A Microsoft account has no Drive: it cannot be made an upload target.
         let (status, _) = send(
@@ -2825,6 +2944,102 @@ pub(crate) mod tests {
             "the confirmation asks about Drive"
         );
         assert!(!js.contains("confirm("), "no browser dialog");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn browser_meeting_hint_zoom_oauth_and_ics_connector_routes() {
+        let (addr, state, root) = spawn_app().await;
+        let local = format!("{LOCAL}Content-Type: application/json\r\n");
+
+        // Browser meeting tab hint recognizes Zoom/Meet/NHEP and clears on non-meeting tabs.
+        let (status, body) = send(
+            addr,
+            "POST",
+            "/api/autodetect/browser",
+            &local,
+            br#"{"tabs":[{"title":"NHEP Weekly Sync","url":"https://meet.google.com/abc-defg-hij","audible":true}]}"#,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(r#""detected":"Google Meet""#), "{body}");
+        assert!(state.browser_meeting_hint.lock().unwrap().is_some());
+
+        let (status, body) = send(
+            addr,
+            "POST",
+            "/api/autodetect/browser",
+            &local,
+            br#"{"tabs":[{"title":"News","url":"https://example.com","audible":false}]}"#,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(r#""detected":null"#), "{body}");
+        assert!(state.browser_meeting_hint.lock().unwrap().is_none());
+
+        // Zoom OAuth fails closed with 412 when ZOOM_CLIENT_ID is not configured, then builds a
+        // real PKCE zoom.us authorize URL once configured.
+        let (status, body) = send(
+            addr,
+            "POST",
+            "/api/accounts/connect",
+            &local,
+            br#"{"provider":"zoom"}"#,
+        )
+        .await;
+        assert_eq!(status, 412, "{body}");
+        let (status, body) = send(
+            addr,
+            "POST",
+            "/api/accounts/client",
+            &local,
+            br#"{"provider":"zoom","client_id":"zoom-cid-1","client_secret":"zoom-sec-1"}"#,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let (status, body) = send(
+            addr,
+            "POST",
+            "/api/accounts/connect",
+            &local,
+            br#"{"provider":"zoom"}"#,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let auth_url = json_of(&body)["auth_url"].as_str().unwrap().to_owned();
+        assert!(auth_url.starts_with("https://zoom.us/oauth/authorize"), "{auth_url}");
+        assert!(auth_url.contains("code_challenge_method=S256"), "{auth_url}");
+        let _ = send(addr, "DELETE", "/api/accounts/connect", LOCAL, b"").await;
+
+        // ICS connector validates live against the server and refuses non-VCALENDAR payloads.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ics_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            for body_str in ["not a calendar", "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n"] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/calendar\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_str.len(),
+                    body_str
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let bad_req = format!(r#"{{"url":"http://{ics_addr}/cal.ics"}}"#);
+        let (status, body) = send(addr, "POST", "/api/accounts/connect/ics", &local, bad_req.as_bytes()).await;
+        assert_eq!(status, 502, "non-VCALENDAR must fail closed: {body}");
+
+        let ok_req = format!(r#"{{"label":"Team Cal","url":"http://{ics_addr}/cal.ics"}}"#);
+        let (status, body) = send(addr, "POST", "/api/accounts/connect/ics", &local, ok_req.as_bytes()).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(r#""label":"Team Cal""#), "{body}");
+
+        // Dashboard UI includes Auto-Record bar and all 1-click connectors.
+        let (_, html) = send(addr, "GET", "/", LOCAL, b"").await;
+        assert!(html.contains(r#"id="btn-auto-record""#), "auto-record button");
+        assert!(html.contains(r#"id="connectors-grid""#), "connectors grid");
+
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -29,6 +29,11 @@ struct TranscribePayload {
     /// had, the meeting goes on with the transcript it has instead of failing.
     #[serde(default)]
     refine_existing: bool,
+    /// Optional per-recording STT vendor override (e.g. `local_whisper` for 1-click tray & auto-record).
+    #[serde(default)]
+    stt_vendor: Option<vx_core::ProviderVendor>,
+    #[serde(default)]
+    stt_model: Option<String>,
 }
 
 /// Whether a failed refining transcription should keep the existing transcript now. A network
@@ -300,8 +305,24 @@ impl Pipeline {
             tracing::info!(meeting_id = %meeting.id, event_id = %event.external_id, "matched calendar event");
         }
         meeting.calendar_event_id = calendar_event.as_ref().map(|e| e.external_id.clone());
-        let result = self
-            .stt()
+        let stt_provider: Arc<dyn SttProvider> = if self.stt.is_some() {
+            self.stt()
+        } else if let Some(vendor) = payload.stt_vendor {
+            let model = payload.stt_model.clone().unwrap_or_else(|| {
+                let c = self.state.config.read().unwrap();
+                if c.default_stt_vendor == vendor {
+                    c.default_stt_model.clone()
+                } else {
+                    crate::settings::default_stt_model_for(vendor)
+                        .unwrap_or("small.en")
+                        .to_owned()
+                }
+            });
+            Arc::new(vx_providers::SttRouter::new(vendor, model))
+        } else {
+            self.stt()
+        };
+        let result = stt_provider
             .transcribe(SttRequest {
                 audio_path,
                 format,

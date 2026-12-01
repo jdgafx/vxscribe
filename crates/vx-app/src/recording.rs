@@ -43,7 +43,20 @@ pub fn new_meeting(
 
 /// Queue the crash-safe transcription job; the job runner picks it up from SQLite.
 pub fn enqueue_transcribe(db: &Database, meeting_id: Uuid, layout: ChannelLayout) -> VxResult<()> {
-    let payload = serde_json::json!({ "layout": layout }).to_string();
+    enqueue_transcribe_with_vendor(db, meeting_id, layout, None)
+}
+
+/// Queue the crash-safe transcription job, optionally overriding the STT vendor for this recording.
+pub fn enqueue_transcribe_with_vendor(
+    db: &Database,
+    meeting_id: Uuid,
+    layout: ChannelLayout,
+    stt_vendor: Option<vx_core::ProviderVendor>,
+) -> VxResult<()> {
+    let payload = match stt_vendor {
+        Some(vendor) => serde_json::json!({ "layout": layout, "stt_vendor": vendor }).to_string(),
+        None => serde_json::json!({ "layout": layout }).to_string(),
+    };
     crate::pipeline::enqueue(db, meeting_id, JobKind::Transcribe, payload)
 }
 
@@ -56,7 +69,13 @@ fn config_snapshot(state: &AppState) -> VxResult<vx_core::AppConfig> {
 }
 
 pub async fn start_recording(state: &Arc<AppState>) -> VxResult<Uuid> {
-    start_recording_titled(state, None).await
+    start_recording_with_options(state, None, false, "Dashboard", None).await
+}
+
+/// One-click tray / local-auto-transcribe recording (uses free local Whisper when enabled).
+pub async fn start_recording_local(state: &Arc<AppState>, trigger: &str) -> VxResult<Uuid> {
+    let override_vendor = local_override_if_enabled(state);
+    start_recording_with_options(state, None, false, trigger, override_vendor).await
 }
 
 /// Start capture; `title` names the meeting (auto-detection passes the app it saw).
@@ -64,13 +83,52 @@ pub async fn start_recording_titled(
     state: &Arc<AppState>,
     title: Option<String>,
 ) -> VxResult<Uuid> {
-    start_capture(state, title, false).await
+    start_recording_with_options(state, title, false, "Auto-Detected Meeting", local_override_if_enabled(state)).await
+}
+
+/// Auto-detected meeting recording with explicit trigger label and free local transcription.
+pub async fn start_recording_autodetect(
+    state: &Arc<AppState>,
+    title: Option<String>,
+    app_label: &str,
+) -> VxResult<Uuid> {
+    let trigger = format!("Auto-Detected: {app_label}");
+    start_recording_with_options(state, title, false, &trigger, local_override_if_enabled(state)).await
 }
 
 /// Start a "Think out loud" session: the microphone only (no speaker audio), written up as
 /// ideas, decisions, to-dos and coding tasks when it stops.
 pub async fn start_think_out_loud(state: &Arc<AppState>) -> VxResult<Uuid> {
-    start_capture(state, None, true).await
+    start_recording_with_options(state, None, true, "Dashboard", None).await
+}
+
+/// One-click tray Think Out Loud (mic only + auto-transcribe with free local Whisper).
+pub async fn start_think_out_loud_local(state: &Arc<AppState>, trigger: &str) -> VxResult<Uuid> {
+    let override_vendor = local_override_if_enabled(state);
+    start_recording_with_options(state, None, true, trigger, override_vendor).await
+}
+
+fn local_override_if_enabled(state: &AppState) -> Option<vx_core::ProviderVendor> {
+    let use_local = state
+        .config
+        .read()
+        .is_ok_and(|c| c.auto_transcribe_local && c.default_stt_vendor != vx_core::ProviderVendor::LocalWhisper);
+    if use_local && vx_providers::local_whisper::available() {
+        Some(vx_core::ProviderVendor::LocalWhisper)
+    } else {
+        None
+    }
+}
+
+/// Start capture with explicit options; fires the instant desktop popup toast on start.
+pub async fn start_recording_with_options(
+    state: &Arc<AppState>,
+    title: Option<String>,
+    think: bool,
+    trigger: &str,
+    stt_override: Option<vx_core::ProviderVendor>,
+) -> VxResult<Uuid> {
+    start_capture(state, title, think, trigger, stt_override).await
 }
 
 /// Whether the desktop recording running now is a think-out-loud session.
@@ -90,6 +148,8 @@ async fn start_capture(
     state: &Arc<AppState>,
     title: Option<String>,
     think: bool,
+    trigger: &str,
+    stt_override: Option<vx_core::ProviderVendor>,
 ) -> VxResult<Uuid> {
     let _guard = state.record_lock.lock().await;
     if let Some(active) = state.capturer.active_session().await {
@@ -99,7 +159,12 @@ async fn start_capture(
     }
     let config = config_snapshot(state)?;
     let session_id = Uuid::new_v4();
-    state
+    if let Some(vendor) = stt_override
+        && let Ok(mut map) = state.recording_stt_overrides.lock()
+    {
+        map.insert(session_id, vendor);
+    }
+    if let Err(err) = state
         .capturer
         .start(CaptureConfig {
             session_id,
@@ -111,7 +176,13 @@ async fn start_capture(
             auto_detect_speakerphone: config.auto_detect_speakerphone,
             mic_only: think,
         })
-        .await?;
+        .await
+    {
+        if let Ok(mut map) = state.recording_stt_overrides.lock() {
+            map.remove(&session_id);
+        }
+        return Err(err);
+    }
 
     let now = Utc::now();
     let (default_title, source) = if think {
@@ -136,6 +207,26 @@ async fn start_capture(
     }
     // Live words while it records (dashboard and phone); the recording itself is saved as before.
     crate::live::mirror_native_capture(state, session_id, think, meeting.title.clone());
+
+    let effective_vendor = stt_override.unwrap_or(config.default_stt_vendor);
+    let engine_label = if effective_vendor == vx_core::ProviderVendor::LocalWhisper {
+        "Auto-Transcribe • Free Local"
+    } else {
+        "Auto-Transcribe • Cloud"
+    };
+    let target_file = state
+        .paths
+        .recordings_dir
+        .join(format!("{session_id}.{}", config.default_audio_format.extension()));
+    let meetings_dir = state.paths.data_dir.join("meetings");
+    crate::notify::notify_recording_started(&crate::notify::RecordingToast {
+        title: &meeting.title,
+        trigger,
+        engine_label,
+        target_path: &target_file,
+        transcripts_dir: &meetings_dir,
+        think_out_loud: think,
+    });
     Ok(session_id)
 }
 
@@ -201,7 +292,12 @@ fn finish_capture(
     meeting.error_message = None;
     meeting.updated_at = Utc::now();
     state.db.upsert_meeting(&meeting)?;
-    enqueue_transcribe(&state.db, session_id, artifact.layout)?;
+    let stt_override = state
+        .recording_stt_overrides
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(&session_id));
+    enqueue_transcribe_with_vendor(&state.db, session_id, artifact.layout, stt_override)?;
     Ok(meeting)
 }
 

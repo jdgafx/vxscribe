@@ -371,3 +371,77 @@ summary:focus-visible { outline: 2px solid var(--vx-accent); outline-offset: 2px
 }
 :root[data-theme="light"] .pill.ok, :root[data-theme="light"] .pill.warn { color: var(--vx-text); }
 :root[data-theme="light"] .provider :is(.muted, .cap-label, .model-status, .field-label, summary) { color: var(--vx-text-2); }
+
+/* Auto-record bar & 1-click connector cards */
+.auto-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem 1rem;
+  margin: 0.75rem 0;
+  padding: 0.65rem 0.9rem;
+  border-radius: var(--vx-radius);
+  border: 1px solid var(--vx-line);
+  background: var(--vx-raised);
+}
+.btn.auto-on {
+  background: var(--vx-ok-soft);
+  border-color: var(--vx-ok);
+  color: var(--vx-ok);
+}
+.btn.auto-off {
+  background: var(--vx-bg);
+  border-color: var(--vx-line);
+  color: var(--vx-text-2);
+}
+.connector-grid {
+  display: grid;
+  gap: 0.55rem;
+  margin: 0.75rem 0;
+}
+.connector-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+  padding: 0.6rem 0.75rem;
+  border-radius: var(--vx-radius);
+  border: 1px solid var(--vx-line-soft);
+  background: var(--vx-raised);
+}
+.connector-info {
+  display: grid;
+  gap: 0.15rem;
+  min-width: 0;
+  flex: 1 1 12rem;
+}
+.connector-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+.connector-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+}
+.connector-inline {
+  width: 100%;
+  display: grid;
+  gap: 0.45rem;
+  padding-top: 0.45rem;
+  border-top: 1px solid var(--vx-line-soft);
+}
+.connector-inline-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+.connector-inline-fields .input {
+  flex: 1 1 11rem;
+  min-height: 2.2rem;
+  font-size: 0.85rem;
+}

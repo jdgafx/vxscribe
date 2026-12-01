@@ -245,19 +245,86 @@ async function onFinalized(event) {
   await syncLight();
 }
 
+async function daemonSettings() {
+  const daemon = await ensureDaemon();
+  const res = await fetch(`${daemon.url}/api/settings`, {
+    headers: { Authorization: `Bearer ${daemon.token}` },
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+async function setAutoRecord({ enabled }) {
+  const daemon = await ensureDaemon();
+  const res = await fetch(`${daemon.url}/api/settings`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${daemon.token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ auto_detect_meetings: Boolean(enabled) }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  if (data.auto_detect_meetings) reportMeetingTabsSoon();
+  return { autoDetectMeetings: Boolean(data.auto_detect_meetings) };
+}
+
+let hintTimer = null;
+async function reportMeetingTabs() {
+  try {
+    const daemon = await getLocal('daemon');
+    if (!daemon?.url || !daemon?.token) return;
+    const tabs = await chrome.tabs.query({});
+    const payload = tabs
+      .filter((t) => /^https?:\/\//i.test(t.url || ''))
+      .map((t) => ({
+        title: t.title || '',
+        url: t.url || '',
+        audible: Boolean(t.audible),
+      }));
+    await fetch(`${daemon.url}/api/autodetect/browser`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${daemon.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ tabs: payload }),
+    });
+  } catch {
+    // Daemon may not be running yet; ignore silently until next tab event.
+  }
+}
+
+function reportMeetingTabsSoon() {
+  if (hintTimer) clearTimeout(hintTimer);
+  hintTimer = setTimeout(() => {
+    hintTimer = null;
+    reportMeetingTabs();
+  }, 800);
+}
+
 async function state() {
   const [activeSession, lastSession, daemon] = await Promise.all([getLocal('activeSession'), getLocal('lastSession'), getLocal('daemon')]);
   let live = null;
   if (await hasOffscreen()) live = await toOffscreen({ type: 'snapshot' }).catch(() => null);
+  let autoDetectMeetings = null;
+  try {
+    const cfg = await daemonSettings();
+    autoDetectMeetings = Boolean(cfg.auto_detect_meetings);
+  } catch {
+    autoDetectMeetings = null;
+  }
   const { errors = [] } = await chrome.storage.session.get('errors');
   const light = await syncLight();
-  return { activeSession, lastSession, paired: Boolean(daemon), daemonUrl: daemon?.url, live, errors, light, capturedTabs: await capturedTabs() };
+  return { activeSession, lastSession, paired: Boolean(daemon), daemonUrl: daemon?.url, live, errors, light, capturedTabs: await capturedTabs(), autoDetectMeetings };
 }
 
 const handlers = {
   start,
   stop,
   state,
+  'set-auto-record': setAutoRecord,
   pair: () => pair(),
   daemon: () => ensureDaemon(),
   resume,
@@ -321,3 +388,9 @@ chrome.runtime.onInstalled.addListener((details) => {
 });
 syncLight().catch((e) => logError(e));
 initCopilotBridge();
+chrome.tabs.onUpdated.addListener((_tabId, info) => {
+  if (info.title || info.url || typeof info.audible === 'boolean') reportMeetingTabsSoon();
+});
+chrome.tabs.onActivated.addListener(() => reportMeetingTabsSoon());
+chrome.tabs.onRemoved.addListener(() => reportMeetingTabsSoon());
+reportMeetingTabsSoon();

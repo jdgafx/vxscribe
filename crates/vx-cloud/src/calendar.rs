@@ -28,6 +28,7 @@ pub struct NativeCalendarAggregator {
     credentials: Option<Arc<dyn CredentialSource>>,
     google_base: url::Url,
     graph_base: url::Url,
+    zoom_base: url::Url,
 }
 
 impl NativeCalendarAggregator {
@@ -38,6 +39,7 @@ impl NativeCalendarAggregator {
             credentials: None,
             google_base: url::Url::parse("https://www.googleapis.com/").expect("static url"),
             graph_base: url::Url::parse("https://graph.microsoft.com/").expect("static url"),
+            zoom_base: url::Url::parse("https://api.zoom.us/").expect("static url"),
         }
     }
 
@@ -145,6 +147,62 @@ impl NativeCalendarAggregator {
                 None => return Ok(out),
             }
         }
+    }
+
+    async fn zoom(
+        &self,
+        account: &ConnectedAccount,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> VxResult<Vec<CalendarEvent>> {
+        const SVC: &str = "zoom";
+        let token = self.creds(account)?.bearer_token(account).await?;
+        let url = self
+            .zoom_base
+            .join("v2/users/me/meetings")
+            .expect("static path");
+        let resp = self
+            .client
+            .get(url)
+            .bearer_auth(&token)
+            .query(&[("type", "scheduled"), ("page_size", "50")])
+            .send()
+            .await
+            .map_err(|e| net_err(SVC, e))?;
+        let page: ZoomMeetingsPage = ensure_ok(resp, SVC)
+            .await?
+            .json()
+            .await
+            .map_err(|e| net_err(SVC, e))?;
+        let mut out = Vec::new();
+        for m in page.meetings {
+            let Some(start_str) = m.start_time.as_deref() else {
+                continue;
+            };
+            let Ok(parsed_start) = chrono::DateTime::parse_from_rfc3339(start_str) else {
+                continue;
+            };
+            let start_time = parsed_start.with_timezone(&Utc);
+            let mins = m.duration.unwrap_or(60).max(1);
+            let end_time = start_time + chrono::TimeDelta::minutes(mins);
+            if end_time < start || start_time > end {
+                continue;
+            }
+            out.push(CalendarEvent {
+                external_id: m.id.to_string(),
+                account_id: account.id,
+                profile: account.profile,
+                title: non_empty(m.topic).unwrap_or_else(|| "Zoom Meeting".into()),
+                start_time,
+                end_time,
+                organizer_email: Some(account.email.clone()),
+                organizer_name: Some(account.label.clone()),
+                attendees: Vec::new(),
+                meeting_url: non_empty(m.join_url),
+                description: None,
+            });
+        }
+        Ok(out)
     }
 
     async fn ics(
@@ -299,6 +357,7 @@ impl CalendarProvider for NativeCalendarAggregator {
                 self.google(account, window_start, window_end).await?
             }
             CloudAccountKind::Microsoft365 => self.graph(account, window_start, window_end).await?,
+            CloudAccountKind::Zoom => self.zoom(account, window_start, window_end).await?,
             CloudAccountKind::AppleIcloudCaldav => {
                 self.caldav(account, window_start, window_end).await?
             }
@@ -577,6 +636,104 @@ impl MsEvent {
             description: non_empty(self.body_preview),
         }))
     }
+}
+
+#[derive(Deserialize)]
+struct ZoomMeetingsPage {
+    #[serde(default)]
+    meetings: Vec<ZoomMeeting>,
+}
+
+#[derive(Deserialize)]
+struct ZoomMeeting {
+    id: i64,
+    topic: Option<String>,
+    start_time: Option<String>,
+    duration: Option<i64>,
+    join_url: Option<String>,
+}
+
+/// Verify an ICS feed URL is reachable and parses as valid iCalendar before saving it.
+/// Returns the host name on success for display labeling.
+pub async fn verify_ics_url(raw_url: &str) -> VxResult<String> {
+    const SVC: &str = "ics_feed";
+    let client = crate::http_client();
+    let fixed = match raw_url.trim().strip_prefix("webcal://") {
+        Some(rest) => format!("https://{rest}"),
+        None => raw_url.trim().to_owned(),
+    };
+    let mut url =
+        url::Url::parse(&fixed).map_err(|_| VxError::InvalidInput("ICS feed URL is invalid".into()))?;
+    let host = url.host_str().unwrap_or("ICS Calendar").to_owned();
+    for _ in 0..4 {
+        if !matches!(url.scheme(), "https" | "http") {
+            return Err(VxError::InvalidInput("ICS feed URL must use http(s) or webcal://".into()));
+        }
+        let resp = client.get(url.clone()).send().await.map_err(|e| net_err(SVC, e))?;
+        if resp.status().is_redirection() {
+            let loc = resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| cloud(SVC, "redirect without Location"))?;
+            url = url.join(loc).map_err(|_| cloud(SVC, "invalid redirect"))?;
+            continue;
+        }
+        let text = ensure_ok(resp, SVC)
+            .await?
+            .text()
+            .await
+            .map_err(|e| net_err(SVC, e))?;
+        if !text.contains("BEGIN:VCALENDAR") {
+            return Err(VxError::Cloud {
+                service: SVC.into(),
+                detail: "URL did not return an iCalendar (VCALENDAR) feed".into(),
+            });
+        }
+        return Ok(host);
+    }
+    Err(cloud(SVC, "too many redirects"))
+}
+
+/// Verify Apple iCloud / CalDAV credentials live via principal PROPFIND before saving.
+pub async fn verify_caldav_credentials(
+    email: &str,
+    password: &str,
+    caldav_url: Option<&str>,
+) -> VxResult<()> {
+    const SVC: &str = "caldav";
+    let client = crate::http_client();
+    let base_str = caldav_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(ICLOUD_CALDAV);
+    let base = url::Url::parse(base_str)
+        .map_err(|e| VxError::InvalidInput(format!("invalid CalDAV URL: {e}")))?;
+    if !matches!(base.scheme(), "https" | "http") {
+        return Err(VxError::InvalidInput("CalDAV URL must use https".into()));
+    }
+    let resp = client
+        .request(Method::from_bytes(b"PROPFIND").expect("static method"), base)
+        .basic_auth(email.trim(), Some(password))
+        .header("Depth", "0")
+        .header("Content-Type", "application/xml; charset=utf-8")
+        .body(PROPFIND_PRINCIPAL)
+        .send()
+        .await
+        .map_err(|e| net_err(SVC, e))?;
+    let body = ensure_ok(resp, SVC)
+        .await?
+        .text()
+        .await
+        .map_err(|e| net_err(SVC, e))?;
+    let responses = parse_multistatus(&body)?;
+    if responses.iter().all(|r| r.principal.is_none()) {
+        return Err(cloud(
+            SVC,
+            "CalDAV server did not return current-user-principal",
+        ));
+    }
+    Ok(())
 }
 
 // ---------- ICS / CalDAV ----------

@@ -94,3 +94,16 @@ button.fix-btn {
   background: #f59e0b; border-color: #fbbf24; color: #111827; border-radius: 6px;
 }
 button.fix-btn:hover { background: #d97706; }
+button.auto-sync-btn {
+  width: 100%;
+  min-height: 36px;
+  font-size: 12px;
+  font-weight: 700;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+button.auto-sync-btn.on { background: rgba(16, 185, 129, 0.16); border-color: #10b981; color: #34d399; }
+button.auto-sync-btn.off { background: var(--vx-raised); border-color: var(--line); color: var(--vx-text-2); }

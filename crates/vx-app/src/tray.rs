@@ -13,6 +13,8 @@ pub struct VxTray {
     pub ui_url: String,
     /// The daemon's own recorder is capturing (the menu then offers Stop Recording).
     pub recording: bool,
+    /// Whether Auto-Record Meetings is toggled ON (synced with Dashboard & Extension).
+    pub auto_detect: bool,
     /// Which mark the tray shows: idle, recording (also from the extension or a phone), processing.
     pub mark: TrayMark,
     /// What the hover tooltip and the item's Title say; refreshed by the sync loop.
@@ -29,7 +31,9 @@ impl VxTray {
             let result = if was_recording {
                 recording::stop_recording(&state).await.map(|_| ())
             } else {
-                recording::start_recording(&state).await.map(|_| ())
+                recording::start_recording_local(&state, "1-Click Tray")
+                    .await
+                    .map(|_| ())
             };
             if let Err(err) = result {
                 tracing::warn!(error = %err, "tray record toggle failed");
@@ -41,8 +45,24 @@ impl VxTray {
     fn start_think(&mut self) {
         let state = self.state.clone();
         self.runtime.spawn(async move {
-            if let Err(err) = recording::start_think_out_loud(&state).await {
+            if let Err(err) =
+                recording::start_think_out_loud_local(&state, "Think Out Loud (1-Click Tray)")
+                    .await
+            {
                 tracing::warn!(error = %err, "tray think-out-loud start failed");
+            }
+        });
+    }
+
+    /// One click: toggle Auto-Record Meetings ON / OFF and persist to config.json.
+    fn toggle_auto_detect(&mut self) {
+        let state = self.state.clone();
+        let next = !self.auto_detect;
+        self.auto_detect = next;
+        self.runtime.spawn(async move {
+            match crate::settings::set_auto_detect_meetings(&state, next).await {
+                Ok(on) => crate::notify::notify_auto_record_toggled(on),
+                Err(err) => tracing::warn!(error = %err, "tray auto-record toggle failed"),
             }
         });
     }
@@ -147,6 +167,23 @@ impl ksni::Tray for VxTray {
                 .into(),
             );
         }
+        items.push(
+            StandardItem {
+                label: if self.auto_detect {
+                    "Auto-Record Meetings: ON".into()
+                } else {
+                    "Auto-Record Meetings: OFF".into()
+                },
+                icon_name: if self.auto_detect {
+                    "checkmark".into()
+                } else {
+                    "automated-tasks".into()
+                },
+                activate: Box::new(|tray: &mut Self| tray.toggle_auto_detect()),
+                ..Default::default()
+            }
+            .into(),
+        );
         items.extend([
             MenuItem::Separator,
             StandardItem {
@@ -234,8 +271,8 @@ pub fn tray_icons(mark: TrayMark) -> Vec<ksni::Icon> {
         .collect()
 }
 
-/// What the tray shows now: whether the daemon's own recorder runs, the mark, the hover text.
-async fn current_status(state: &AppState) -> (bool, TrayMark, TrayStatus) {
+/// What the tray shows now: whether the daemon's own recorder runs, auto-record state, the mark, the hover text.
+async fn current_status(state: &AppState) -> (bool, bool, TrayMark, TrayStatus) {
     let recording = state.capturer.active_session().await.is_some();
     let think = recording && recording::active_is_think(state).await;
     let auto = state.config.read().is_ok_and(|c| c.auto_detect_meetings);
@@ -274,7 +311,7 @@ async fn current_status(state: &AppState) -> (bool, TrayMark, TrayStatus) {
             };
         }
     }
-    (recording, mark, status)
+    (recording, auto, mark, status)
 }
 
 /// The mark: red while anything records, gold dots while a recording is being transcribed,
@@ -458,9 +495,11 @@ fn clip(text: &str) -> String {
 
 /// Register the tray and keep its icon in sync with recordings started from the UI or phone.
 pub async fn spawn_kde_tray(ui_url: String, state: Arc<AppState>) -> VxResult<()> {
+    let auto_detect = state.config.read().is_ok_and(|c| c.auto_detect_meetings);
     let tray = VxTray {
         ui_url,
         recording: false,
+        auto_detect,
         mark: TrayMark::Idle,
         status: TrayStatus::default(),
         state: state.clone(),
@@ -478,10 +517,11 @@ pub async fn spawn_kde_tray(ui_url: String, state: Arc<AppState>) -> VxResult<()
             tick.tick().await;
             let now = current_status(&state).await;
             if last.as_ref() != Some(&now) {
-                let (recording, mark, status) = now.clone();
+                let (recording, auto_detect, mark, status) = now.clone();
                 if handle
                     .update(|t| {
                         t.recording = recording;
+                        t.auto_detect = auto_detect;
                         t.mark = mark;
                         t.status = status;
                     })
@@ -504,8 +544,9 @@ mod tests {
 
     /// What the 1 s sync loop in `spawn_kde_tray` sets.
     async fn sync(tray: &mut VxTray) {
-        let (recording, mark, status) = current_status(&tray.state).await;
+        let (recording, auto_detect, mark, status) = current_status(&tray.state).await;
         tray.recording = recording;
+        tray.auto_detect = auto_detect;
         tray.mark = mark;
         tray.status = status;
     }
@@ -531,6 +572,7 @@ mod tests {
         let mut tray = VxTray {
             ui_url: String::new(),
             recording: false,
+            auto_detect: false,
             mark: TrayMark::Idle,
             status: TrayStatus::default(),
             state: state.clone(),
@@ -595,13 +637,15 @@ mod tests {
         let mut tray = VxTray {
             ui_url: String::new(),
             recording: false,
+            auto_detect: false,
             mark: TrayMark::Idle,
             status: TrayStatus::default(),
             state: state.clone(),
             runtime: tokio::runtime::Handle::current(),
         };
-        let said = |tray: &mut VxTray, (recording, _mark, status): (bool, TrayMark, TrayStatus)| {
+        let said = |tray: &mut VxTray, (recording, auto, _mark, status): (bool, bool, TrayMark, TrayStatus)| {
             tray.recording = recording;
+            tray.auto_detect = auto;
             tray.status = status;
             let tip = tray.tool_tip();
             assert_eq!(tray.title(), tip.title, "Title matches the tooltip");
@@ -686,5 +730,56 @@ mod tests {
         state.config.write().unwrap().auto_detect_meetings = false;
         let off = said(&mut tray, current_status(&state).await);
         assert!(off.starts_with("VXScribe: auto-detect off"), "{off}");
+    }
+
+    #[tokio::test]
+    async fn tray_menu_has_crisp_items_and_synced_auto_record_toggle() {
+        let (state, root) = crate::test_support::test_state();
+        let mut tray = VxTray {
+            ui_url: String::new(),
+            recording: false,
+            auto_detect: false,
+            mark: TrayMark::Idle,
+            status: TrayStatus::default(),
+            state: state.clone(),
+            runtime: tokio::runtime::Handle::current(),
+        };
+        let labels = |t: &VxTray| {
+            t.menu()
+                .into_iter()
+                .filter_map(|item| match item {
+                    ksni::MenuItem::Standard(s) => Some(s.label),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            labels(&tray),
+            vec![
+                "Open VX Scribe Dashboard",
+                "Start Recording",
+                "Think Out Loud (mic only)",
+                "Auto-Record Meetings: OFF",
+                "Quit",
+            ]
+        );
+        crate::settings::set_auto_detect_meetings(&state, true)
+            .await
+            .unwrap();
+        sync(&mut tray).await;
+        assert!(tray.auto_detect);
+        assert_eq!(
+            labels(&tray),
+            vec![
+                "Open VX Scribe Dashboard",
+                "Start Recording",
+                "Think Out Loud (mic only)",
+                "Auto-Record Meetings: ON",
+                "Quit",
+            ]
+        );
+        let disk = vx_core::AppConfig::load_or_default(&state.paths).unwrap();
+        assert!(disk.auto_detect_meetings);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -8,6 +8,7 @@ pub mod autodetect;
 pub mod extension_host;
 pub mod live;
 pub mod meetings;
+pub mod notify;
 pub mod pairing;
 pub mod pipeline;
 pub mod recording;

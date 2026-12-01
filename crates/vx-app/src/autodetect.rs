@@ -3,10 +3,10 @@
 //! capture stream. Only a detected meeting starts capture.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use uuid::Uuid;
-use vx_core::MeetingDetector;
+use vx_core::{DetectedMeeting, MeetingDetector};
 
 use crate::recording;
 use crate::server::AppState;
@@ -14,18 +14,48 @@ use crate::server::AppState;
 pub const POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// Start only on strong evidence: a live microphone and playback, or a meeting tab.
 pub const START_CONFIDENCE: f32 = 0.8;
+/// Immediate start threshold (confirmed meeting tab + active mic/playback, or >= 0.95).
+pub const IMMEDIATE_CONFIDENCE: f32 = 0.95;
+/// Consecutive polls needed for moderate confidence (0.80..0.95) so transient blips do not trigger.
+pub const START_CONFIRM_POLLS: u32 = 2;
 /// Polls in a row without a meeting before an auto-started recording stops (muting a call
 /// corks its microphone for a while).
 pub const END_AFTER_MISSES: u32 = 3;
+/// Cooldown after an auto-stop so ending a call never immediately flaps into a second recording.
+pub const COOLDOWN_AFTER_STOP: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub struct AutoDetect {
     /// The recording this loop started (it never stops one it did not start).
     session: Option<Uuid>,
+    /// Title of the auto-started recording (used in auto-stop notification).
+    session_title: Option<String>,
     misses: u32,
+    confirm_hits: u32,
     /// A recording was stopped by hand during this meeting: wait until it ends.
     suppressed: bool,
     last_active: Option<Uuid>,
+    cooldown_until: Option<Instant>,
+}
+
+fn active_browser_hint(state: &AppState) -> Option<DetectedMeeting> {
+    let hint = state
+        .browser_meeting_hint
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())?;
+    if hint.updated_at.elapsed() > Duration::from_secs(45) {
+        return None;
+    }
+    Some(DetectedMeeting {
+        app_name: hint.app_name,
+        window_title: Some(hint.tab_title.clone()),
+        chrome_tab_title: Some(hint.tab_title),
+        active_mic_clients: Vec::new(),
+        active_playback_clients: Vec::new(),
+        confidence: if hint.audible { 0.92 } else { 0.82 },
+        detected_at: chrono::Utc::now(),
+    })
 }
 
 impl AutoDetect {
@@ -35,50 +65,109 @@ impl AutoDetect {
         if self.last_active.is_some() && active.is_none() {
             self.suppressed = true;
             self.session = None;
+            self.session_title = None;
+            self.confirm_hits = 0;
         }
         self.last_active = active;
         // Off: nothing is inspected; a recording it started is the user's to stop now.
         if !state.config.read().is_ok_and(|c| c.auto_detect_meetings) {
             self.session = None;
+            self.session_title = None;
+            self.confirm_hits = 0;
             return;
         }
-        let seen = match detector.poll_once().await {
+        let detector_seen = match detector.poll_once().await {
             Ok(seen) => seen,
             Err(err) => {
                 tracing::debug!(error = %err, "meeting detection unavailable this poll");
-                return;
+                None
             }
         };
+        let hint_seen = active_browser_hint(state);
+        // Combine audio-server detection with browser extension meeting-tab hints when available.
+        let seen = match (detector_seen, hint_seen) {
+            (Some(mut audio), Some(hint)) => {
+                if audio.chrome_tab_title.is_none() {
+                    audio.chrome_tab_title = hint.chrome_tab_title;
+                    audio.window_title = audio.window_title.or(hint.window_title);
+                }
+                if audio.app_name.eq_ignore_ascii_case("Google Chrome")
+                    || audio.app_name.eq_ignore_ascii_case("Chromium")
+                {
+                    audio.app_name = hint.app_name;
+                }
+                audio.confidence = audio.confidence.max(0.96);
+                Some(audio)
+            }
+            (Some(audio), None) => Some(audio),
+            (None, Some(hint)) => Some(hint),
+            (None, None) => None,
+        };
+        let extension_recording = !state.live.recording_elsewhere().is_empty();
         match (self.session, seen) {
             (Some(_), Some(_)) => self.misses = 0,
             (Some(id), None) => {
                 self.misses += 1;
                 if self.misses >= END_AFTER_MISSES {
                     self.session = None;
+                    let stopped_title = self.session_title.take().unwrap_or_else(|| "Meeting".into());
                     self.misses = 0;
+                    self.cooldown_until = Some(Instant::now() + COOLDOWN_AFTER_STOP);
                     match recording::stop_recording(state).await {
-                        Ok(_) => tracing::info!(%id, "meeting ended; recording stopped"),
+                        Ok(m) => {
+                            tracing::info!(%id, "meeting ended; recording stopped");
+                            let meetings_dir = state.paths.data_dir.join("meetings");
+                            crate::notify::notify_auto_stopped(&m.title, &meetings_dir);
+                        }
                         Err(err) => {
-                            tracing::warn!(error = %err, %id, "could not stop the auto-started recording")
+                            tracing::warn!(error = %err, %id, title = %stopped_title, "could not stop the auto-started recording")
                         }
                     }
                     self.last_active = state.capturer.active_session().await;
                 }
             }
-            (None, None) => self.suppressed = false,
+            (None, None) => {
+                self.suppressed = false;
+                self.confirm_hits = 0;
+            }
             (None, Some(m)) => {
-                if self.suppressed || active.is_some() || m.confidence < START_CONFIDENCE {
+                if self.suppressed
+                    || active.is_some()
+                    || extension_recording
+                    || m.confidence < START_CONFIDENCE
+                    || self.cooldown_until.is_some_and(|until| Instant::now() < until)
+                {
+                    self.confirm_hits = 0;
                     return;
                 }
-                let title = format!(
-                    "{} meeting {}",
-                    m.app_name,
-                    chrono::Utc::now().format("%Y-%m-%d %H:%M UTC")
-                );
-                match recording::start_recording_titled(state, Some(title)).await {
+                self.confirm_hits += 1;
+                if m.confidence < IMMEDIATE_CONFIDENCE && self.confirm_hits < START_CONFIRM_POLLS {
+                    return;
+                }
+                self.confirm_hits = 0;
+                let tab_detail = m
+                    .chrome_tab_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let title = match tab_detail {
+                    Some(tab) => format!(
+                        "{} ({}) {}",
+                        tab.chars().take(80).collect::<String>(),
+                        m.app_name,
+                        chrono::Utc::now().format("%Y-%m-%d %H:%M UTC")
+                    ),
+                    None => format!(
+                        "{} meeting {}",
+                        m.app_name,
+                        chrono::Utc::now().format("%Y-%m-%d %H:%M UTC")
+                    ),
+                };
+                match recording::start_recording_autodetect(state, Some(title.clone()), &m.app_name).await {
                     Ok(id) => {
                         tracing::info!(%id, app = %m.app_name, confidence = m.confidence, "meeting detected; recording");
                         self.session = Some(id);
+                        self.session_title = Some(title);
                         self.misses = 0;
                         self.last_active = Some(id);
                     }
@@ -243,6 +332,39 @@ mod tests {
         script.push(&[None, Some(0.98)]);
         run(&mut auto, &state, &script, 2).await;
         assert!(state.capturer.active_session().await.is_some());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn browser_meeting_hint_auto_records_and_queues_free_local_whisper() {
+        let (state, root) = test_state();
+        state.config.write().unwrap().auto_detect_meetings = true;
+        *state.browser_meeting_hint.lock().unwrap() = Some(crate::server::BrowserMeetingHint {
+            app_name: "NHEP".into(),
+            tab_title: "NHEP Weekly Call".into(),
+            audible: true,
+            updated_at: Instant::now(),
+        });
+        let script = Script::default();
+        // Moderate confidence (0.92) confirms on 2 polls, avoiding 1-poll false triggers.
+        script.push(&[None, None, None, None, None]);
+        let mut auto = AutoDetect::default();
+        run(&mut auto, &state, &script, 1).await;
+        assert!(state.capturer.active_session().await.is_none(), "waits for 2-poll debounce");
+        run(&mut auto, &state, &script, 1).await;
+        let id = state.capturer.active_session().await.expect("auto-started via browser hint");
+        let m = state.db.get_meeting(id).unwrap().unwrap();
+        assert!(m.title.contains("NHEP Weekly Call"), "{}", m.title);
+
+        // Tab closes -> hint clears -> auto-stops after END_AFTER_MISSES and respects cooldown.
+        *state.browser_meeting_hint.lock().unwrap() = None;
+        run(&mut auto, &state, &script, 3).await;
+        assert!(state.capturer.active_session().await.is_none());
+        let job = state.db.claim_next_job().unwrap().expect("transcribe job queued");
+        assert_eq!(job.kind, JobKind::Transcribe);
+        if vx_providers::local_whisper::available() {
+            assert!(job.payload_json.contains("local_whisper"), "{}", job.payload_json);
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 }
