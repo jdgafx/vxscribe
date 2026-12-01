@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>VXScribe Live Co-Pilot</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 12px;
+      background: #080a0f;
+      color: #f3f6fc;
+      font-family: Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    .hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+    .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 14px; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: #6b7280; }
+    .dot.live { background: #10b981; box-shadow: 0 0 8px #10b981; }
+    .row { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; align-items: center; }
+    button {
+      border: 1px solid #2b354b; background: #1a2233; color: #f3f6fc;
+      font-size: 12px; font-weight: 600; padding: 6px 10px; border-radius: 7px; cursor: pointer;
+    }
+    button.primary { background: rgba(56,189,248,0.18); border-color: rgba(56,189,248,0.5); }
+    button.danger { background: rgba(239,68,68,0.18); border-color: rgba(239,68,68,0.5); color: #fecaca; }
+    button.pin-on { background: rgba(245,158,11,0.2); border-color: #f59e0b; color: #fde68a; }
+    .card {
+      background: #101521; border: 1px solid #283247; border-left: 4px solid #38bdf8;
+      border-radius: 10px; padding: 14px; margin-bottom: 10px;
+    }
+    .lead { font-size: 20px; font-weight: 700; margin: 4px 0 10px; line-height: 1.3; }
+    ul { margin: 0; padding-left: 20px; }
+    li { font-size: 16px; margin-bottom: 6px; color: #dbeafe; }
+    .meters { display: flex; gap: 10px; margin-bottom: 10px; }
+    .m { flex: 1; display: flex; align-items: center; gap: 6px; font-size: 11px; }
+    .track { flex: 1; height: 7px; background: #1b2232; border-radius: 99px; overflow: hidden; }
+    .fill { height: 100%; width: 0%; transition: width 60ms linear; }
+    .them { background: #38bdf8; }
+    .you { background: #34d399; }
+    .tx { background: #0d111a; border: 1px solid #232c40; border-radius: 8px; padding: 8px; max-height: 220px; overflow-y: auto; font-size: 13px; }
+    .tx p { margin: 0 0 6px; }
+    textarea { width: 100%; min-height: 80px; background: #0a0d14; color: #f3f6fc; border: 1px solid #2a3449; border-radius: 8px; padding: 8px; font-family: inherit; font-size: 12px; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="hdr">
+    <div class="brand"><span class="dot" id="dot"></span><span>VXScribe Live Co-Pilot</span></div>
+    <button id="b-off" class="danger" type="button">Turn Off</button>
+  </div>
+  <div class="meters">
+    <div class="m"><span>THEM</span><div class="track"><div class="fill them" id="m-them"></div></div></div>
+    <div class="m"><span>YOU</span><div class="track"><div class="fill you" id="m-you"></div></div></div>
+  </div>
+  <div class="row">
+    <button id="b-sug" class="primary" type="button">Suggest [Space]</button>
+    <button id="b-pin" type="button">Pin [P]</button>
+    <button id="b-clr" type="button">Next [C]</button>
+    <button id="b-ctx" type="button">Context [M]</button>
+  </div>
+  <div class="card">
+    <div style="font-size:10px;font-weight:700;color:#34d399;letter-spacing:.08em;">SAY THIS NOW <span id="ttft" style="color:#8e9bb3;float:right;"></span></div>
+    <div id="empty" style="color:#8e9bb3;margin-top:6px;">Listening… press Space anytime for talking points.</div>
+    <div id="sug" hidden>
+      <p class="lead" id="lead"></p>
+      <ul id="bullets"></ul>
+    </div>
+  </div>
+  <div id="ctx-box" hidden style="margin-bottom:10px;">
+    <textarea id="ctx-input"></textarea>
+  </div>
+  <div class="tx" id="tx"></div>
+  <script src="copilot-hud.js"></script>
+</body>
+</html>

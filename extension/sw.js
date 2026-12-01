@@ -4,6 +4,7 @@
 // recording itself runs in the offscreen document.
 
 import { lightFor } from './lib/light.js';
+import { handleCopilotAction, initCopilotBridge } from './lib/copilot.js';
 
 const OFFSCREEN = 'offscreen.html';
 const WELCOME = 'welcome.html';
@@ -271,11 +272,20 @@ const handlers = {
   log: ({ message, source }) => logError(message, source),
 };
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.target === 'offscreen') return false;
   if (msg.type === 'live-event') {
     if (msg.event?.type === 'finalized') onFinalized(msg.event).catch((e) => logError(e));
     return false;
+  }
+  if (typeof msg.type === 'string' && msg.type.startsWith('copilot-')) {
+    Promise.resolve(handleCopilotAction(msg, sender))
+      .then((result) => sendResponse({ ok: true, ...(result || {}) }))
+      .catch((err) => {
+        logError(err.message || err, 'copilot');
+        sendResponse({ ok: false, error: err.message || String(err) });
+      });
+    return true;
   }
   const handler = handlers[msg.type];
   if (!handler) return false;
@@ -310,3 +320,4 @@ chrome.runtime.onInstalled.addListener((details) => {
   if (details.reason === 'install') chrome.tabs.create({ url: chrome.runtime.getURL(WELCOME) }).catch((e) => logError(e));
 });
 syncLight().catch((e) => logError(e));
+initCopilotBridge();

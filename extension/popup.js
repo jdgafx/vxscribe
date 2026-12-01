@@ -1,8 +1,11 @@
 import { send, exportSession, micPermission, el, elapsed, openDashboard } from './lib/ui.js';
 import { stamp } from './lib/transcript.js';
 
+const COPILOT_API = 'http://127.0.0.1:47830';
 const root = document.getElementById('app');
 let current = null;
+let copilot = null;
+let audioHealth = null;
 let levels = null;
 let problem = '';
 let notice = '';
@@ -52,6 +55,44 @@ async function startThink() {
   await send('start', { mode: 'think', tab: { title: 'Think out loud', url: null } });
 }
 
+async function toggleRecording() {
+  const active = current?.activeSession;
+  if (!active) {
+    await startMeeting();
+    return;
+  }
+  if (active.state === 'interrupted') {
+    await resumeRecording();
+  } else {
+    await send('stop');
+  }
+}
+
+async function toggleCopilot() {
+  const tab = await activeTab().catch(() => null);
+  copilot = await send('copilot-toggle', {
+    tab: tab ? { id: tab.id, url: tab.url, windowId: tab.windowId } : null,
+    windowId: tab?.windowId,
+  });
+  if (copilot?.error) throw new Error(copilot.error);
+}
+
+async function checkAudioHealth() {
+  try {
+    const res = await fetch(`${COPILOT_API}/api/audio-health`);
+    if (res.ok) audioHealth = await res.json();
+  } catch {
+    audioHealth = null;
+  }
+}
+
+async function fixAudioNow() {
+  const res = await fetch(`${COPILOT_API}/api/audio-fix`, { method: 'POST' });
+  if (!res.ok) throw new Error('Could not adjust audio settings');
+  audioHealth = await res.json();
+  if (audioHealth.ok) notice = `Audio ready: Mic ${Math.round(audioHealth.mic.volume * 100)}%`;
+}
+
 const MODE_NAMES = { meeting: 'Tab', dictation: 'Dictation', think: 'Think out loud' };
 
 async function attachTab() {
@@ -96,21 +137,87 @@ function lastLines(live) {
   );
 }
 
+function renderAudioBar() {
+  if (!audioHealth) return null;
+  if (audioHealth.ok) {
+    const micPct = Math.round((audioHealth.mic?.volume || 0) * 100);
+    return el('div', { class: 'audio-pill ok', id: 'audio-health' }, `✓ Mic ${micPct}% · Speakers OK`);
+  }
+  const msg = (audioHealth.warnings || ['Audio check warning']).join(' · ');
+  return el(
+    'div',
+    { class: 'audio-pill warn', id: 'audio-health' },
+    el('span', {}, `⚠ ${msg}`),
+    el('button', { class: 'fix-btn', id: 'fix-audio', onclick: () => act(fixAudioNow) }, 'Fix Audio Now'),
+  );
+}
+
 function render() {
   const s = current;
   const live = s?.live;
   const active = s?.activeSession;
+  const copilotOn = Boolean(copilot?.enabled);
   const kids = [el('h1', {}, el('img', { src: 'icons/icon32.png', alt: '' }), 'VX Scribe')];
+
+  const audioBar = renderAudioBar();
+  if (audioBar) kids.push(audioBar);
+
+  // Big primary controls at the very top: Toggle Recording + Toggle Live Co-Pilot
+  let recBtn;
+  if (!active) {
+    recBtn = el(
+      'button',
+      { class: 'hero-btn rec-start', id: 'rec-toggle', onclick: () => act(toggleRecording) },
+      'Start Recording',
+    );
+  } else if (active.state === 'interrupted') {
+    recBtn = el(
+      'button',
+      { class: 'hero-btn rec-start', id: 'rec-toggle', onclick: () => act(toggleRecording) },
+      'Resume Recording',
+    );
+  } else {
+    recBtn = el(
+      'button',
+      { class: 'hero-btn rec-stop', id: 'rec-toggle', onclick: () => act(toggleRecording) },
+      el('span', { class: 'recdot' }),
+      `Stop · ${elapsed(active.startedAt)}`,
+    );
+  }
+
+  const copilotBtn = el(
+    'button',
+    {
+      class: `hero-btn ${copilotOn ? 'copilot-on' : 'copilot-off'}`,
+      id: 'copilot-toggle',
+      onclick: () => act(toggleCopilot),
+    },
+    copilotOn ? 'Live Co-Pilot: ON' : 'Live Co-Pilot: OFF',
+  );
+
+  kids.push(el('div', { class: 'card stack' }, el('div', { class: 'hero-toggles' }, recBtn, copilotBtn)));
 
   if (!active) {
     kids.push(
       el(
         'div',
         { class: 'card stack' },
-        el('button', { class: 'primary wide', id: 'start-meeting', onclick: () => act(startMeeting) }, 'Record this tab + my mic'),
-        el('button', { class: 'wide', id: 'start-dictation', onclick: () => act(startDictation) }, 'Dictation (mic only)'),
-        el('button', { class: 'wide', id: 'start-think', title: 'Mic only, as long as you like. Saved with the full transcript and an organized write-up: ideas, decisions, to-dos, coding tasks.', onclick: () => act(startThink) }, 'Think out loud (mic only)'),
-        el('p', { class: 'muted small' }, 'Any tab with sound: a meeting, a video, a podcast. No bot joins anything. Your mic is you; the tab’s audio is everyone else.'),
+        el(
+          'div',
+          { class: 'row' },
+          el('button', { id: 'start-dictation', style: 'flex:1', onclick: () => act(startDictation) }, 'Mic only'),
+          el(
+            'button',
+            {
+              id: 'start-think',
+              style: 'flex:1',
+              title: 'Mic only, as long as you like. Saved with the full transcript and an organized write-up: ideas, decisions, to-dos, coding tasks.',
+              onclick: () => act(startThink),
+            },
+            'Think out loud',
+          ),
+        ),
+        el('p', { class: 'muted small' }, 'Start Recording captures this tab + your mic. Live Co-Pilot floats real-time talking points right over your call.'),
       ),
     );
   } else {
@@ -119,7 +226,6 @@ function render() {
     const lightOn = Boolean(s.light?.on);
     const card = el('div', { class: 'card stack' });
     if (lightOn) {
-      // The recording light: the same state as the red REC badge on the toolbar button.
       card.append(
         el('div', { class: 'recbar', id: 'rec-light', role: 'status' }, el('span', { class: 'recdot' }), `Recording · ${elapsed(active.startedAt)}`),
       );
@@ -163,10 +269,7 @@ function render() {
     if (live) card.append(lastLines(live));
     const buttons = el('div', { class: 'row' });
     if (state === 'interrupted') {
-      buttons.append(el('button', { class: 'primary', onclick: () => act(resumeRecording) }, 'Resume recording'));
       buttons.append(el('button', { onclick: () => act(() => send('resume', { capture: false, finish: true })) }, 'Finish & save'));
-    } else if (state === 'recording') {
-      buttons.append(el('button', { class: 'danger', id: 'stop', onclick: () => act(() => send('stop')) }, 'Stop & save'));
     }
     buttons.append(el('button', { onclick: () => openPanel() }, 'Live transcript'));
     card.append(buttons);
@@ -215,7 +318,12 @@ async function openPanel() {
 
 async function refresh() {
   try {
-    current = await send('state');
+    const [st, cp] = await Promise.all([
+      send('state'),
+      send('copilot-status').catch(() => copilot),
+    ]);
+    current = st;
+    if (cp) copilot = cp;
   } catch (err) {
     problem = err.message;
   }
@@ -244,5 +352,6 @@ chrome.runtime.onMessage.addListener((msg) => {
   if (msg.type === 'live-event' && msg.event.type === 'levels') levels = msg.event;
   if (msg.type === 'live-event' && msg.event.type === 'transcript') refreshSoon();
 });
+checkAudioHealth().then(render);
 refresh();
 setInterval(refresh, 700);
